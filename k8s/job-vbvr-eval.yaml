@@ -33,7 +33,7 @@ spec:
           echo "=== install DiffSynth + eval deps ==="
           git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
           pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -3
-          pip install modelscope huggingface_hub imageio imageio-ffmpeg 2>&1 | tail -3
+          pip install modelscope huggingface_hub imageio imageio-ffmpeg librosa 2>&1 | tail -3
           echo "=== install VBVR-EvalKit ==="
           git clone https://github.com/Video-Reason/VBVR-EvalKit.git /workspace/VBVR-EvalKit
           (pip install -e /workspace/VBVR-EvalKit 2>&1 | tail -3) || \
