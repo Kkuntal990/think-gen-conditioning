@@ -82,7 +82,7 @@ spec:
         - name: LIMIT
           value: "0"
         - name: NUM_GPUS
-          value: "2"
+          value: "1"
         - name: RESULTS_LOG
           value: "/outputs/eval/ti2v5b-base-native.results.log"
         - name: HF_TOKEN
@@ -104,12 +104,12 @@ spec:
         # leaving 80GB A100s for training.
         resources:
           limits:
-            nvidia.com/gpu: "2"
-            memory: "96Gi"
+            nvidia.com/gpu: "1"
+            memory: "48Gi"
             cpu: "8"
           requests:
-            nvidia.com/gpu: "2"
-            memory: "96Gi"
+            nvidia.com/gpu: "1"
+            memory: "48Gi"
             cpu: "8"
         volumeMounts:
         - name: outputs
