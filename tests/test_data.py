@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from think_gen.data import (
-    VBVR_FIRST_FRAME,
     VBVR_PROMPT,
     VBVR_VIDEO,
     DiffSynthLayout,
@@ -18,50 +17,35 @@ from think_gen.data import (
 
 SAMPLE = {
     VBVR_PROMPT: "Move the object up off-screen, then return to the center.",
-    VBVR_FIRST_FRAME: "frames/0001_first.png",
-    VBVR_VIDEO: "videos/0001.mp4",
+    VBVR_VIDEO: "G-11_handle_object_reappearance/task/00000000/ground_truth.mp4",
+    "first_frame_path": "G-11_handle_object_reappearance/task/00000000/first_frame.png",
 }
 
 
-def test_ti2v_layout_columns_and_keys() -> None:
-    layout = DiffSynthLayout(mode="ti2v")
-    assert layout.columns == ["input_image", "video", "prompt"]
-    assert layout.data_file_keys == "input_image,video"
-
-
-def test_t2v_layout_columns_and_keys() -> None:
-    layout = DiffSynthLayout(mode="t2v")
+def test_layout_columns_and_keys() -> None:
+    layout = DiffSynthLayout()
     assert layout.columns == ["video", "prompt"]
     assert layout.data_file_keys == "video"
 
 
-def test_invalid_mode_raises() -> None:
-    with pytest.raises(ValueError):
-        DiffSynthLayout(mode="i2i")
-
-
-def test_ti2v_row_has_image_video_prompt() -> None:
-    row = vbvr_to_metadata_row(SAMPLE, DiffSynthLayout(mode="ti2v"))
-    assert row == {
-        "input_image": "frames/0001_first.png",
-        "video": "videos/0001.mp4",
-        "prompt": SAMPLE[VBVR_PROMPT],
-    }
-
-
-def test_t2v_row_omits_image() -> None:
-    row = vbvr_to_metadata_row(SAMPLE, DiffSynthLayout(mode="t2v"))
-    assert "input_image" not in row
-    assert set(row) == {"video", "prompt"}
+def test_row_is_video_prompt() -> None:
+    row = vbvr_to_metadata_row(SAMPLE, DiffSynthLayout())
+    assert row == {"video": SAMPLE[VBVR_VIDEO], "prompt": SAMPLE[VBVR_PROMPT]}
 
 
 def test_missing_field_raises() -> None:
     with pytest.raises(KeyError):
-        vbvr_to_metadata_row({VBVR_PROMPT: "x"}, DiffSynthLayout(mode="t2v"))
+        vbvr_to_metadata_row({VBVR_PROMPT: "x"}, DiffSynthLayout())
+
+
+def test_custom_column_names() -> None:
+    layout = DiffSynthLayout(prompt_col="caption", video_col="clip")
+    assert layout.columns == ["clip", "caption"]
+    assert layout.data_file_keys == "clip"
 
 
 def test_write_metadata_csv_roundtrip(tmp_path: Path) -> None:
-    layout = DiffSynthLayout(mode="ti2v")
+    layout = DiffSynthLayout()
     rows = [vbvr_to_metadata_row(SAMPLE, layout)]
     out = tmp_path / "Wan2.2-TI2V-5B" / "metadata.csv"
 
@@ -71,5 +55,5 @@ def test_write_metadata_csv_roundtrip(tmp_path: Path) -> None:
     assert out.exists()
     with out.open(newline="") as handle:
         read_back = list(csv.DictReader(handle))
-    assert list(read_back[0].keys()) == ["input_image", "video", "prompt"]
-    assert read_back[0]["video"] == "videos/0001.mp4"
+    assert list(read_back[0].keys()) == ["video", "prompt"]
+    assert read_back[0]["video"] == SAMPLE[VBVR_VIDEO]

@@ -41,9 +41,9 @@ spec:
           pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -3
           pip install modelscope wandb pandas pyarrow 2>&1 | tail -3
 
-          echo "=== Install think-gen ==="
-          git clone https://github.com/Kkuntal990/think-gen.git /workspace/think-gen
-          pip install -e /workspace/think-gen 2>&1 | tail -3
+          # think-gen is staged on the PVC (private repo → no in-pod git auth).
+          # Not needed for pure DiffSynth training; installed if present.
+          pip install -e /outputs/think-gen-src 2>&1 | tail -2 || true
 
           mkdir -p "${OUTPUT_PATH}"
 
