@@ -52,13 +52,13 @@ spec:
       value: "/outputs/cache/torch"
     - name: PYTHONUNBUFFERED
       value: "1"
+    # CPU-only: the helper pod does data prep / inspection (no GPU needed) — don't
+    # waste an A100 on it. Delete it when idle; re-apply when needed.
     resources:
       limits:
-        nvidia.com/a100: "1"
         memory: "32Gi"
         cpu: "8"
       requests:
-        nvidia.com/a100: "1"
         memory: "32Gi"
         cpu: "8"
     volumeMounts:
@@ -81,15 +81,6 @@ spec:
   - key: nautilus.io/issue
     operator: Exists
     effect: NoSchedule
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-        - matchExpressions:
-          - key: nvidia.com/gpu.product
-            operator: In
-            values:
-            - NVIDIA-A100-SXM4-80GB
   volumes:
   - name: outputs
     persistentVolumeClaim:

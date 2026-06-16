@@ -91,13 +91,16 @@ spec:
           value: "/outputs/cache/torch"
         - name: PYTHONUNBUFFERED
           value: "1"
+        # Eval is inference-only (~27GB for TI2V-5B) — use a 48GB A6000-class GPU
+        # via the generic nvidia.com/gpu resource (outside the a100-limit quota),
+        # leaving 80GB A100s for training.
         resources:
           limits:
-            nvidia.com/a100: "1"
+            nvidia.com/gpu: "1"
             memory: "64Gi"
             cpu: "8"
           requests:
-            nvidia.com/a100: "1"
+            nvidia.com/gpu: "1"
             memory: "64Gi"
             cpu: "8"
         volumeMounts:
@@ -126,7 +129,10 @@ spec:
               - key: nvidia.com/gpu.product
                 operator: In
                 values:
-                - NVIDIA-A100-SXM4-80GB
+                - NVIDIA-RTX-A6000
+                - NVIDIA-A40
+                - NVIDIA-L40
+                - NVIDIA-L40S
       volumes:
       - name: outputs
         persistentVolumeClaim:
