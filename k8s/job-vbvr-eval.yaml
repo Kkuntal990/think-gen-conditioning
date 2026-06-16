@@ -1,0 +1,135 @@
+# VBVR-Bench evaluation: generate videos with Wan2.2-TI2V-5B (base or fine-tuned)
+# across 4 GPUs (sharded), then score with VBVR-EvalKit -> mean_score.
+#   kubectl apply -f k8s/job-vbvr-eval.yaml
+# Env: DIT_PATH (empty = base TI2V-5B; else a fine-tuned .safetensors on the PVC);
+#      LIMIT>0 caps samples for a quick harness smoke; OUT_DIR / RESULTS_LOG on PVC.
+# Prereqs on PVC: /outputs/vbvr-bench (VBVR-Bench) + /outputs/think-gen-src (staged).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vbvr-eval-base
+  namespace: svcl-self-improve
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: vbvr-eval
+    spec:
+      restartPolicy: Never
+      priorityClassName: opportunistic
+      containers:
+      - name: eval
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          echo "=== GPU ==="; nvidia-smi
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+          pip install -U pip 2>&1 | tail -2
+          echo "=== install DiffSynth + eval deps ==="
+          git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
+          pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -3
+          pip install modelscope huggingface_hub imageio imageio-ffmpeg 2>&1 | tail -3
+          echo "=== install VBVR-EvalKit ==="
+          git clone https://github.com/Video-Reason/VBVR-EvalKit.git /workspace/VBVR-EvalKit
+          (pip install -e /workspace/VBVR-EvalKit 2>&1 | tail -3) || \
+            (pip install -r /workspace/VBVR-EvalKit/requirements.txt 2>&1 | tail -3) || true
+
+          SCRIPT=/outputs/think-gen-src/scripts/eval/run_vbvr_bench.py
+          mkdir -p "${OUT_DIR}"
+          echo "=== generate VBVR-Bench videos (4-GPU sharded; dit='${DIT_PATH:-BASE}') ==="
+          for i in 0 1 2 3; do
+            CUDA_VISIBLE_DEVICES=$i python "$SCRIPT" \
+              --gt-base /outputs/vbvr-bench --out "${OUT_DIR}" \
+              --dit-path "${DIT_PATH}" \
+              --height ${HEIGHT} --width ${WIDTH} --num-frames ${NUM_FRAMES} --fps ${FPS} \
+              --num-shards 4 --shard $i --limit ${LIMIT} \
+              > "${OUT_DIR}/gen.shard$i.log" 2>&1 &
+          done
+          wait
+          echo "=== generation done; sample tree ==="
+          find "${OUT_DIR}" -name '*.mp4' | head -5; echo "video count:"; find "${OUT_DIR}" -name '*.mp4' | wc -l
+
+          echo "=== score with VBVR-EvalKit ==="
+          cd /workspace/VBVR-EvalKit
+          python run_evaluation.py --model_path "${OUT_DIR}" --gt_base /outputs/vbvr-bench 2>&1 | tee "${RESULTS_LOG}"
+          echo "=== VBVR eval complete; results at ${RESULTS_LOG} ==="
+        env:
+        - name: OUT_DIR
+          value: "/outputs/eval/ti2v5b-base"
+        - name: DIT_PATH
+          value: ""
+        - name: HEIGHT
+          value: "480"
+        - name: WIDTH
+          value: "832"
+        - name: NUM_FRAMES
+          value: "49"
+        - name: FPS
+          value: "16"
+        - name: LIMIT
+          value: "0"
+        - name: RESULTS_LOG
+          value: "/outputs/eval/ti2v5b-base.results.log"
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: MODELSCOPE_CACHE
+          value: "/outputs/cache/modelscope"
+        - name: TORCH_HOME
+          value: "/outputs/cache/torch"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        resources:
+          limits:
+            nvidia.com/a100: "4"
+            memory: "200Gi"
+            cpu: "16"
+          requests:
+            nvidia.com/a100: "4"
+            memory: "200Gi"
+            cpu: "16"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      tolerations:
+      - key: nautilus.io/reservation
+        operator: Exists
+        effect: NoSchedule
+      - key: nautilus.io/hardware
+        operator: Equal
+        value: large-gpu
+      - effect: PreferNoSchedule
+        key: nvidia.com/gpu
+        operator: Exists
+      - key: nautilus.io/issue
+        operator: Exists
+        effect: NoSchedule
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: nvidia.com/gpu.product
+                operator: In
+                values:
+                - NVIDIA-A100-SXM4-80GB
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi
