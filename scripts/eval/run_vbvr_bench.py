@@ -32,6 +32,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gt-base", type=Path, required=True, help="VBVR-Bench root (the GT).")
     p.add_argument("--out", type=Path, required=True, help="Output root for generated mp4s.")
     p.add_argument(
+        "--model-dir",
+        type=str,
+        default="/outputs/models/Wan2.2-TI2V-5B",
+        help="Dir with HF-prefetched TI2V-5B weights (DiT shards, T5, VAE, tokenizer).",
+    )
+    p.add_argument(
         "--dit-path",
         type=str,
         default="",
@@ -76,29 +82,35 @@ def list_samples(gt_base: Path) -> list[tuple[str, str, str]]:
     return samples
 
 
-def build_pipeline(dit_path: str):
-    """Build the TI2V-5B pipeline (base, or with a fine-tuned DiT)."""
+def build_pipeline(model_dir: str, dit_path: str):
+    """Build the TI2V-5B pipeline from local PVC weights (base, or fine-tuned DiT).
+
+    Args:
+        model_dir: dir with HF-prefetched TI2V-5B files (DiT shards, T5, VAE,
+            ``google/umt5-xxl`` tokenizer).
+        dit_path: optional fine-tuned DiT checkpoint; overrides the base DiT shards.
+    """
     import torch
     from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
 
+    md = Path(model_dir)
+    shards = sorted(str(p) for p in md.glob("diffusion_pytorch_model-*-of-*.safetensors"))
+    if not shards:
+        shards = [str(md / "diffusion_pytorch_model.safetensors")]
     dit_cfg = (
         ModelConfig(path=dit_path)
         if dit_path
-        else ModelConfig(
-            model_id=BASE_MODEL, origin_file_pattern="diffusion_pytorch_model*.safetensors"
-        )
+        else ModelConfig(path=shards if len(shards) > 1 else shards[0])
     )
     pipe = WanVideoPipeline.from_pretrained(
         torch_dtype=torch.bfloat16,
         device="cuda",
         model_configs=[
-            ModelConfig(model_id=BASE_MODEL, origin_file_pattern="models_t5_umt5-xxl-enc-bf16.pth"),
+            ModelConfig(path=str(md / "models_t5_umt5-xxl-enc-bf16.pth")),
             dit_cfg,
-            ModelConfig(model_id=BASE_MODEL, origin_file_pattern="Wan2.2_VAE.pth"),
+            ModelConfig(path=str(md / "Wan2.2_VAE.pth")),
         ],
-        tokenizer_config=ModelConfig(
-            model_id="Wan-AI/Wan2.1-T2V-1.3B", origin_file_pattern="google/umt5-xxl/"
-        ),
+        tokenizer_config=ModelConfig(str(md / "google" / "umt5-xxl")),
     )
     return pipe
 
@@ -122,7 +134,7 @@ def main() -> None:
         args.dit_path or "BASE",
     )
 
-    pipe = build_pipeline(args.dit_path)
+    pipe = build_pipeline(args.model_dir, args.dit_path)
     done = 0
     for folder, task, idx in shard:
         out_mp4 = args.out / folder / task / f"{int(idx):05d}.mp4"
