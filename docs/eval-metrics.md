@@ -1,0 +1,77 @@
+# Evaluation & metrics for the WAN-on-VBVR baseline (2026-06-13)
+
+From a deep-research metrics survey + direct inspection of the VBVR authors'
+repos. **The headline metric is VBVR-Bench, not a generation-quality score.**
+
+## Primary metric — VBVR-Bench (via VBVR-EvalKit)
+
+The VBVR paper ("Very Big Video Reasoning": 200 tasks, 1M+ clips; reasoning over
+continuity / interaction / causality) ships its own benchmark, **VBVR-Bench**,
+evaluated by [`Video-Reason/VBVR-EvalKit`](https://github.com/Video-Reason/VBVR-EvalKit):
+
+- **Rule-based, human-aligned scorers** (task rules in `task_rules.json`) —
+  explicitly *not* model-based judging, FVD, or VBench. "Reproducible and
+  interpretable diagnosis of video reasoning capabilities."
+- **Headline number: `mean_score`** reported per split — **In-Domain_50**,
+  **Out-of-Domain_50**, **Overall** — plus `by_task` and `by_category`
+  breakdowns. There is a public **VBVR-Bench leaderboard**.
+- Run:
+  ```bash
+  pip install -e .   # VBVR-EvalKit
+  vbvr-evaluate --videos_path /path/to/model_outputs --gt_path /path/to/VBVR-Bench
+  # or: python run_evaluation.py --model_path <outputs> --gt_base <VBVR-Bench>
+  ```
+  Inputs: generated videos in `In-Domain_50/` + `Out-of-Domain_50/` matching the
+  GT structure; ground truth pulled from HF.
+
+**=> Our baseline's reported number must be VBVR-Bench mean_score**, so we are
+comparable to the leaderboard.
+
+## Reference WAN recipe — VBVR-Wan2.2
+
+[`Video-Reason/VBVR-Wan2.2`](https://github.com/Video-Reason/VBVR-Wan2.2) is the
+authors' fine-tuning reference (a DiffSynth-Studio fork):
+
+- Model: **Wan2.2-I2V-A14B** (14B MoE, image-to-video). I2V matches VBVR's
+  first-frame -> ground-truth-video structure.
+- Method: **LoRA**, training *two* adapters — high-noise expert (timestep
+  0–0.358) and low-noise expert (0.358–1.0). (A14B full FT is infeasible under
+  our 8B cap; LoRA is the feasible path — consistent with `wan-stack-research.md`.)
+- Data: directory-per-sample layout
+  `data/VBVR-Dataset/<generator>/<task_id>/{first_frame.png, prompt.txt,
+  ground_truth.mp4, final_frame.png?, metadata.json?}` + `configs/vbvr_dataset.json`
+  (NOT the flat `metadata.csv` that plain DiffSynth `UnifiedDataset` uses).
+- Train: `bash scripts/Wan2.2-I2V-14B_vbvr_dataset.sh` (env-tunable
+  `NUM_GPUS`/`NUM_NODES`/`MASTER_ADDR`; default 8 GPU/node, multi-node capable).
+- Eval: `examples/wanvideo/model_training/validate_lora/eval_vbvr_bench.py`
+  generates on VBVR-Bench, then VBVR-EvalKit scores -> leaderboard.
+
+## Supplementary generation-quality metrics (survey)
+
+Report these *alongside* VBVR-Bench for video-quality context, never as the
+headline:
+
+- **VBench** (`pip install vbench`; CVPR 2024, arXiv:2311.17982) — 16
+  disentangled dims (subject/background consistency, temporal flickering, motion
+  smoothness, dynamic degree, aesthetic + imaging quality, text-video alignment,
+  …). Community standard, public leaderboard.
+- **VBench-2.0** (arXiv:2503.21755) — "intrinsic faithfulness": **Physics** +
+  **Commonsense** (and Human Fidelity / Controllability / Creativity), 18
+  fine-grained dims. The reasoning-relevant generation-quality axes.
+- **VBench++** (arXiv:2411.13503) — adds I2V + trustworthiness.
+- **FVD** — **supplementary only.** Documented as content-biased toward
+  per-frame quality, *insensitive to temporal/motion corruption*, gameable
+  (reducible by ~half without improving motion), and non-Gaussian (Fréchet
+  assumption violated). Refs: "On the Content Bias in FVD" (CVPR 2024,
+  arXiv:2404.12391), "Beyond FVD" (ICLR 2025, arXiv:2410.05203). Prefer **JEDi**
+  (V-JEPA + MMD): no Gaussian assumption, ~16% of FVD's samples, +34% human
+  alignment.
+
+## Decision (2026-06-16)
+
+Baseline = **independent Wan2.2-TI2V-5B full-FT** (cheaper, full FT, the
+VideoRLVR RL base → sets up the SFT→RL arc). The canonical **VBVR-Wan2.2**
+A14B-LoRA recipe (0.685, leaderboard-comparable) is kept as the fallback
+comparator. Either way the headline metric is VBVR-Bench `mean_score` via
+VBVR-EvalKit, and the 1.3B smoke test validates the path. Execution plan:
+[`baseline-plan.md`](baseline-plan.md).

@@ -1,0 +1,153 @@
+# BASELINE: full fine-tune Wan2.2-TI2V-5B on VBVR with DiffSynth-Studio.
+#
+# This is the real baseline run (image+text -> video; input_image = VBVR first
+# frame, video = VBVR ground-truth clip). Train flags are the verified DiffSynth
+# TI2V-5B full-FT recipe; multi-GPU via DeepSpeed ZeRO-3.
+#
+# PREREQUISITE: prepare the VBVR data ONCE on the helper pod first, e.g.
+#   python scripts/data/prepare_vbvr.py --vbvr-root /outputs/vbvr \
+#     --parquet /outputs/vbvr/train.parquet \
+#     --out /outputs/vbvr/Wan2.2-TI2V-5B --mode ti2v --limit <N>
+# so that ${DATASET_METADATA_PATH} exists on the PVC.
+#   kubectl apply -f k8s/job-wan-ti2v-5b-baseline.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: wan-ti2v-5b-baseline
+  namespace: svcl-self-improve
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: wan-ti2v-5b-baseline
+    spec:
+      restartPolicy: Never
+      # MANDATORY: a100-limit quota caps A100 at 0 for non-opportunistic pods.
+      priorityClassName: opportunistic
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          echo "=== GPU ==="; nvidia-smi
+          pip install -U pip 2>&1 | tail -2
+
+          echo "=== Install DiffSynth-Studio + deps ==="
+          git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
+          pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -3
+          pip install modelscope wandb pandas pyarrow 2>&1 | tail -3
+
+          echo "=== Install think-gen ==="
+          git clone https://github.com/Kkuntal990/think-gen.git /workspace/think-gen
+          pip install -e /workspace/think-gen 2>&1 | tail -3
+
+          if [ ! -f "${DATASET_METADATA_PATH}" ]; then
+            echo "ERROR: ${DATASET_METADATA_PATH} missing — run prepare_vbvr.py on the helper pod first." >&2
+            exit 1
+          fi
+          mkdir -p "${OUTPUT_PATH}"
+          echo "=== metadata.csv header ==="; head -n 3 "${DATASET_METADATA_PATH}" || true
+
+          echo "=== Train (full FT, ZeRO-3 x ${NUM_GPUS} GPU) ==="
+          cd /workspace/DiffSynth-Studio
+          accelerate launch \
+            --num_processes ${NUM_GPUS} \
+            --config_file examples/wanvideo/model_training/full/accelerate_config_zero3.yaml \
+            examples/wanvideo/model_training/train.py \
+            --dataset_base_path "${DATASET_BASE_PATH}" \
+            --dataset_metadata_path "${DATASET_METADATA_PATH}" \
+            --data_file_keys "${DATA_FILE_KEYS}" \
+            --height 480 --width 832 --num_frames 49 \
+            --dataset_repeat ${DATASET_REPEAT} \
+            --model_id_with_origin_paths "Wan-AI/Wan2.2-TI2V-5B:diffusion_pytorch_model*.safetensors,Wan-AI/Wan2.2-TI2V-5B:models_t5_umt5-xxl-enc-bf16.pth,Wan-AI/Wan2.2-TI2V-5B:Wan2.2_VAE.pth" \
+            --learning_rate 1e-5 --num_epochs ${NUM_EPOCHS} \
+            --remove_prefix_in_ckpt "pipe.dit." \
+            --trainable_models "dit" \
+            --extra_inputs "input_image" \
+            --output_path "${OUTPUT_PATH}" 2>&1 | tee -a "${OUTPUT_PATH}/training.log"
+          echo "=== Baseline training complete ==="
+        env:
+        - name: NUM_GPUS
+          value: "4"
+        - name: DATASET_BASE_PATH
+          value: "/outputs/vbvr"
+        - name: DATASET_METADATA_PATH
+          value: "/outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv"
+        - name: DATA_FILE_KEYS
+          value: "input_image,video"
+        - name: DATASET_REPEAT
+          value: "1"
+        - name: NUM_EPOCHS
+          value: "2"
+        - name: OUTPUT_PATH
+          value: "/outputs/checkpoints/wan22-ti2v5b-vbvr-baseline"
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: MODELSCOPE_CACHE
+          value: "/outputs/cache/modelscope"
+        - name: TORCH_HOME
+          value: "/outputs/cache/torch"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: WANDB_PROJECT
+          value: "think-gen"
+        - name: WANDB_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: wandb-api-key
+              key: key
+              optional: true
+        resources:
+          limits:
+            nvidia.com/a100: "4"
+            memory: "200Gi"
+            cpu: "16"
+          requests:
+            nvidia.com/a100: "4"
+            memory: "200Gi"
+            cpu: "16"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      tolerations:
+      - key: nautilus.io/reservation
+        operator: Exists
+        effect: NoSchedule
+      - key: nautilus.io/hardware
+        operator: Equal
+        value: large-gpu
+      - effect: PreferNoSchedule
+        key: nvidia.com/gpu
+        operator: Exists
+      - key: nautilus.io/issue
+        operator: Exists
+        effect: NoSchedule
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: nvidia.com/gpu.product
+                operator: In
+                values:
+                - NVIDIA-A100-SXM4-80GB
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

@@ -1,0 +1,43 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.code-workspace
+*.swp
+*~
+
+# Local tool configs
+.claude/
+
+# Project guidance — kept local, not committed
+CLAUDE.md
+
+# Logs & outputs
+*.log
+wandb/
+outputs/
+checkpoints/

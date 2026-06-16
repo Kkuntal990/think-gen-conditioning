@@ -1,0 +1,100 @@
+# Long-lived helper pod for think-gen: VBVR download/prep, log + checkpoint
+# inspection, and reading the example dataset's metadata.csv. Use THIS pod for
+# kubectl exec / PVC work, never the training-job pods.
+#   kubectl apply -f k8s/jupyter-dev.yaml
+#   kubectl -n svcl-self-improve wait --for=condition=Ready pod/think-gen-jupyter --timeout=300s
+apiVersion: v1
+kind: Pod
+metadata:
+  name: think-gen-jupyter
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: development
+spec:
+  restartPolicy: Never
+  # MANDATORY: a100-limit quota caps A100 at 0 for non-opportunistic pods.
+  priorityClassName: opportunistic
+  containers:
+  - name: jupyter
+    image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+    command: ["bash", "-c"]
+    args:
+    - |
+      set -e
+      echo "=== GPU ==="; nvidia-smi
+      pip install -U pip 2>&1 | tail -2
+      echo "=== Install DiffSynth-Studio ==="
+      git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
+      pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -3
+      pip install modelscope wandb jupyterlab ipywidgets pandas pyarrow 2>&1 | tail -3
+      echo "=== Install think-gen ==="
+      git clone https://github.com/Kkuntal990/think-gen.git /workspace/think-gen || true
+      pip install -e /workspace/think-gen 2>&1 | tail -3 || true
+      echo "=== JupyterLab on :8888 (token=thinkgen) ==="
+      cd /outputs
+      jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token=thinkgen
+    env:
+    - name: HF_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: hf-token
+          key: token
+          optional: true
+    - name: HF_HOME
+      value: "/outputs/cache/hf"
+    - name: MODELSCOPE_CACHE
+      value: "/outputs/cache/modelscope"
+    - name: TORCH_HOME
+      value: "/outputs/cache/torch"
+    - name: PYTHONUNBUFFERED
+      value: "1"
+    resources:
+      limits:
+        nvidia.com/a100: "1"
+        memory: "32Gi"
+        cpu: "8"
+      requests:
+        nvidia.com/a100: "1"
+        memory: "32Gi"
+        cpu: "8"
+    volumeMounts:
+    - name: outputs
+      mountPath: /outputs
+    - name: cache
+      mountPath: /cache
+    - name: dev-shm
+      mountPath: /dev/shm
+  tolerations:
+  - key: nautilus.io/reservation
+    operator: Exists
+    effect: NoSchedule
+  - key: nautilus.io/hardware
+    operator: Equal
+    value: large-gpu
+  - effect: PreferNoSchedule
+    key: nvidia.com/gpu
+    operator: Exists
+  - key: nautilus.io/issue
+    operator: Exists
+    effect: NoSchedule
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: nvidia.com/gpu.product
+            operator: In
+            values:
+            - NVIDIA-A100-SXM4-80GB
+  volumes:
+  - name: outputs
+    persistentVolumeClaim:
+      claimName: think-gen-outputs-pvc
+  - name: cache
+    emptyDir:
+      sizeLimit: 100Gi
+  - name: dev-shm
+    emptyDir:
+      medium: Memory
+      sizeLimit: 16Gi

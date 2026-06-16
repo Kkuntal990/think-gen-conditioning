@@ -1,0 +1,16 @@
+# think-gen's dedicated data + checkpoint volume.
+# rook-cephfs = RWX (so the training Job and the helper pod can mount it at the
+# same time) and supports volume expansion if 2 TB proves tight.
+#   kubectl apply -f k8s/pvc.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: think-gen-outputs-pvc
+  namespace: svcl-self-improve
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: rook-cephfs
+  resources:
+    requests:
+      storage: 5000Gi
