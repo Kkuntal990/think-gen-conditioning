@@ -72,7 +72,7 @@ spec:
         - name: FPS
           value: "16"
         - name: LIMIT
-          value: "0"
+          value: "8"
         - name: RESULTS_LOG
           value: "/outputs/eval/ti2v5b-base.results.log"
         - name: HF_TOKEN
