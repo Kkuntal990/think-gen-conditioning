@@ -33,6 +33,7 @@ spec:
         args:
         - |
           set -e
+          set -o pipefail
           echo "=== GPU ==="; nvidia-smi
           echo "=== System deps (base image has no git) ==="
           apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
@@ -41,7 +42,7 @@ spec:
           echo "=== Install DiffSynth-Studio + deps ==="
           git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
           pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -3
-          pip install modelscope wandb pandas pyarrow 2>&1 | tail -3
+          pip install modelscope wandb pandas pyarrow deepspeed 2>&1 | tail -3
 
           # think-gen is staged on the PVC (private repo → no in-pod git auth).
           # Not needed for pure DiffSynth training; installed if present.
