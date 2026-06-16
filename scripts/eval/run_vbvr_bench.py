@@ -203,6 +203,7 @@ def build_pipeline(model_dir: str, dit_path: str):
 
 def main() -> None:
     """Generate VBVR-Bench videos for this shard."""
+    import torch
     from diffsynth.utils.data import save_video
     from PIL import Image
 
@@ -222,38 +223,45 @@ def main() -> None:
 
     pipe = build_pipeline(args.model_dir, args.dit_path)
     done = 0
+    failed = 0
     for folder, task, idx in shard:
         out_mp4 = args.out / folder / task / f"{int(idx):05d}.mp4"
         if out_mp4.exists():
             continue
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
         sdir = args.gt_base / folder / task / idx
-        prompt = (sdir / "prompt.txt").read_text().strip()
-        ff = Image.open(sdir / "first_frame.png").convert("RGB")
-        # Default: generate at the bench sample's NATIVE first-frame resolution +
-        # ground-truth frame count (mirrors the VBVR authors' eval). This handles
-        # the heterogeneous bench (640x480, 1024^2, ...) without crop/stretch.
-        if args.width and args.height:
-            target_w, target_h = args.width, args.height
-        else:
-            target_w, target_h = gen_size(ff.width, ff.height, args.max_pixels)
-        num_frames = args.num_frames or gt_num_frames(sdir / "ground_truth.mp4")
-        image = fit_image(ff, target_w, target_h)
-        video = pipe(
-            prompt=prompt,
-            negative_prompt=args.negative_prompt,
-            input_image=image,
-            height=target_h,
-            width=target_w,
-            num_frames=num_frames,
-            seed=args.seed,
-            tiled=True,
-        )
-        save_video(video, str(out_mp4), fps=args.fps, quality=5)
-        done += 1
+        try:
+            prompt = (sdir / "prompt.txt").read_text().strip()
+            ff = Image.open(sdir / "first_frame.png").convert("RGB")
+            # Default: generate at the bench sample's NATIVE first-frame resolution +
+            # ground-truth frame count (mirrors the VBVR authors' eval). This handles
+            # the heterogeneous bench (640x480, 1024^2, ...) without crop/stretch.
+            if args.width and args.height:
+                target_w, target_h = args.width, args.height
+            else:
+                target_w, target_h = gen_size(ff.width, ff.height, args.max_pixels)
+            num_frames = args.num_frames or gt_num_frames(sdir / "ground_truth.mp4")
+            image = fit_image(ff, target_w, target_h)
+            video = pipe(
+                prompt=prompt,
+                negative_prompt=args.negative_prompt,
+                input_image=image,
+                height=target_h,
+                width=target_w,
+                num_frames=num_frames,
+                seed=args.seed,
+                tiled=True,
+            )
+            save_video(video, str(out_mp4), fps=args.fps, quality=5)
+            done += 1
+        except Exception as exc:  # noqa: BLE001 - one bad sample must not kill the shard
+            failed += 1
+            logger.warning("FAILED %s/%s/%s (%s); skipping", folder, task, idx, exc)
+            torch.cuda.empty_cache()
+            continue
         if done % 10 == 0:
             logger.info("shard %d: %d/%d generated", args.shard, done, len(shard))
-    logger.info("shard %d DONE: %d generated -> %s", args.shard, done, args.out)
+    logger.info("shard %d DONE: %d generated, %d failed -> %s", args.shard, done, failed, args.out)
 
 
 if __name__ == "__main__":

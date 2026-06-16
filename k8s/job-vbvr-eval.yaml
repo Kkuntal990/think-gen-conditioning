@@ -61,7 +61,7 @@ spec:
           echo "=== VBVR eval complete; results at ${RESULTS_LOG} ==="
         env:
         - name: OUT_DIR
-          value: "/outputs/eval/ti2v5b-base"
+          value: "/outputs/eval/ti2v5b-base-native"
         - name: DIT_PATH
           value: ""
         # 0/0/0 = generate at each bench sample's NATIVE first-frame resolution +
@@ -80,11 +80,11 @@ spec:
         - name: FPS
           value: "16"
         - name: LIMIT
-          value: "8"
+          value: "0"
         - name: NUM_GPUS
-          value: "1"
+          value: "2"
         - name: RESULTS_LOG
-          value: "/outputs/eval/ti2v5b-base.results.log"
+          value: "/outputs/eval/ti2v5b-base-native.results.log"
         - name: HF_TOKEN
           valueFrom:
             secretKeyRef:
@@ -104,12 +104,12 @@ spec:
         # leaving 80GB A100s for training.
         resources:
           limits:
-            nvidia.com/gpu: "1"
-            memory: "64Gi"
+            nvidia.com/gpu: "2"
+            memory: "96Gi"
             cpu: "8"
           requests:
-            nvidia.com/gpu: "1"
-            memory: "64Gi"
+            nvidia.com/gpu: "2"
+            memory: "96Gi"
             cpu: "8"
         volumeMounts:
         - name: outputs
