@@ -46,7 +46,8 @@ spec:
             CUDA_VISIBLE_DEVICES=$i python "$SCRIPT" \
               --gt-base /outputs/vbvr-bench --out "${OUT_DIR}" \
               --dit-path "${DIT_PATH}" \
-              --height ${HEIGHT} --width ${WIDTH} --num-frames ${NUM_FRAMES} --fps ${FPS} \
+              --height ${HEIGHT} --width ${WIDTH} --num-frames ${NUM_FRAMES} \
+              --max-pixels ${MAX_PIXELS} --fps ${FPS} \
               --num-shards ${NUM_GPUS} --shard $i --limit ${LIMIT} \
               > "${OUT_DIR}/gen.shard$i.log" 2>&1 &
           done
@@ -63,12 +64,19 @@ spec:
           value: "/outputs/eval/ti2v5b-base"
         - name: DIT_PATH
           value: ""
+        # 0/0/0 = generate at each bench sample's NATIVE first-frame resolution +
+        # ground-truth frame count, mirroring the VBVR authors' eval (no stretch,
+        # handles the heterogeneous 640x480 / 1024^2 bench). MAX_PIXELS caps native
+        # resolution so the 46 GB A6000-class GPU doesn't OOM at 1024^2 (262144 =
+        # 512^2; raise toward 0=uncapped once you confirm headroom, lower if OOM).
         - name: HEIGHT
-          value: "480"
+          value: "0"
         - name: WIDTH
-          value: "832"
+          value: "0"
         - name: NUM_FRAMES
-          value: "49"
+          value: "0"
+        - name: MAX_PIXELS
+          value: "262144"
         - name: FPS
           value: "16"
         - name: LIMIT

@@ -3,6 +3,10 @@
 # kubectl exec / PVC work, never the training-job pods.
 #   kubectl apply -f k8s/jupyter-dev.yaml
 #   kubectl -n svcl-self-improve wait --for=condition=Ready pod/think-gen-jupyter --timeout=300s
+#   # browse the data yourself via JupyterLab (token=thinkgen):
+#   kubectl -n svcl-self-improve port-forward pod/think-gen-jupyter 8888:8888
+#   #   -> http://localhost:8888/lab?token=thinkgen   (PVC mounted at /outputs)
+#   kubectl -n svcl-self-improve delete pod think-gen-jupyter   # when idle
 apiVersion: v1
 kind: Pod
 metadata:
@@ -52,15 +56,20 @@ spec:
       value: "/outputs/cache/torch"
     - name: PYTHONUNBUFFERED
       value: "1"
-    # CPU-only: the helper pod does data prep / inspection (no GPU needed) — don't
-    # waste an A100 on it. Delete it when idle; re-apply when needed.
+    # Default: ONE 48 GB A6000-class GPU (generic nvidia.com/gpu, off the
+    # a100-limit quota) so the helper can decode/inspect videos and run light
+    # inference without burning an A100. Request an A100 ONLY if a task truly
+    # needs 80 GB. 2 CPU / 32Gi RAM is enough for data prep + I/O; bump cpu only
+    # if a job is CPU-bound. Delete the pod when idle; re-apply when needed.
     resources:
       limits:
         memory: "32Gi"
-        cpu: "8"
+        cpu: "2"
+        nvidia.com/gpu: "1"
       requests:
         memory: "32Gi"
-        cpu: "8"
+        cpu: "2"
+        nvidia.com/gpu: "1"
     volumeMounts:
     - name: outputs
       mountPath: /outputs
@@ -68,6 +77,18 @@ spec:
       mountPath: /cache
     - name: dev-shm
       mountPath: /dev/shm
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: nvidia.com/gpu.product
+            operator: In
+            values:
+            - NVIDIA-RTX-A6000
+            - NVIDIA-A40
+            - NVIDIA-L40
+            - NVIDIA-L40S
   tolerations:
   - key: nautilus.io/reservation
     operator: Exists

@@ -30,17 +30,25 @@ Confirmed `metadata.csv` columns = **`video,prompt`** (`--data_file_keys video`)
 **VBVR-Bench** downloaded to `/outputs/vbvr-bench` (500 samples; `In-Domain_50`
 + `Out-of-Domain_50`). Scale to more generators later (paper shows 0→500K helps).
 
-### Phase 3 — Eval harness ✅ (validated; full base number pending)
+### Phase 3 — Eval harness ✅ (validated; harness corrected; base number to re-measure)
 `run_vbvr_bench.py` (TI2V-5B I2V generation into EvalKit's
 `<split>/<task>/<idx:05d>.mp4` layout, shardable, base or `--dit-path` ckpt) +
-`job-vbvr-eval.yaml` → VBVR-EvalKit. **Validated** on an 8-sample In-Domain probe
-(base TI2V-5B): VBVR-Bench `mean_score` = **0.1478**. Runs on a **48 GB
-A6000-class** GPU (generic `nvidia.com/gpu`), not A100.
-**Pending:** the full 500-sample base number (`LIMIT=0`) — ~hours on 1 A6000.
+`job-vbvr-eval.yaml` → VBVR-EvalKit. Ran end-to-end on an 8-sample probe
+(`mean_score = 0.1478`) on a **48 GB A6000-class** GPU (generic `nvidia.com/gpu`),
+not A100.
+**Resolution corrected 2026-06-16** to mirror `Video-Reason/VBVR-Wan2.2`: the
+harness now generates at each bench sample's **native first-frame resolution + GT
+frame count** (cover+center-crop, no stretch; `--max-pixels` caps native res to
+avoid A6000 OOM at 1024²) — the old run anisotropically stretched to 480×832, so
+**0.1478 is superseded; re-measure the base number with the fixed harness.**
+**Pending:** the full 500-sample base number (`LIMIT=0`) on the corrected harness.
 
 ### Phase 4 — Fine-tune (the baseline run) ⏳ NEXT
 `kubectl apply -f k8s/job-wan-ti2v-5b-baseline.yaml` (TI2V-5B full-FT, 4×A100,
-ZeRO-3, on the VBVR subset). Checkpoint frequently (preemptible). **Record real
+ZeRO-3, on the VBVR subset). **Trains at square 384×384, `num_frames=61`** (job
+env) — mirrors the VBVR authors' recipe and matches the 1024² square source
+distortion-free (DiffSynth has no AR-bucketing; a square target makes the
+cover+center-crop a no-op). Checkpoint frequently (preemptible). **Record real
 training VRAM + throughput** (our numbers so far are inference-only). Wired and
 ready; not yet launched.
 

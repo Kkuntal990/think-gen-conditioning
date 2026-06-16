@@ -9,6 +9,13 @@ with DiffSynth's TI2V-5B pipeline and writes it to the structure EvalKit expects
 Then score with VBVR-EvalKit:
     python run_evaluation.py --model_path <out> --gt_base <gt_base>
 
+By default each clip is generated at the bench sample's NATIVE first-frame
+resolution and the ground-truth clip's frame count (mirroring the VBVR authors'
+``eval_vbvr_bench.py``); this handles the heterogeneous bench (640x480, 1024^2,
+...) without anisotropic stretch. Pass --height/--width to force a fixed size
+(scale-to-cover + center-crop, never stretched) and --max-pixels to cap native
+resolution if a 46 GB A6000 OOMs at 1024^2.
+
 Multi-GPU: launch one process per GPU with --num-shards N --shard i (round-robin
 over samples). Use --dit-path to point at a fine-tuned checkpoint (else base).
 """
@@ -43,9 +50,30 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="Local fine-tuned DiT checkpoint (.safetensors). Empty = base TI2V-5B.",
     )
-    p.add_argument("--height", type=int, default=480)
-    p.add_argument("--width", type=int, default=832)
-    p.add_argument("--num-frames", type=int, default=49)
+    p.add_argument(
+        "--height",
+        type=int,
+        default=0,
+        help="Fixed gen height (0 = the bench sample's native first-frame height).",
+    )
+    p.add_argument(
+        "--width",
+        type=int,
+        default=0,
+        help="Fixed gen width (0 = native first-frame width).",
+    )
+    p.add_argument(
+        "--num-frames",
+        type=int,
+        default=0,
+        help="Fixed frame count (0 = match the GT clip's frame count, snapped to 4n+1).",
+    )
+    p.add_argument(
+        "--max-pixels",
+        type=int,
+        default=0,
+        help="Cap native gen resolution to this many pixels (0 = uncapped); avoids OOM at 1024^2.",
+    )
     p.add_argument("--fps", type=int, default=16)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--negative-prompt", type=str, default="")
@@ -80,6 +108,64 @@ def list_samples(gt_base: Path) -> list[tuple[str, str, str]]:
                 if (sdir / "first_frame.png").is_file() and (sdir / "prompt.txt").is_file():
                     samples.append((folder, task, sample))
     return samples
+
+
+def _snap_to_4n1(n: int) -> int:
+    """Largest ``m <= n`` with ``m % 4 == 1`` (WAN's 4x VAE temporal-compression rule)."""
+    m = max(1, int(n))
+    while m > 1 and m % 4 != 1:
+        m -= 1
+    return m
+
+
+def gt_num_frames(gt_path: Path) -> int:
+    """Frame count of a ground-truth clip, snapped to the nearest valid ``4n+1``.
+
+    Mirrors the VBVR authors' eval (``eval_vbvr_bench.py``), which generates as
+    many frames as the ground-truth clip has, rather than a fixed count.
+    """
+    import imageio
+
+    reader = imageio.get_reader(str(gt_path))
+    try:
+        n = int(reader.count_frames())
+    finally:
+        reader.close()
+    return _snap_to_4n1(n)
+
+
+def gen_size(width: int, height: int, max_pixels: int) -> tuple[int, int]:
+    """Target ``(width, height)`` for generation.
+
+    Preserves the source aspect ratio (no anisotropic stretch), optionally caps
+    the total pixels, then snaps each side down to a multiple of 16 (WAN's spatial
+    factor).
+
+    Args:
+        width: native first-frame width.
+        height: native first-frame height.
+        max_pixels: cap on ``width * height`` (0 = uncapped).
+
+    Returns:
+        ``(target_width, target_height)`` both divisible by 16.
+    """
+    w, h = float(width), float(height)
+    if max_pixels and w * h > max_pixels:
+        scale = (max_pixels / (w * h)) ** 0.5
+        w, h = w * scale, h * scale
+    return max(16, int(w) // 16 * 16), max(16, int(h) // 16 * 16)
+
+
+def fit_image(image, target_w: int, target_h: int):
+    """Resize via scale-to-cover + center-crop (no stretch), like DiffSynth training.
+
+    For the native path the target keeps the source aspect ratio, so this is an
+    isotropic resize with only the negligible /16-snap crop; for a fixed
+    non-matching aspect it center-crops rather than distorting geometry.
+    """
+    from PIL import ImageOps
+
+    return ImageOps.fit(image, (target_w, target_h), centering=(0.5, 0.5))
 
 
 def build_pipeline(model_dir: str, dit_path: str):
@@ -143,16 +229,23 @@ def main() -> None:
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
         sdir = args.gt_base / folder / task / idx
         prompt = (sdir / "prompt.txt").read_text().strip()
-        image = (
-            Image.open(sdir / "first_frame.png").convert("RGB").resize((args.width, args.height))
-        )
+        ff = Image.open(sdir / "first_frame.png").convert("RGB")
+        # Default: generate at the bench sample's NATIVE first-frame resolution +
+        # ground-truth frame count (mirrors the VBVR authors' eval). This handles
+        # the heterogeneous bench (640x480, 1024^2, ...) without crop/stretch.
+        if args.width and args.height:
+            target_w, target_h = args.width, args.height
+        else:
+            target_w, target_h = gen_size(ff.width, ff.height, args.max_pixels)
+        num_frames = args.num_frames or gt_num_frames(sdir / "ground_truth.mp4")
+        image = fit_image(ff, target_w, target_h)
         video = pipe(
             prompt=prompt,
             negative_prompt=args.negative_prompt,
             input_image=image,
-            height=args.height,
-            width=args.width,
-            num_frames=args.num_frames,
+            height=target_h,
+            width=target_w,
+            num_frames=num_frames,
             seed=args.seed,
             tiled=True,
         )
