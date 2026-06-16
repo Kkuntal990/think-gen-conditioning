@@ -34,6 +34,8 @@ spec:
         - |
           set -e
           echo "=== GPU ==="; nvidia-smi
+          echo "=== System deps (base image has no git) ==="
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
           pip install -U pip 2>&1 | tail -2
 
           echo "=== Install DiffSynth-Studio + deps ==="

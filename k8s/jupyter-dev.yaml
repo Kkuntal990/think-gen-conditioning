@@ -21,19 +21,22 @@ spec:
     command: ["bash", "-c"]
     args:
     - |
-      set -e
-      echo "=== GPU ==="; nvidia-smi
+      echo "=== System deps (base image has no git) ==="
+      apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+      echo "=== GPU ==="; nvidia-smi || true
       pip install -U pip 2>&1 | tail -2
       echo "=== Install DiffSynth-Studio ==="
-      git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
-      pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -3
-      pip install modelscope wandb jupyterlab ipywidgets pandas pyarrow 2>&1 | tail -3
+      git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio && \
+        pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -3
+      pip install modelscope wandb jupyterlab ipywidgets pandas pyarrow huggingface_hub 2>&1 | tail -3
       echo "=== Install think-gen ==="
-      git clone https://github.com/Kkuntal990/think-gen.git /workspace/think-gen || true
-      pip install -e /workspace/think-gen 2>&1 | tail -3 || true
-      echo "=== JupyterLab on :8888 (token=thinkgen) ==="
+      git clone https://github.com/Kkuntal990/think-gen.git /workspace/think-gen && \
+        pip install -e /workspace/think-gen 2>&1 | tail -3 || true
+      echo "=== JupyterLab (background, token=thinkgen) + keep-alive ==="
       cd /outputs
-      jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token=thinkgen
+      nohup jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root --NotebookApp.token=thinkgen > /outputs/jupyter.log 2>&1 &
+      echo "READY: helper pod up; exec in for data prep."
+      sleep infinity
     env:
     - name: HF_TOKEN
       valueFrom:
