@@ -105,8 +105,8 @@ def build_pipeline(dit_path: str):
 
 def main() -> None:
     """Generate VBVR-Bench videos for this shard."""
-    from PIL import Image
     from diffsynth.utils.data import save_video
+    from PIL import Image
 
     args = parse_args()
     samples = list_samples(args.gt_base)
