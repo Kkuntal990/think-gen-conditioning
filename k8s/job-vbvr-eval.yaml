@@ -42,12 +42,12 @@ spec:
           SCRIPT=/outputs/think-gen-src/scripts/eval/run_vbvr_bench.py
           mkdir -p "${OUT_DIR}"
           echo "=== generate VBVR-Bench videos (4-GPU sharded; dit='${DIT_PATH:-BASE}') ==="
-          for i in 0 1 2 3; do
+          for i in $(seq 0 $((NUM_GPUS-1))); do
             CUDA_VISIBLE_DEVICES=$i python "$SCRIPT" \
               --gt-base /outputs/vbvr-bench --out "${OUT_DIR}" \
               --dit-path "${DIT_PATH}" \
               --height ${HEIGHT} --width ${WIDTH} --num-frames ${NUM_FRAMES} --fps ${FPS} \
-              --num-shards 4 --shard $i --limit ${LIMIT} \
+              --num-shards ${NUM_GPUS} --shard $i --limit ${LIMIT} \
               > "${OUT_DIR}/gen.shard$i.log" 2>&1 &
           done
           wait
@@ -73,6 +73,8 @@ spec:
           value: "16"
         - name: LIMIT
           value: "8"
+        - name: NUM_GPUS
+          value: "1"
         - name: RESULTS_LOG
           value: "/outputs/eval/ti2v5b-base.results.log"
         - name: HF_TOKEN
@@ -91,13 +93,13 @@ spec:
           value: "1"
         resources:
           limits:
-            nvidia.com/a100: "4"
-            memory: "200Gi"
-            cpu: "16"
+            nvidia.com/a100: "1"
+            memory: "64Gi"
+            cpu: "8"
           requests:
-            nvidia.com/a100: "4"
-            memory: "200Gi"
-            cpu: "16"
+            nvidia.com/a100: "1"
+            memory: "64Gi"
+            cpu: "8"
         volumeMounts:
         - name: outputs
           mountPath: /outputs
