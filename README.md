@@ -7,9 +7,13 @@ with WAN. Trained/evaluated on the **VBVR dataset**
 ([Video-Reason/VBVR-Dataset](https://huggingface.co/datasets/Video-Reason/VBVR-Dataset),
 arXiv:2602.20159).
 
-> **Status: scaffolding.** First milestone is a *measured* **WAN baseline on
-> VBVR** — Wan2.1-T2V-1.3B smoke test → Wan2.2-TI2V-5B full fine-tune — using
-> [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio).
+> **Status (2026-06-16): pipeline proven (Phases 0–3).** Using
+> [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio): infra,
+> smoke train (Wan2.1-1.3B full-FT → checkpoint), VBVR data prep (10k-row
+> `metadata.csv` + 500-sample VBVR-Bench), and the eval harness all work on the
+> cluster — eval validated at base-TI2V-5B `mean_score` 0.1478 on an 8-sample
+> probe. **Next:** the Wan2.2-TI2V-5B full fine-tune (Phase 4) + its eval. See
+> [`experiments.md`](experiments.md) and [`docs/baseline-plan.md`](docs/baseline-plan.md).
 
 ## Why DiffSynth-Studio (not ms-swift / verl)
 

@@ -3,6 +3,15 @@
 From a deep-research metrics survey + direct inspection of the VBVR authors'
 repos. **The headline metric is VBVR-Bench, not a generation-quality score.**
 
+> **Implemented & validated (2026-06-16).** Our harness is
+> `scripts/eval/run_vbvr_bench.py` + `k8s/job-vbvr-eval.yaml`: generate
+> image+text→video with Wan2.2-TI2V-5B into EvalKit's
+> `<split>/<task>/<idx:05d>.mp4` layout, then `run_evaluation.py
+> --model_path <out> --gt_base /outputs/vbvr-bench`. Validated end-to-end on an
+> 8-sample In-Domain probe (base TI2V-5B → `mean_score` 0.1478). Runs on a 48 GB
+> **A6000-class** GPU (inference ~27 GB; no A100 needed). Score the base with
+> `DIT_PATH=""` or a fine-tuned checkpoint with `DIT_PATH=<…>/epoch-*.safetensors`.
+
 ## Primary metric — VBVR-Bench (via VBVR-EvalKit)
 
 The VBVR paper ("Very Big Video Reasoning": 200 tasks, 1M+ clips; reasoning over
