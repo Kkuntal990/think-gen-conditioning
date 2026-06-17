@@ -64,22 +64,21 @@ spec:
           cp /workspace/DiffSynth-Studio/examples/wanvideo/model_training/full/accelerate_config_zero3.yaml "${ACCEL_CFG}"
           sed -i "s/^  zero_stage: 3$/  zero_stage: ${ZERO_STAGE}/" "${ACCEL_CFG}"
           sed -i "s/^  gradient_accumulation_steps: 1$/  gradient_accumulation_steps: ${GRAD_ACCUM}/" "${ACCEL_CFG}"
-          # zero3_init_flag MUST be false even for ZeRO-3: DiffSynth's
-          # resume_from_checkpoint does a plain load_state_dict in __init__ (before
-          # accelerator.prepare shards params), so the module must be built UNSHARDED
-          # or the load size-mismatches against the full (gathered) checkpoint.
-          sed -i "s/^  zero3_init_flag: true$/  zero3_init_flag: false/" "${ACCEL_CFG}"
+          # zero3_init_flag only valid for ZeRO-3; disable for stage<3.
+          [ "${ZERO_STAGE}" = "3" ] || sed -i "s/^  zero3_init_flag: true$/  zero3_init_flag: false/" "${ACCEL_CFG}"
           echo "=== accelerate config (ZeRO-${ZERO_STAGE}, accum ${GRAD_ACCUM}) ==="; cat "${ACCEL_CFG}"
 
-          # Resume after a preemption: reload the newest checkpoint in OUTPUT_PATH
-          # (DiffSynth resume is weights-only — reloads DiT weights, re-runs epoch loop).
+          # Auto-resume OFF by default (RESUME=0). DiffSynth's resume_from_checkpoint is a
+          # plain load_state_dict in __init__; under ZeRO-3 the params are [0]-partitioned
+          # at that point -> size mismatch -> crash-loop. So we do NOT auto-resume under
+          # ZeRO-3 (only safe for ZeRO-1/2). Checkpoints are still saved (save_steps) for
+          # eval/manual use; a preemption restarts fresh (the reserved node is stable).
           RESUME_ARG=""
-          LATEST_CKPT=$(ls -t "${OUTPUT_PATH}"/*.safetensors 2>/dev/null | head -n1 || true)
-          if [ -n "${LATEST_CKPT}" ]; then
-            RESUME_ARG="--resume_from_checkpoint ${LATEST_CKPT}"
-            echo "=== RESUMING from ${LATEST_CKPT} ==="
+          if [ "${RESUME:-0}" = "1" ]; then
+            LATEST_CKPT=$(ls -t "${OUTPUT_PATH}"/*.safetensors 2>/dev/null | head -n1 || true)
+            [ -n "${LATEST_CKPT}" ] && { RESUME_ARG="--resume_from_checkpoint ${LATEST_CKPT}"; echo "=== RESUMING from ${LATEST_CKPT} ==="; }
           else
-            echo "=== Fresh start (no checkpoint in ${OUTPUT_PATH}) ==="
+            echo "=== Auto-resume OFF (RESUME=0): fresh start (ZeRO-3 resume is broken in DiffSynth) ==="
           fi
 
           # FIND_UNUSED=1 -> --find_unused_parameters: documented DiffSynth full-FT hang
@@ -158,6 +157,10 @@ spec:
           value: "1"
         - name: FIND_UNUSED
           value: "1"
+        # RESUME=0: do NOT auto-resume (DiffSynth resume is broken under ZeRO-3). Set
+        # to 1 only with ZeRO-1/2 if you want preemption recovery.
+        - name: RESUME
+          value: "0"
         - name: OUTPUT_PATH
           value: "/outputs/checkpoints/wan22-ti2v5b-vbvr-baseline"
         - name: HF_TOKEN
