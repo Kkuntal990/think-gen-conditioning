@@ -18,7 +18,9 @@ repos. **The headline metric is VBVR-Bench, not a generation-quality score.**
 > `--max-pixels` caps native res to avoid OOM at 1024²) — handling the
 > heterogeneous bench (640×480, 1024², …). The 0.1478 probe used the earlier
 > harness that stretched to 480×832, so **it is superseded — re-measure** the
-> base number with the corrected harness.
+> base number with the corrected harness. *(In progress 2026-06-16: full
+> 500-sample base eval running at native res on a 1×A6000-class GPU →
+> `/outputs/eval/ti2v5b-base-native/`.)*
 
 ## Primary metric — VBVR-Bench (via VBVR-EvalKit)
 

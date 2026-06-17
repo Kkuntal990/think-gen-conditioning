@@ -7,13 +7,16 @@ with WAN. Trained/evaluated on the **VBVR dataset**
 ([Video-Reason/VBVR-Dataset](https://huggingface.co/datasets/Video-Reason/VBVR-Dataset),
 arXiv:2602.20159).
 
-> **Status (2026-06-16): pipeline proven (Phases 0–3).** Using
-> [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio): infra,
-> smoke train (Wan2.1-1.3B full-FT → checkpoint), VBVR data prep (10k-row
-> `metadata.csv` + 500-sample VBVR-Bench), and the eval harness all work on the
-> cluster — eval validated at base-TI2V-5B `mean_score` 0.1478 on an 8-sample
-> probe. **Next:** the Wan2.2-TI2V-5B full fine-tune (Phase 4) + its eval. See
-> [`experiments.md`](experiments.md) and [`docs/baseline-plan.md`](docs/baseline-plan.md).
+> **Status (2026-06-16): Phase 4 launched.** Using
+> [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio): Phases 0–3
+> (infra, 1.3B smoke train, VBVR data prep, eval harness) are done and the
+> data→train→eval path is proven. The **Wan2.2-TI2V-5B full fine-tune (Phase 4)**
+> is now queued on 4×A100 (square 384², effective batch 8, frequent checkpoints +
+> auto-resume, wandb), and the corrected **native-res base eval** is re-measuring
+> the 500-sample VBVR-Bench `mean_score` (the earlier 0.1478 8-sample probe used a
+> since-fixed stretched harness). **Next:** training loss/VRAM + base vs
+> fine-tuned scores (Phase 5). See [`experiments.md`](experiments.md) and
+> [`docs/baseline-plan.md`](docs/baseline-plan.md).
 
 ## Why DiffSynth-Studio (not ms-swift / verl)
 
