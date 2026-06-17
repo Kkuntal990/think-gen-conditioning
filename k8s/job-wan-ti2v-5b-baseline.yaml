@@ -69,7 +69,7 @@ spec:
           # NOTE: DiffSynth resume is WEIGHTS-ONLY (no optimizer/step/epoch state) — it
           # continues from the saved DiT weights but re-runs the epoch loop from 0.
           RESUME_ARG=""
-          LATEST_CKPT=$(ls -t "${OUTPUT_PATH}"/*.safetensors 2>/dev/null | head -n1)
+          LATEST_CKPT=$(ls -t "${OUTPUT_PATH}"/*.safetensors 2>/dev/null | head -n1 || true)
           if [ -n "${LATEST_CKPT}" ]; then
             RESUME_ARG="--resume_from_checkpoint ${LATEST_CKPT}"
             echo "=== RESUMING from ${LATEST_CKPT} ==="
