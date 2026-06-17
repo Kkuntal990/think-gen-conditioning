@@ -64,7 +64,11 @@ spec:
           cp /workspace/DiffSynth-Studio/examples/wanvideo/model_training/full/accelerate_config_zero3.yaml "${ACCEL_CFG}"
           sed -i "s/^  zero_stage: 3$/  zero_stage: ${ZERO_STAGE}/" "${ACCEL_CFG}"
           sed -i "s/^  gradient_accumulation_steps: 1$/  gradient_accumulation_steps: ${GRAD_ACCUM}/" "${ACCEL_CFG}"
-          [ "${ZERO_STAGE}" = "3" ] || sed -i "s/^  zero3_init_flag: true$/  zero3_init_flag: false/" "${ACCEL_CFG}"
+          # zero3_init_flag MUST be false even for ZeRO-3: DiffSynth's
+          # resume_from_checkpoint does a plain load_state_dict in __init__ (before
+          # accelerator.prepare shards params), so the module must be built UNSHARDED
+          # or the load size-mismatches against the full (gathered) checkpoint.
+          sed -i "s/^  zero3_init_flag: true$/  zero3_init_flag: false/" "${ACCEL_CFG}"
           echo "=== accelerate config (ZeRO-${ZERO_STAGE}, accum ${GRAD_ACCUM}) ==="; cat "${ACCEL_CFG}"
 
           # Resume after a preemption: reload the newest checkpoint in OUTPUT_PATH
@@ -149,9 +153,9 @@ spec:
         # FIND_UNUSED=1 keeps --find_unused_parameters on (the likely real fix for the
         # first-optimizer-step NCCL deadlock). num_workers=0 (default; >0 crashed).
         - name: ZERO_STAGE
-          value: "1"
+          value: "3"
         - name: GRAD_ACCUM
-          value: "2"
+          value: "1"
         - name: FIND_UNUSED
           value: "1"
         - name: OUTPUT_PATH
