@@ -61,6 +61,7 @@ spec:
           # omits it, and DeepSpeed leaves clipping off unless set). Patch a copy.
           ACCEL_CFG=/tmp/accel_zero3_clip.yaml
           cp /workspace/DiffSynth-Studio/examples/wanvideo/model_training/full/accelerate_config_zero3.yaml "${ACCEL_CFG}"
+          sed -i "s/^  gradient_accumulation_steps: 1$/  gradient_accumulation_steps: ${GRAD_ACCUM}/" "${ACCEL_CFG}"
           sed -i 's/^  zero_stage: 3$/  zero_stage: 3\n  gradient_clipping: 1.0/' "${ACCEL_CFG}"
           echo "=== accelerate config ==="; cat "${ACCEL_CFG}"
 
@@ -88,6 +89,7 @@ spec:
             --height ${HEIGHT} --width ${WIDTH} --num_frames ${NUM_FRAMES} \
             --dataset_repeat ${DATASET_REPEAT} \
             --dataset_num_workers ${NUM_WORKERS} \
+            --gradient_accumulation_steps ${GRAD_ACCUM} \
             --model_paths "${MODEL_PATHS}" \
             --tokenizer_path "${TOKENIZER_PATH}" \
             --learning_rate ${LEARNING_RATE} --num_epochs ${NUM_EPOCHS} \
@@ -139,6 +141,11 @@ spec:
         # (DiffSynth default is 0 = single-threaded → starves 4×A100).
         - name: NUM_WORKERS
           value: "8"
+        # DiffSynth fixes per-GPU batch to 1 (DataLoader collate takes one sample),
+        # so effective batch = NUM_GPUS x 1 x GRAD_ACCUM = 4 x 1 x 2 = 8. Set in BOTH
+        # the ZeRO-3 config and --gradient_accumulation_steps (DeepSpeed needs them to match).
+        - name: GRAD_ACCUM
+          value: "2"
         - name: OUTPUT_PATH
           value: "/outputs/checkpoints/wan22-ti2v5b-vbvr-baseline"
         - name: HF_TOKEN
