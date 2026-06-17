@@ -10,7 +10,9 @@ metadata:
   name: vbvr-eval-base
   namespace: svcl-self-improve
 spec:
-  backoffLimit: 1
+  # Opportunistic A6000-class pods get preempted on long (~12-25h) eval runs; the
+  # harness resumes (skips already-generated mp4s), so allow several retries.
+  backoffLimit: 6
   template:
     metadata:
       labels:
