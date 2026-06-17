@@ -90,9 +90,6 @@ spec:
             - NVIDIA-L40
             - NVIDIA-L40S
   tolerations:
-  - key: nautilus.io/reservation
-    operator: Exists
-    effect: NoSchedule
   - key: nautilus.io/hardware
     operator: Equal
     value: large-gpu

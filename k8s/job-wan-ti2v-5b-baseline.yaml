@@ -16,7 +16,9 @@ metadata:
   name: wan-ti2v-5b-baseline
   namespace: svcl-self-improve
 spec:
-  backoffLimit: 2
+  # Higher than usual: opportunistic A100s get preempted; each retry resumes from
+  # the newest checkpoint (see RESUME_ARG in the script). Counts ALL failures.
+  backoffLimit: 6
   template:
     metadata:
       labels:
@@ -55,23 +57,46 @@ spec:
           mkdir -p "${OUTPUT_PATH}"
           echo "=== metadata.csv header ==="; head -n 3 "${DATASET_METADATA_PATH}" || true
 
-          echo "=== Train (full FT, ZeRO-3 x ${NUM_GPUS} GPU) ==="
+          # ZeRO-3 config = DiffSynth's + gradient_clipping (full-FT stability; DiffSynth
+          # omits it, and DeepSpeed leaves clipping off unless set). Patch a copy.
+          ACCEL_CFG=/tmp/accel_zero3_clip.yaml
+          cp /workspace/DiffSynth-Studio/examples/wanvideo/model_training/full/accelerate_config_zero3.yaml "${ACCEL_CFG}"
+          sed -i 's/^  zero_stage: 3$/  zero_stage: 3\n  gradient_clipping: 1.0/' "${ACCEL_CFG}"
+          echo "=== accelerate config ==="; cat "${ACCEL_CFG}"
+
+          # Resume after a preemption: reload the newest checkpoint in OUTPUT_PATH.
+          # NOTE: DiffSynth resume is WEIGHTS-ONLY (no optimizer/step/epoch state) — it
+          # continues from the saved DiT weights but re-runs the epoch loop from 0.
+          RESUME_ARG=""
+          LATEST_CKPT=$(ls -t "${OUTPUT_PATH}"/*.safetensors 2>/dev/null | head -n1)
+          if [ -n "${LATEST_CKPT}" ]; then
+            RESUME_ARG="--resume_from_checkpoint ${LATEST_CKPT}"
+            echo "=== RESUMING from ${LATEST_CKPT} ==="
+          else
+            echo "=== Fresh start (no checkpoint in ${OUTPUT_PATH}) ==="
+          fi
+
+          echo "=== Train (full FT, ZeRO-3 x ${NUM_GPUS} GPU; save_steps=${SAVE_STEPS}) ==="
           cd /workspace/DiffSynth-Studio
           accelerate launch \
             --num_processes ${NUM_GPUS} \
-            --config_file examples/wanvideo/model_training/full/accelerate_config_zero3.yaml \
+            --config_file "${ACCEL_CFG}" \
             examples/wanvideo/model_training/train.py \
             --dataset_base_path "${DATASET_BASE_PATH}" \
             --dataset_metadata_path "${DATASET_METADATA_PATH}" \
             --data_file_keys "${DATA_FILE_KEYS}" \
             --height ${HEIGHT} --width ${WIDTH} --num_frames ${NUM_FRAMES} \
             --dataset_repeat ${DATASET_REPEAT} \
+            --dataset_num_workers ${NUM_WORKERS} \
             --model_paths "${MODEL_PATHS}" \
             --tokenizer_path "${TOKENIZER_PATH}" \
-            --learning_rate 1e-5 --num_epochs ${NUM_EPOCHS} \
+            --learning_rate ${LEARNING_RATE} --num_epochs ${NUM_EPOCHS} \
+            --save_steps ${SAVE_STEPS} \
             --remove_prefix_in_ckpt "pipe.dit." \
             --trainable_models "dit" \
             --extra_inputs "input_image" \
+            --enable_wandb_log --wandb_project "${WANDB_PROJECT}" \
+            ${RESUME_ARG} \
             --output_path "${OUTPUT_PATH}" 2>&1 | tee -a "${OUTPUT_PATH}/training.log"
           echo "=== Baseline training complete ==="
         env:
@@ -104,6 +129,16 @@ spec:
           value: "1"
         - name: NUM_EPOCHS
           value: "2"
+        - name: LEARNING_RATE
+          value: "1e-5"
+        # save_steps: checkpoint every N optimizer steps (~2.5k steps/epoch on 10k
+        # samples / 4 GPUs → ~10 ckpts/epoch). Bounds preemption loss + enables resume.
+        - name: SAVE_STEPS
+          value: "250"
+        # Video decode is CPU-bound; we request 16 CPU so parallelize the dataloader
+        # (DiffSynth default is 0 = single-threaded → starves 4×A100).
+        - name: NUM_WORKERS
+          value: "8"
         - name: OUTPUT_PATH
           value: "/outputs/checkpoints/wan22-ti2v5b-vbvr-baseline"
         - name: HF_TOKEN
@@ -120,8 +155,10 @@ spec:
           value: "/outputs/cache/torch"
         - name: PYTHONUNBUFFERED
           value: "1"
+        - name: WANDB_ENTITY
+          value: "sccn"
         - name: WANDB_PROJECT
-          value: "think-gen"
+          value: "think-get"
         - name: WANDB_API_KEY
           valueFrom:
             secretKeyRef:
@@ -143,9 +180,6 @@ spec:
         - name: dev-shm
           mountPath: /dev/shm
       tolerations:
-      - key: nautilus.io/reservation
-        operator: Exists
-        effect: NoSchedule
       - key: nautilus.io/hardware
         operator: Equal
         value: large-gpu

@@ -136,9 +136,6 @@ spec:
         - name: dev-shm
           mountPath: /dev/shm
       tolerations:
-      - key: nautilus.io/reservation
-        operator: Exists
-        effect: NoSchedule
       - key: nautilus.io/hardware
         operator: Equal
         value: large-gpu
