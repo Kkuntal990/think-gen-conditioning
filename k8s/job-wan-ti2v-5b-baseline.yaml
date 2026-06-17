@@ -161,16 +161,12 @@ spec:
         # to 1 only with ZeRO-1/2 if you want preemption recovery.
         - name: RESUME
           value: "0"
-        # NCCL: the training hangs at the 2nd step (0% util, no error) on this 4-GPU
-        # node, while the 1.3B smoke trained fine on 2 GPUs -> suspect a single-node
-        # multi-GPU NCCL transport deadlock. Disable P2P/IB (force shared-memory
-        # transport) — the standard fix; NCCL_DEBUG=WARN surfaces it if it persists.
-        - name: NCCL_P2P_DISABLE
-          value: "1"
-        - name: NCCL_IB_DISABLE
-          value: "1"
-        - name: NCCL_DEBUG
-          value: "WARN"
+        # NOTE: the earlier "hang at step 1/2" was a FALSE ALARM — GPUs were at
+        # 100% util (computing); the first DeepSpeed optimizer step for 5B lazily
+        # allocates ~60GB of optimizer state + does a heavy first all-gather, which
+        # legitimately takes several MINUTES. The proven run reached step 269 at
+        # ~6 s/it once left uninterrupted. (NCCL_P2P_DISABLE was reverted — it only
+        # slowed cross-GPU comm via shared-memory transport.) Be patient on step 1.
         - name: OUTPUT_PATH
           value: "/outputs/checkpoints/wan22-ti2v5b-vbvr-baseline"
         - name: HF_TOKEN
