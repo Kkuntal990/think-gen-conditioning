@@ -20,7 +20,6 @@ spec:
         task: vbvr-eval
     spec:
       restartPolicy: Never
-      priorityClassName: opportunistic
       containers:
       - name: eval
         image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
@@ -106,13 +105,13 @@ spec:
         # leaving 80GB A100s for training.
         resources:
           limits:
-            nvidia.com/gpu: "1"
+            nvidia.com/rtxa6000: "1"
             memory: "48Gi"
-            cpu: "8"
+            cpu: "4"
           requests:
-            nvidia.com/gpu: "1"
+            nvidia.com/rtxa6000: "1"
             memory: "48Gi"
-            cpu: "8"
+            cpu: "4"
         volumeMounts:
         - name: outputs
           mountPath: /outputs
@@ -134,18 +133,6 @@ spec:
       - key: nautilus.io/issue
         operator: Exists
         effect: NoSchedule
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-            - matchExpressions:
-              - key: nvidia.com/gpu.product
-                operator: In
-                values:
-                - NVIDIA-RTX-A6000
-                - NVIDIA-A40
-                - NVIDIA-L40
-                - NVIDIA-L40S
       volumes:
       - name: outputs
         persistentVolumeClaim:

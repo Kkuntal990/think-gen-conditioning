@@ -65,11 +65,11 @@ spec:
       limits:
         memory: "32Gi"
         cpu: "2"
-        nvidia.com/gpu: "1"
+        nvidia.com/rtxa6000: "1"
       requests:
         memory: "32Gi"
         cpu: "2"
-        nvidia.com/gpu: "1"
+        nvidia.com/rtxa6000: "1"
     volumeMounts:
     - name: outputs
       mountPath: /outputs
@@ -77,18 +77,6 @@ spec:
       mountPath: /cache
     - name: dev-shm
       mountPath: /dev/shm
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-        - matchExpressions:
-          - key: nvidia.com/gpu.product
-            operator: In
-            values:
-            - NVIDIA-RTX-A6000
-            - NVIDIA-A40
-            - NVIDIA-L40
-            - NVIDIA-L40S
   tolerations:
   - key: nautilus.io/hardware
     operator: Equal
