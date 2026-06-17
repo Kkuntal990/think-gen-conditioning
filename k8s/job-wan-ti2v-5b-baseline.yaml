@@ -18,7 +18,9 @@ metadata:
 spec:
   # Higher than usual: opportunistic A100s get preempted; each retry resumes from
   # the newest checkpoint (see RESUME_ARG in the script). Counts ALL failures.
-  backoffLimit: 6
+  # High: opportunistic node preempts ~every 30-60 min; each retry resumes the
+  # newest checkpoint (RESUME=1) and accumulates progress, so allow many.
+  backoffLimit: 20
   template:
     metadata:
       labels:
@@ -144,23 +146,21 @@ spec:
         # samples / 4 GPUs → ~10 ckpts/epoch). Bounds preemption loss + enables resume.
         - name: SAVE_STEPS
           value: "250"
-        # CONFIG LADDER (owner-directed) — change only these to walk the ladder:
-        #   rung1 ZERO_STAGE=1 GRAD_ACCUM=2  (current)
-        #   rung2 ZERO_STAGE=1 GRAD_ACCUM=1
-        #   rung3 ZERO_STAGE=3 GRAD_ACCUM=2
-        #   rung4 ZERO_STAGE=3 GRAD_ACCUM=1
-        # FIND_UNUSED=1 keeps --find_unused_parameters on (the likely real fix for the
-        # first-optimizer-step NCCL deadlock). num_workers=0 (default; >0 crashed).
+        # WORKING CONFIG (2026-06-17). Training is PROVEN (reached step 726 at ~4.2 s/it).
+        # The only blocker was PREEMPTION on the opportunistic node + no resume (ZeRO-3
+        # resume is broken). ZeRO-2 trains identically AND supports resume (params aren't
+        # [0]-partitioned at __init__ when zero3_init_flag=false), so RESUME=1 auto-resumes
+        # the newest checkpoint after each eviction -> progress accumulates across preemptions.
         - name: ZERO_STAGE
-          value: "3"
+          value: "2"
         - name: GRAD_ACCUM
           value: "1"
         - name: FIND_UNUSED
           value: "1"
-        # RESUME=0: do NOT auto-resume (DiffSynth resume is broken under ZeRO-3). Set
-        # to 1 only with ZeRO-1/2 if you want preemption recovery.
+        # RESUME=1: auto-resume the newest checkpoint (weights-only) on (re)start to survive
+        # preemption. Safe under ZeRO-1/2 (NOT ZeRO-3 — load_state_dict vs [0]-partition).
         - name: RESUME
-          value: "0"
+          value: "1"
         # NOTE: the earlier "hang at step 1/2" was a FALSE ALARM — GPUs were at
         # 100% util (computing); the first DeepSpeed optimizer step for 5B lazily
         # allocates ~60GB of optimizer state + does a heavy first all-gather, which
