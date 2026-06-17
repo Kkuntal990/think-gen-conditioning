@@ -57,20 +57,8 @@ spec:
           mkdir -p "${OUTPUT_PATH}"
           echo "=== metadata.csv header ==="; head -n 3 "${DATASET_METADATA_PATH}" || true
 
-          # ZeRO-3 config = DiffSynth's + gradient_clipping (full-FT stability; DiffSynth
-          # omits it, and DeepSpeed leaves clipping off unless set). Patch a copy.
-          ACCEL_CFG=/tmp/accel_zero_clip.yaml
-          cp /workspace/DiffSynth-Studio/examples/wanvideo/model_training/full/accelerate_config_zero3.yaml "${ACCEL_CFG}"
-          sed -i "s/^  gradient_accumulation_steps: 1$/  gradient_accumulation_steps: ${GRAD_ACCUM}/" "${ACCEL_CFG}"
-          # Stage + gradient_clipping in one shot (source file always has zero_stage: 3).
-          sed -i "s/^  zero_stage: 3$/  zero_stage: ${ZERO_STAGE}\n  gradient_clipping: 1.0/" "${ACCEL_CFG}"
-          # zero3_init_flag is ZeRO-3 only — disable for stage < 3 (else accelerate errors).
-          [ "${ZERO_STAGE}" = "3" ] || sed -i "s/^  zero3_init_flag: true$/  zero3_init_flag: false/" "${ACCEL_CFG}"
-          echo "=== accelerate config (ZeRO-${ZERO_STAGE}) ==="; cat "${ACCEL_CFG}"
-
-          # Resume after a preemption: reload the newest checkpoint in OUTPUT_PATH.
-          # NOTE: DiffSynth resume is WEIGHTS-ONLY (no optimizer/step/epoch state) — it
-          # continues from the saved DiT weights but re-runs the epoch loop from 0.
+          # Resume after a preemption: reload the newest checkpoint in OUTPUT_PATH
+          # (DiffSynth resume is weights-only — reloads DiT weights, re-runs epoch loop).
           RESUME_ARG=""
           LATEST_CKPT=$(ls -t "${OUTPUT_PATH}"/*.safetensors 2>/dev/null | head -n1 || true)
           if [ -n "${LATEST_CKPT}" ]; then
@@ -80,19 +68,24 @@ spec:
             echo "=== Fresh start (no checkpoint in ${OUTPUT_PATH}) ==="
           fi
 
+          # PROVEN recipe = DiffSynth's bundled ZeRO-3 config UNMODIFIED + the official
+          # Wan2.2-TI2V-5B full-FT flags. Defaults: accum=1 (eff batch 4), no
+          # gradient_clipping, dataset_num_workers=0. The ONLY diffs from the shipped
+          # example are our data, square 384x384/61, dataset_repeat 1, and benign
+          # save_steps/resume/wandb. Earlier ZeRO-2/1 + accum=2 + gradient_clipping +
+          # num_workers=8 caused the crashes/hangs — removed. Layer optimizations
+          # (ZeRO-1, larger batch) back ONE AT A TIME only after this trains cleanly.
           echo "=== Train (full FT, ZeRO-3 x ${NUM_GPUS} GPU; save_steps=${SAVE_STEPS}) ==="
           cd /workspace/DiffSynth-Studio
           accelerate launch \
             --num_processes ${NUM_GPUS} \
-            --config_file "${ACCEL_CFG}" \
+            --config_file examples/wanvideo/model_training/full/accelerate_config_zero3.yaml \
             examples/wanvideo/model_training/train.py \
             --dataset_base_path "${DATASET_BASE_PATH}" \
             --dataset_metadata_path "${DATASET_METADATA_PATH}" \
             --data_file_keys "${DATA_FILE_KEYS}" \
             --height ${HEIGHT} --width ${WIDTH} --num_frames ${NUM_FRAMES} \
             --dataset_repeat ${DATASET_REPEAT} \
-            --dataset_num_workers ${NUM_WORKERS} \
-            --gradient_accumulation_steps ${GRAD_ACCUM} \
             --model_paths "${MODEL_PATHS}" \
             --tokenizer_path "${TOKENIZER_PATH}" \
             --learning_rate ${LEARNING_RATE} --num_epochs ${NUM_EPOCHS} \
@@ -140,23 +133,10 @@ spec:
         # samples / 4 GPUs → ~10 ckpts/epoch). Bounds preemption loss + enables resume.
         - name: SAVE_STEPS
           value: "250"
-        # NUM_WORKERS=0 (DiffSynth default). >0 spawns imageio-ffmpeg subprocesses in
-        # forked DataLoader workers that fail probing videos on cephfs
-        # ("OSError: Could not load meta information") and crash training. 0 = decode
-        # in the main process (proven). Decode (~1-3s) is hidden behind ~15-21s/it compute.
-        - name: NUM_WORKERS
-          value: "0"
-        # ZeRO stage 2 (shard grads+optimizer, replicate params) avoids ZeRO-3's
-        # per-layer param all-gather → faster; fits with room (5B full-FT used only
-        # ~40GB/80GB at ZeRO-3; stage 2 ≈ 47-50GB). Set 3 to revert, 1 for a bit more
-        # speed (more memory). Patched into the accelerate config above.
-        - name: ZERO_STAGE
-          value: "2"
-        # DiffSynth fixes per-GPU batch to 1 (DataLoader collate takes one sample),
-        # so effective batch = NUM_GPUS x 1 x GRAD_ACCUM = 4 x 1 x 2 = 8. Set in BOTH
-        # the ZeRO-3 config and --gradient_accumulation_steps (DeepSpeed needs them to match).
-        - name: GRAD_ACCUM
-          value: "2"
+        # NOTE: removed ZERO_STAGE / GRAD_ACCUM / NUM_WORKERS overrides — back to the
+        # proven defaults (ZeRO-3 via the bundled config, accum=1, num_workers=0).
+        # eff batch = 4 GPUs x 1 = 4. Re-introduce ZeRO-1 / larger batch only after a
+        # clean run, one at a time.
         - name: OUTPUT_PATH
           value: "/outputs/checkpoints/wan22-ti2v5b-vbvr-baseline"
         - name: HF_TOKEN
