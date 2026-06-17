@@ -119,6 +119,12 @@ spec:
         - name: dev-shm
           mountPath: /dev/shm
       tolerations:
+      # Added so the eval can also schedule on reserved A6000-class nodes (it was
+      # stuck Pending on contention). Resumes from already-generated mp4s, so a
+      # preemption on a reserved node is fine (backoffLimit 6).
+      - key: nautilus.io/reservation
+        operator: Exists
+        effect: NoSchedule
       - key: nautilus.io/hardware
         operator: Equal
         value: large-gpu
