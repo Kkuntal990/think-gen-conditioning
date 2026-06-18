@@ -90,7 +90,7 @@ LOOP_REPLACEMENT = """    initialize_deepspeed_gradient_checkpointing(accelerato
                       flush=True)
         except Exception as _e:
             if accelerator.is_main_process:
-                print(f"[clean-resume] WARNING: load_state failed ({_e!r}); starting fresh.", flush=True)
+                print(f"[clean-resume] load_state failed ({_e!r}); starting fresh", flush=True)
             _tg_global_step = 0
     else:
         if accelerator.is_main_process:
