@@ -69,8 +69,11 @@ LOOP_ANCHOR = """    initialize_deepspeed_gradient_checkpointing(accelerator)
 
     model_logger.on_training_end(accelerator, model, save_steps)"""
 
-LOOP_REPLACEMENT = """    initialize_deepspeed_gradient_checkpointing(accelerator)
-    # """ + PATCH_MARKER + """ global-step stateful resume (clean epochs under preemption).
+LOOP_REPLACEMENT = (
+    """    initialize_deepspeed_gradient_checkpointing(accelerator)
+    # """
+    + PATCH_MARKER
+    + """ global-step stateful resume (clean epochs under preemption).
     import json as _tg_json
     _tg_state_dir = _tg_os.path.join(model_logger.output_path, "accelerate_state")
     _tg_gstep_file = _tg_os.path.join(model_logger.output_path, "global_step.json")
@@ -139,6 +142,14 @@ LOOP_REPLACEMENT = """    initialize_deepspeed_gradient_checkpointing(accelerato
                         _tg_shutil.rmtree(_tg_state_dir, ignore_errors=True)
                     accelerator.wait_for_everyone()
                     accelerator.save_state(_tg_state_dir)
+                    # Force the ~80GB checkpoint to FLUSH to cephfs before resuming
+                    # decode. save_state returns while writeback is still async, which
+                    # saturates cephfs for ~3min and stalls the next video's ffmpeg
+                    # open -> imageio times out and kills ffmpeg ("Could not load meta
+                    # information") -> crash. os.sync() blocks until the flush completes
+                    # so decode resumes on a quiet filesystem. (Measured cephfs write
+                    # ~500 MB/s -> ~180s to flush 80GB; root-caused from training.log.)
+                    _tg_os.sync()
                     accelerator.wait_for_everyone()
                     if accelerator.is_main_process:
                         with open(_tg_gstep_file, "w") as _f:
@@ -147,6 +158,7 @@ LOOP_REPLACEMENT = """    initialize_deepspeed_gradient_checkpointing(accelerato
             model_logger.on_epoch_end(accelerator, model, epoch_id)
 
     model_logger.on_training_end(accelerator, model, save_steps)"""
+)
 
 
 # --- Anchor 3 (separate file: diffsynth/core/data/operators.py): make video decode
@@ -156,8 +168,11 @@ LOOP_REPLACEMENT = """    initialize_deepspeed_gradient_checkpointing(accelerato
 DECODE_ANCHOR = """    def get_reader(self, data: str):
         return imageio.get_reader(data)
 """
-DECODE_REPLACEMENT = """    def get_reader(self, data: str):
-        # """ + PATCH_MARKER + """ retry transient imageio/ffmpeg failures
+DECODE_REPLACEMENT = (
+    """    def get_reader(self, data: str):
+        # """
+    + PATCH_MARKER
+    + """ retry transient imageio/ffmpeg failures
         # ("Could not load meta information") under I/O/memory pressure (e.g. right
         # after an ~80GB save_state bursts cephfs) so one transient decode failure
         # doesn't crash the whole job. A genuinely corrupt video still raises after.
@@ -171,6 +186,7 @@ DECODE_REPLACEMENT = """    def get_reader(self, data: str):
                 _tg_time.sleep(2.0 * (_tg_attempt + 1))
         raise _tg_last
 """
+)
 
 
 def patch_operators(operators_path: Path) -> bool:

@@ -34,6 +34,17 @@ evaluated by [`Video-Reason/VBVR-EvalKit`](https://github.com/Video-Reason/VBVR-
 - **Headline number: `mean_score`** reported per split — **In-Domain_50**,
   **Out-of-Domain_50**, **Overall** — plus `by_task` and `by_category`
   breakdowns. There is a public **VBVR-Bench leaderboard**.
+- **How `mean_score` is actually computed (verified 2026-06-17).**
+  `run_evaluation.py` (the entry point we use) calls each task evaluator with
+  `task_specific_only=True`, so the score that flows into `mean_score` is the
+  **per-task rule score ONLY** — *not* the 5-dimension weighted blend
+  (`first_frame_consistency` 0.15 / `final_frame_accuracy` 0.35 /
+  `temporal_smoothness` 0.15 / `visual_quality` 0.10 / `task_specific` 0.25),
+  which only runs on the separate `evaluate.py`/`VBVRBench` path we do **not**
+  use. `mean_score = sum(scores)/len(scores)` is a **flat per-sample arithmetic
+  mean** (Overall spans all 500 samples; *not* a mean-of-task-means). The
+  task-rule evaluators still read frames (incl. the final frame), so native-res
+  generation + matching the GT frame count still matter for fidelity.
 - Run:
   ```bash
   pip install -e .   # VBVR-EvalKit

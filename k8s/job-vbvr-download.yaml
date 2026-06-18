@@ -1,0 +1,159 @@
+# Full-VBVR (all 100 generators) SELECTIVE download for training.
+#   kubectl apply -f k8s/job-vbvr-download.yaml
+#
+# WHY SELECTIVE: extracting every file of a generator (~45k tiny files: mp4 + 2
+# PNGs + JSON x 10k clips) onto cephfs is metadata-bound at ~32 min/generator =>
+# ~50h for all 100. DiffSynth training needs ONLY ground_truth.mp4 (the I2V
+# conditioning first-frame is auto-derived from the video; PNGs/JSON are unused),
+# and we only want a few hundred samples/generator. So this Job downloads each
+# generator tar (~10s) and extracts ONLY the first SAMPLES_PER_GEN
+# ground_truth.mp4 files (~90x fewer files => ~1h total), preserving the
+# <gen>/<task>/<sample>/ground_truth.mp4 layout. Prepare then caps at any
+# --per-generator-limit <= SAMPLES_PER_GEN with no re-extraction.
+#
+# CPU-ONLY (no GPU): schedules off the contended GPU nodes, no quota. RESUMABLE:
+# skips a generator that already has >= SAMPLES_PER_GEN sample dirs, so
+# backoffLimit retries / preemptions continue. (The 7 generators fully extracted
+# by the earlier run are kept as-is and skipped.)
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vbvr-download-all
+  namespace: svcl-self-improve
+spec:
+  backoffLimit: 12          # resumable: each retry skips finished generators
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: vbvr-download
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: download
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          pip install -q -U huggingface_hub 2>&1 | tail -1
+          mkdir -p /outputs/vbvr
+          cat > /tmp/download_sel_vbvr.py <<'PYEOF'
+          """Resumable SELECTIVE full-VBVR download: per generator, download the tar
+          and extract ONLY the first N ground_truth.mp4 (N = SAMPLES_PER_GEN), then
+          delete the tar. Preserves <base>/<generator>/<task>/<sample>/ground_truth.mp4.
+          Skips a generator already holding >= N sample dirs so retries resume.
+          """
+          import logging, os, tarfile, time
+          from huggingface_hub import hf_hub_download, list_repo_files
+
+          logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+          log = logging.getLogger("dl")
+
+          REPO = "Video-Reason/VBVR-Dataset"
+          BASE = "/outputs/vbvr"
+          N = int(os.environ.get("SAMPLES_PER_GEN", "1000"))
+          os.makedirs(BASE, exist_ok=True)
+
+          def count_sample_dirs(ext_dir, cap):
+              n = 0
+              try:
+                  for task in os.scandir(ext_dir):
+                      if not task.is_dir():
+                          continue
+                      for s in os.scandir(task.path):
+                          if s.is_dir():
+                              n += 1
+                              if n >= cap:
+                                  return n
+              except FileNotFoundError:
+                  return 0
+              return n
+
+          files = list_repo_files(REPO, repo_type="dataset")
+          tars = sorted(f for f in files if f.startswith("tars/") and f.endswith(".tar"))
+          log.info("found %d generator tars; SAMPLES_PER_GEN=%d", len(tars), N)
+
+          t0 = time.time()
+          done = skipped = failed = 0
+          for i, rel in enumerate(tars):
+              stem = os.path.splitext(os.path.basename(rel))[0]
+              ext_dir = os.path.join(BASE, stem)
+              tag = "[%d/%d]" % (i + 1, len(tars))
+              if count_sample_dirs(ext_dir, N) >= N:
+                  skipped += 1
+                  log.info("%s SKIP %s (>= %d samples present)", tag, stem, N)
+                  continue
+              try:
+                  log.info("%s downloading %s ...", tag, stem)
+                  local = hf_hub_download(REPO, rel, repo_type="dataset", local_dir=BASE)
+                  log.info("%s extracting first %d ground_truth.mp4 of %s ...", tag, N, stem)
+                  seen = set()
+                  with tarfile.open(local) as tf:
+                      for m in tf:
+                          if not m.name.endswith("/ground_truth.mp4"):
+                              continue
+                          sd = os.path.dirname(m.name)
+                          if sd not in seen:
+                              if len(seen) >= N:
+                                  break
+                              seen.add(sd)
+                          tf.extract(m, BASE)  # noqa: S202 (trusted dataset)
+                  try:
+                      os.remove(local)
+                  except OSError:
+                      pass
+                  done += 1
+                  log.info("%s DONE %s | extracted=%d clips | downloaded=%d skipped=%d failed=%d | %.1f min",
+                           tag, stem, len(seen), done, skipped, failed, (time.time() - t0) / 60)
+              except Exception as e:  # noqa: BLE001 - keep going; retry resumes the rest
+                  failed += 1
+                  log.warning("%s FAILED %s (%r); continuing", tag, stem, e)
+
+          log.info("ALL DONE: downloaded=%d skipped=%d failed=%d of %d in %.1f min",
+                   done, skipped, failed, len(tars), (time.time() - t0) / 60)
+          if failed:
+              raise SystemExit("%d generators failed; rerun to resume" % failed)
+          PYEOF
+          python -u /tmp/download_sel_vbvr.py 2>&1 | tee -a /outputs/vbvr/download_sel.log
+        env:
+        - name: SAMPLES_PER_GEN
+          value: "1000"          # extract up to 1000 clips/gen; prepare caps lower (200/500/...)
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        resources:
+          limits:
+            cpu: "4"
+            memory: "8Gi"
+          requests:
+            cpu: "4"
+            memory: "8Gi"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      tolerations:
+      - key: nautilus.io/hardware
+        operator: Equal
+        value: large-gpu
+      - key: nautilus.io/issue
+        operator: Exists
+        effect: NoSchedule
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 8Gi

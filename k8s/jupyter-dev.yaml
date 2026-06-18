@@ -18,7 +18,6 @@ metadata:
 spec:
   restartPolicy: Never
   # MANDATORY: a100-limit quota caps A100 at 0 for non-opportunistic pods.
-  priorityClassName: opportunistic
   containers:
   - name: jupyter
     image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel

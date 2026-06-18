@@ -50,7 +50,14 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="Comma-separated generator names to include (default: all present on disk).",
     )
-    parser.add_argument("--limit", type=int, default=0, help="Max rows (0 = all matched).")
+    parser.add_argument("--limit", type=int, default=0, help="Max total rows (0 = all matched).")
+    parser.add_argument(
+        "--per-generator-limit",
+        type=int,
+        default=0,
+        help="Max rows PER generator (0 = no cap). Gives a balanced breadth-first subset "
+        "across all generators present (e.g. 500 -> 500 clips/task).",
+    )
     parser.add_argument(
         "--require-exists",
         action="store_true",
@@ -77,15 +84,23 @@ def main() -> None:
 
     rows: list[dict[str, str]] = []
     skipped_missing = 0
+    per_gen: dict[str, int] = {}
     for sample in frame.to_dict(orient="records"):
         if sample.get(VBVR_PROMPT) in (None, "") or sample.get(VBVR_VIDEO) in (None, ""):
+            continue
+        gen = str(sample.get(VBVR_GENERATOR, ""))
+        if args.per_generator_limit and per_gen.get(gen, 0) >= args.per_generator_limit:
             continue
         if args.require_exists and not (args.base_path / str(sample[VBVR_VIDEO])).is_file():
             skipped_missing += 1
             continue
         rows.append(vbvr_to_metadata_row(sample, layout))
+        per_gen[gen] = per_gen.get(gen, 0) + 1
         if args.limit and len(rows) >= args.limit:
             break
+    logger.info(
+        "Covered %d generators (per-generator-limit=%d)", len(per_gen), args.per_generator_limit
+    )
 
     out_csv = args.out / "metadata.csv"
     written = write_metadata_csv(rows, layout, out_csv)
