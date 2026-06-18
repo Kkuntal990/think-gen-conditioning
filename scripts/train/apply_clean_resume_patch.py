@@ -149,6 +149,61 @@ LOOP_REPLACEMENT = """    initialize_deepspeed_gradient_checkpointing(accelerato
     model_logger.on_training_end(accelerator, model, save_steps)"""
 
 
+# --- Anchor 3 (separate file: diffsynth/core/data/operators.py): make video decode
+# resilient to transient imageio/ffmpeg failures ("Could not load meta information")
+# that occur under I/O / memory pressure — e.g. right after an ~80GB DeepSpeed
+# save_state bursts cephfs — which otherwise crash the whole multi-GPU job. ---
+DECODE_ANCHOR = """    def get_reader(self, data: str):
+        return imageio.get_reader(data)
+"""
+DECODE_REPLACEMENT = """    def get_reader(self, data: str):
+        # """ + PATCH_MARKER + """ retry transient imageio/ffmpeg failures
+        # ("Could not load meta information") under I/O/memory pressure (e.g. right
+        # after an ~80GB save_state bursts cephfs) so one transient decode failure
+        # doesn't crash the whole job. A genuinely corrupt video still raises after.
+        import time as _tg_time
+        _tg_last = None
+        for _tg_attempt in range(6):
+            try:
+                return imageio.get_reader(data)
+            except (OSError, IOError) as _tg_e:
+                _tg_last = _tg_e
+                _tg_time.sleep(2.0 * (_tg_attempt + 1))
+        raise _tg_last
+"""
+
+
+def patch_operators(operators_path: Path) -> bool:
+    """Add a transient-failure retry to DiffSynth's video get_reader.
+
+    Args:
+        operators_path: Path to ``diffsynth/core/data/operators.py``.
+
+    Returns:
+        True if the file was modified, False if it was already patched.
+
+    Raises:
+        SystemExit: if the anchor is missing or non-unique (version mismatch).
+    """
+    src = operators_path.read_text()
+    if PATCH_MARKER in src:
+        logger.info("Already patched (marker present): %s", operators_path)
+        return False
+    count = src.count(DECODE_ANCHOR)
+    if count != 1:
+        logger.error(
+            "Decode anchor found %d times (expected 1) in %s — DiffSynth version "
+            "mismatch; refusing to patch.",
+            count,
+            operators_path,
+        )
+        sys.exit(2)
+    src = src.replace(DECODE_ANCHOR, DECODE_REPLACEMENT, 1)
+    operators_path.write_text(src)
+    logger.info("Patched %s", operators_path)
+    return True
+
+
 def patch_runner(runner_path: Path) -> bool:
     """Apply the clean-resume patch to a DiffSynth runner.py.
 
@@ -186,17 +241,24 @@ def patch_runner(runner_path: Path) -> bool:
 
 
 def main() -> None:
-    """Patch ``<diffsynth_root>/diffsynth/diffusion/runner.py`` in place."""
+    """Patch DiffSynth in place: clean-resume (runner.py) + decode-retry (operators.py)."""
     if len(sys.argv) != 2:
         logger.error("Usage: python apply_clean_resume_patch.py /path/to/DiffSynth-Studio")
         sys.exit(1)
     root = Path(sys.argv[1])
     runner_path = root / "diffsynth" / "diffusion" / "runner.py"
-    if not runner_path.is_file():
-        logger.error("runner.py not found at %s", runner_path)
-        sys.exit(1)
+    operators_path = root / "diffsynth" / "core" / "data" / "operators.py"
+    for p in (runner_path, operators_path):
+        if not p.is_file():
+            logger.error("expected file not found: %s", p)
+            sys.exit(1)
     changed = patch_runner(runner_path)
-    logger.info("Done (%s).", "modified" if changed else "no-op")
+    changed_op = patch_operators(operators_path)
+    logger.info(
+        "Done (runner: %s, operators: %s).",
+        "modified" if changed else "no-op",
+        "modified" if changed_op else "no-op",
+    )
 
 
 if __name__ == "__main__":
