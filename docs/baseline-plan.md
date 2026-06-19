@@ -11,7 +11,13 @@ the **video's first frame**, so the metadata is just `video,prompt`.
 **Metric = VBVR-Bench `mean_score`** (In-Domain / Out-of-Domain / Overall) via
 VBVR-EvalKit. Reference comparator: VBVR-Wan2.2 (A14B) = 0.685.
 
-## Status (2026-06-16): Phases 0–3 done; Phase 4 launched (training); Phase 5 next
+## Status (2026-06-18): Phases 0–3 done; Phase 4 TRAINING on full 100k VBVR; Phase 5 next
+
+> Updates after this header may lag — `CLAUDE.md` (status block) + `experiments.md`
+> are authoritative for the current run. Latest: balanced **100k** VBVR (1000/gen),
+> **1 epoch**, ZeRO-2, grad-accum 1, save_steps 500, **node-local NVMe data staging**
+> (cephfs small-file reads collapse → wedge), clean-resume + `os.sync`, output
+> `wan22-ti2v5b-vbvr-100k`, monitored by `/monitor-think-gen-training`.
 
 ### Phase 0 — Infra ✅
 PVC `think-gen-outputs-pvc` (**5 TB** rook-cephfs) bound; helper pod + A100 +
@@ -23,12 +29,14 @@ opportunistic scheduling validated.
 PVC. Validates the exact DiffSynth ZeRO-3 train path the TI2V-5B baseline uses.
 Confirmed `metadata.csv` columns = **`video,prompt`** (`--data_file_keys video`).
 
-### Phase 2 — VBVR data prep ✅ (subset)
-`download_vbvr.py` fetched `data/metadata.parquet` + `tars/G-1_object_trajectory…`
-(HF) and extracted **10,000 samples**; `prepare_vbvr.py` wrote
-`/outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv` (10k rows, `video,prompt`).
-**VBVR-Bench** downloaded to `/outputs/vbvr-bench` (500 samples; `In-Domain_50`
-+ `Out-of-Domain_50`). Scale to more generators later (paper shows 0→500K helps).
+### Phase 2 — VBVR data prep ✅ (full 100k, 2026-06-18)
+`k8s/job-vbvr-download.yaml` fetched **all 100 generators** (first 1000
+`ground_truth.mp4` each; 7 over-extracted to 6–10k ⇒ ~159k on disk).
+`prepare_vbvr.py --per-generator-limit 1000 --require-exists` wrote a **balanced
+`metadata.csv` = 100,000 rows (1000/gen, 100 gens)** — verified with a real CSV
+parser (~5% of prompts have embedded newlines → multi-line quoted fields; never
+parse with `cut`/line-tools). **VBVR-Bench** at `/outputs/vbvr-bench` (500 samples;
+`In-Domain_50` + `Out-of-Domain_50`). (Was a 10k G-1-only subset through 2026-06-17.)
 
 ### Phase 3 — Eval harness ✅ (validated; harness corrected; base number to re-measure)
 `run_vbvr_bench.py` (TI2V-5B I2V generation into EvalKit's
@@ -44,32 +52,36 @@ avoid A6000 OOM at 1024²) — the old run anisotropically stretched to 480×832
 **Running:** the full 500-sample base number (`LIMIT=0`, native-res) on 1×A6000-class
 GPU → `/outputs/eval/ti2v5b-base-native/` + `.results.log`; log to `experiments.md` when done.
 
-### Phase 4 — Fine-tune (the baseline run) 🚀 LAUNCHED 2026-06-16
-`k8s/job-wan-ti2v-5b-baseline.yaml` submitted (TI2V-5B full-FT, 4×A100, ZeRO-3,
-on the 10k G-1 subset). Square **384×384 / `num_frames=61`** mirrors the VBVR
-authors' recipe and keeps the 1024² square source distortion-free (DiffSynth has
-no AR-bucketing; a square target makes the cover+center-crop a no-op). **Record
-real training VRAM + throughput** on the first run (so far inference-only).
-Status: pod `Pending` for a non-reserved 4×A100 slot (the `nautilus.io/reservation`
-toleration was removed, so reserved nodes are off-limits).
+### Phase 4 — Fine-tune (the baseline run) 🚀 TRAINING on full 100k (2026-06-18)
+`k8s/job-wan-ti2v-5b-baseline.yaml` (TI2V-5B full-FT, 4×A100, **ZeRO-2**, balanced
+**100k** VBVR). Square **384×384 / `num_frames=209`** (cap; clips span 6–144f → zero truncation, VRAM-probe-verified) mirrors the VBVR authors and
+keeps the 1024² square source distortion-free (DiffSynth has no AR-bucketing; a
+square target makes the cover+center-crop a no-op). **Node-local NVMe data staging:**
+per-step random reads of 100k tiny clips collapse cephfs (200 KB read → 4m56s →
+ranks wedge in `D` state), so the job stages the balanced 100k to `/localdata`
+(`emptyDir`) at startup (parallel CSV-driven copy, dir-tree pre-created to avoid the
+`cp --parents` race) and trains from NVMe; cephfs only for the copy/weights/saves.
+Output `/outputs/checkpoints/wan22-ti2v5b-vbvr-100k`. **Record training loss +
+throughput** on this run.
 
-**Training config (full-FT, per DiffSynth `train.py`/`runner.py`; commit `2c382e6`):**
+**Training config (full-FT; commit `4867c79` + staging-race fix):**
 
 | knob | value | note |
 |---|---|---|
-| resolution / frames | 384×384 / 61 | square → no crop/stretch |
+| resolution / frames | 384×384 / **209** | square → no crop/stretch; 209 = cap (clips ≤144f) → zero truncation |
 | learning_rate | 1e-5 | official full-FT value |
-| epochs / dataset_repeat | 2 / 1 | 10k samples → ~20k sample-views, ~2.5k optim steps |
-| per-GPU batch | **1 (fixed)** | DiffSynth hard-wires it (maintainer, issue #501); not configurable |
-| gradient_accumulation | 2 | → **effective batch = 4 GPU × 1 × 2 = 8** |
+| epochs / dataset_repeat | **1** / 1 | 100k samples → ~25k optim steps |
+| per-GPU batch | **1 (fixed)** | DiffSynth hard-wires it (maintainer, issue #501) |
+| gradient_accumulation | **1** | clean-resume patch assumes global_step == one optim step |
 | optimizer / scheduler | AdamW / ConstantLR | weight_decay 0.01; no warmup |
-| gradient_clipping | 1.0 | injected into a patched ZeRO-3 config |
-| save_steps | 250 (~10/epoch) | bounds preemption loss |
-| resume_from_checkpoint | auto (newest in OUTPUT_PATH) | **weights-only** — reloads DiT weights, re-runs epoch loop (no optimizer/step state) |
-| dataset_num_workers | 8 | video decode is CPU-bound |
-| backoffLimit | 6 | recover from several preemptions |
-| logging | wandb `sccn` / `think-get`, `--enable_wandb_log` | was silently off before |
-| precision / shard | bf16 / ZeRO-3, no offload | fits 5B on 4×80 GB |
+| save_steps | **500** (~50/epoch) | ~80 GB state OVERWRITTEN each save; `os.sync` flush |
+| resume | **clean-resume patch** | `accelerate save_state`/`load_state` + `global_step.json` + `skip_first_batches` ⇒ gap-free epochs (old weights-only `RESUME` path disabled) |
+| dataset_num_workers | 0 | `>0` forks ffmpeg in workers → decode crash |
+| data location | `/localdata/vbvr` (node NVMe) | staged from cephfs at startup |
+| backoffLimit | 10 | recover from preemptions |
+| precision / shard | bf16 / **ZeRO-2**, no offload | ZeRO-3 resume is broken in DiffSynth; ZeRO-2 also faster (2.77 vs 4.21 s/it) |
+| scheduling | priority 0 (no priorityClassName) | far less preemptible than opportunistic |
+| logging | wandb `sccn` / `think-get` | |
 
 ### Phase 5 — Eval fine-tuned + report ⏳
 Re-run `job-vbvr-eval.yaml` with `DIT_PATH=/outputs/checkpoints/<run>/epoch-*.safetensors`

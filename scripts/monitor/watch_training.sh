@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# Adaptive health watcher for the think-gen WAN training Job on Nautilus.
+#
+# Polls the training pod at a FAST cadence until the run is "smooth" (training is
+# stepping AND a checkpoint exists), then a SLOW cadence. Appends one status line
+# per cycle to STATUS_LOG and stays silent otherwise. EXITS (non-zero) the moment
+# it detects a problem it cannot ignore — under Claude Code's background-task
+# model that re-invokes the agent, which then runs the recovery procedure in
+# `.claude/skills/monitor-think-gen-training/SKILL.md` (diagnose -> fix ->
+# redeploy from the latest checkpoint via the clean-resume patch).
+#
+# It does NOT auto-redeploy: recovery needs diagnosis, so escalation goes to the
+# agent. Healthy cycles never bother the user.
+#
+# Usage (env-overridable):
+#   NS, JOB, LBL, OUTPUT_PATH, TOTAL_STEPS, FAST_INTERVAL, SLOW_INTERVAL,
+#   FAST_CHECKS, STALL_STRIKES, STATUS_LOG
+#   scripts/monitor/watch_training.sh
+set -u
+
+NS="${NS:-svcl-self-improve}"
+JOB="${JOB:-wan-ti2v-5b-baseline}"
+LBL="${LBL:-task=wan-ti2v-5b-baseline}"
+OUTPUT_PATH="${OUTPUT_PATH:-/outputs/checkpoints/wan22-ti2v5b-vbvr-100k}"
+TOTAL_STEPS="${TOTAL_STEPS:-25000}"
+FAST_INTERVAL="${FAST_INTERVAL:-300}"     # 5 min while ramping up
+SLOW_INTERVAL="${SLOW_INTERVAL:-1800}"    # 30 min once smooth
+FAST_CHECKS="${FAST_CHECKS:-3}"           # min fast cycles before allowing slow
+STALL_STRIKES="${STALL_STRIKES:-2}"       # consecutive frozen-step cycles -> stall
+SETUP_BUDGET_S="${SETUP_BUDGET_S:-1500}"  # 25 min: install+stage+first-step grace
+STATUS_LOG="${STATUS_LOG:-/tmp/think-gen-train-status.log}"
+
+backoff_limit="$(kubectl get job "$JOB" -n "$NS" -o jsonpath='{.spec.backoffLimit}' 2>/dev/null || echo '')"
+prev_step=-1 ; stall=0 ; smooth=0 ; cycle=0 ; prev_pod="" ; start_ts="$(date +%s 2>/dev/null || echo 0)"
+
+esc () { echo "ESCALATE[$JOB]: $1" | tee -a "$STATUS_LOG" ; echo "--- recent logs ---" ; kubectl logs -n "$NS" -l "$LBL" --tail=40 2>/dev/null | grep -ivE 'already satisfied' | tail -30 ; exit 1 ; }
+
+echo "=== watch_training armed $(date -u 2>/dev/null) job=$JOB out=$OUTPUT_PATH fast=${FAST_INTERVAL}s slow=${SLOW_INTERVAL}s ===" | tee -a "$STATUS_LOG"
+
+while : ; do
+  cycle=$((cycle+1))
+  pod="$(kubectl get pods -n "$NS" -l "$LBL" --sort-by=.metadata.creationTimestamp -o jsonpath='{.items[-1:].metadata.name}' 2>/dev/null)"
+  if [ -z "$pod" ]; then
+    # No pod: either the Job finished or it cannot schedule. Check job status.
+    jc="$(kubectl get job "$JOB" -n "$NS" -o jsonpath='{.status.conditions[*].type}' 2>/dev/null)"
+    case "$jc" in *Complete*) echo "[$cycle] job Complete (no pod)" | tee -a "$STATUS_LOG"; exit 0;; esac
+    esc "no pod for job (conditions='$jc') — job missing or unschedulable"
+  fi
+  [ "$pod" != "$prev_pod" ] && [ -n "$prev_pod" ] && echo "[$cycle] NOTE pod changed $prev_pod -> $pod (restart/preemption); verifying resume" | tee -a "$STATUS_LOG"
+  prev_pod="$pod"
+
+  phase="$(kubectl get pod "$pod" -n "$NS" -o jsonpath='{.status.phase}' 2>/dev/null)"
+  waiting="$(kubectl get pod "$pod" -n "$NS" -o jsonpath='{.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null)"
+  jobfailed="$(kubectl get job "$JOB" -n "$NS" -o jsonpath='{.status.failed}' 2>/dev/null || echo 0)"
+  logs="$(kubectl logs "$pod" -n "$NS" --tail=400 2>/dev/null)"
+
+  step="$(printf '%s' "$logs" | grep -oE '[0-9]+/'"$TOTAL_STEPS"' \[' | tail -1 | grep -oE '^[0-9]+')"
+  staged="$(printf '%s' "$logs" | grep -oE 'staged [0-9]+ / [0-9]+ clips' | tail -1)"
+  loss="$(printf '%s' "$logs" | grep -oiE 'loss[=:[:space:]]+[0-9.eE+-]+' | tail -1)"
+  ckpts="$(kubectl exec "$pod" -n "$NS" -- bash -c "ls $OUTPUT_PATH/*.safetensors 2>/dev/null | wc -l" 2>/dev/null | tr -d '[:space:]')"
+  [ -z "$ckpts" ] && ckpts="?"
+  elapsed=$(( $(date +%s 2>/dev/null || echo 0) - start_ts ))
+
+  # --- hard failures ---
+  case "$waiting" in *CrashLoopBackOff*|*ImagePull*|*ErrImage*) esc "container waiting=$waiting";; esac
+  # Drop benign torchrun WARNING lines first (e.g. "W0619 ... torch/distributed/
+  # run.py:779] Setting OMP_NUM_THREADS ...") so they don't trip the error grep.
+  # Match only genuine fatal patterns (NOT a bare "torch.distributed" substring).
+  if printf '%s' "$logs" | grep -vE '^[WI][0-9]{4} |run\.py:[0-9]+\]|WARNING|warnings\.warn' \
+     | grep -qiE 'Traceback \(most recent|CUDA out of memory|RuntimeError|NCCL (error|.*unhandled|.*timeout|.*remote process)|ProcessGroupNCCL|staging incomplete|load_state failed|AssertionError|Killing subprocess|terminate called'; then
+    esc "fatal pattern in logs"
+  fi
+  if printf '%s' "$logs" | grep -qiE 'loss[=:[:space:]]+(nan|inf)'; then esc "loss is NaN/Inf"; fi
+  if [ "$phase" = "Failed" ]; then
+    [ -n "$backoff_limit" ] && [ "${jobfailed:-0}" -ge "$backoff_limit" ] 2>/dev/null && esc "pod Failed and job.failed=$jobfailed >= backoffLimit=$backoff_limit (retries exhausted)"
+    echo "[$cycle] pod Failed (job.failed=$jobfailed/<=$backoff_limit) — backoffLimit will recreate; watching new pod" | tee -a "$STATUS_LOG"
+  fi
+  if [ "$phase" = "Succeeded" ]; then echo "[$cycle] TRAINING COMPLETE (pod Succeeded). ckpts=$ckpts" | tee -a "$STATUS_LOG"; exit 0; fi
+  if [ "$phase" = "Pending" ] && [ "$elapsed" -gt 900 ]; then esc "pod Pending > 15 min (cannot schedule 4xA100)"; fi
+
+  # --- progress / stall ---
+  status="phase=$phase staged='${staged:-no}' step=${step:-none}/$TOTAL_STEPS ckpts=$ckpts ${loss:+$loss}"
+  if [ -n "$step" ]; then
+    if [ "$step" -gt "$prev_step" ] 2>/dev/null; then stall=0; else stall=$((stall+1)); fi
+    prev_step="$step"
+    if [ "$stall" -ge "$STALL_STRIKES" ]; then esc "training STALLED: step frozen at $step across $stall cycles (cephfs D-state wedge?)"; fi
+    # smooth = stepping AND >=1 checkpoint written
+    [ "$ckpts" != "?" ] && [ "${ckpts:-0}" -ge 1 ] 2>/dev/null && smooth=1
+  else
+    # still in setup/staging: only a hard error or budget overrun escalates
+    if [ "$elapsed" -gt "$SETUP_BUDGET_S" ] && [ "$phase" = "Running" ]; then esc "no training step after ${elapsed}s (setup/stage budget ${SETUP_BUDGET_S}s exceeded)"; fi
+  fi
+
+  ts="$(date -u '+%H:%M:%S' 2>/dev/null || echo '?')"
+  echo "[$cycle $ts ~$((elapsed/60))m] $status smooth=$smooth stall=$stall pod=$pod" | tee -a "$STATUS_LOG"
+
+  if [ "$smooth" = "1" ] && [ "$cycle" -ge "$FAST_CHECKS" ]; then sleep "$SLOW_INTERVAL"; else sleep "$FAST_INTERVAL"; fi
+done

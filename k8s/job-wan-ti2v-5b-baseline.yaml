@@ -87,7 +87,16 @@ spec:
           mkdir -p "${DATASET_BASE_PATH}"
           python3 -c "import csv,sys; csv.field_size_limit(10**9); [sys.stdout.write(r['video']+'\n') for r in csv.DictReader(open('${DATASET_METADATA_PATH}'))]" > /tmp/vids.txt
           N_CLIPS=$(wc -l < /tmp/vids.txt); echo "staging ${N_CLIPS} clips ..."
-          ( cd "${SRC_BASE_PATH}" && time xargs -a /tmp/vids.txt -P 32 -n 64 cp --parents -t "${DATASET_BASE_PATH}" -- )
+          # Pre-create the dir tree single-threaded (mkdir -p is idempotent) so the
+          # parallel copy NEVER races on directory creation. `cp --parents -P 32`
+          # raced here: many workers mkdir the same generator/task dir at once ->
+          # "cannot make directory: File exists" -> nonzero xargs -> set -e abort.
+          sed 's#/[^/]*$##' /tmp/vids.txt | sort -u | tr '\n' '\0' | ( cd "${DATASET_BASE_PATH}" && xargs -0 -n 500 mkdir -p )
+          # Parallel copy into the pre-made tree (no --parents -> no race). -P 32
+          # beats cephfs per-small-file latency ~50x (~6 min for 100k clips). NUL-
+          # delimited (tr|xargs -0) is portable + safe for any path.
+          ( cd "${SRC_BASE_PATH}" && export DEST="${DATASET_BASE_PATH}" && \
+            time tr '\n' '\0' < /tmp/vids.txt | xargs -0 -P 32 -n 64 sh -c 'for f do cp "$f" "$DEST/$f"; done' _ )
           GOT_CLIPS=$(find "${DATASET_BASE_PATH}" -name ground_truth.mp4 | wc -l)
           echo "staged ${GOT_CLIPS} / ${N_CLIPS} clips into ${DATASET_BASE_PATH}"
           [ "${GOT_CLIPS}" = "${N_CLIPS}" ] || { echo "ERROR: staging incomplete (${GOT_CLIPS}/${N_CLIPS})" >&2; exit 1; }
