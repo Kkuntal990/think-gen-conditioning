@@ -1,0 +1,374 @@
+# LORA: rank-32 LoRA fine-tune of Wan2.2-TI2V-5B on VBVR with DiffSynth-Studio.
+#
+# Independent variant of the full-FT baseline (job-wan-ti2v-5b-baseline.yaml):
+# only the FT method (LoRA r32 @ lr 1e-4 vs full-FT @ lr 1e-5) + output dir differ.
+# Runs on the SPARE 4 A100s, concurrent with the running full-FT baseline (8-A100
+# budget). Same balanced 100k VBVR, 384x384/209, NVMe staging, clean-resume.
+#
+# This is the real baseline run (image+text -> video; input_image = VBVR first
+# frame, video = VBVR ground-truth clip). Train flags are the verified DiffSynth
+# TI2V-5B full-FT recipe; multi-GPU via DeepSpeed ZeRO-3.
+#
+# PREREQUISITE: prepare the VBVR data ONCE on the helper pod first, e.g.
+#   python scripts/data/prepare_vbvr.py --vbvr-root /outputs/vbvr \
+#     --parquet /outputs/vbvr/train.parquet \
+#     --out /outputs/vbvr/Wan2.2-TI2V-5B --mode ti2v --limit <N>
+# so that ${DATASET_METADATA_PATH} exists on the PVC.
+#   kubectl apply -f k8s/job-wan-ti2v-5b-lora.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: wan-ti2v-5b-lora
+  namespace: svcl-self-improve
+spec:
+  # Lowered 20->10 (2026-06-17): we now run at priority 0 (no priorityClassName,
+  # see template), which is FAR less preemptible than opportunistic, so the run
+  # should usually finish in one shot. RESUME=1 still resumes the newest step-N
+  # checkpoint if a rare higher-priority preemption hits, so a few retries suffice.
+  backoffLimit: 10
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: wan-ti2v-5b-lora
+    spec:
+      restartPolicy: Never
+      # NO priorityClassName (verified empirically 2026-06-17): a no-class pod is
+      # ADMITTED and gets priority=0 / PreemptLowerPriority. The *-ban quotas only
+      # ban *named* PriorityClasses (default/owner/nice/...), which an empty class
+      # name doesn't match; a100-limit (Hard a100=8, scope NotIn opportunistic)
+      # gives a priority-0 pod up to 8 A100s. priority 0 >> opportunistic (a
+      # negative/spot priority), so this is FAR less preemptible — the same lane
+      # the sibling RL 4xA100 jobs used. (Set priorityClassName: opportunistic ONLY
+      # to exceed 8 A100, and only by accepting heavy preemptibility.)
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          echo "=== GPU ==="; nvidia-smi
+          echo "=== System deps (base image has no git) ==="
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+          pip install -U pip 2>&1 | tail -2
+
+          echo "=== Install DiffSynth-Studio + deps ==="
+          git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
+          git -C /workspace/DiffSynth-Studio checkout -q a205acb  # pin: clean-resume patch validated vs this commit
+          # [think-gen] clean-resume patch: global_step + accelerate save_state/load_state
+          # + set_epoch + skip_first_batches -> gap-free epochs across preemptions. Canonical
+          # source: scripts/train/apply_clean_resume_patch.py (base64'd so the job is self-
+          # contained; cephfs won't attach on remote helper nodes so we can't pre-stage it).
+          # The patcher self-validates anchors and exits non-zero on a DiffSynth-version
+          # mismatch, which `set -e` turns into an immediate (cheap) pod abort.
+          echo "IiIiUGF0Y2ggRGlmZlN5bnRoLVN0dWRpbydzIHRyYWluaW5nIGxvb3AgZm9yIGNsZWFuLCBzdGF0ZWZ1bCwgZ2xvYmFsLXN0ZXAgcmVzdW1lLgoKRGlmZlN5bnRoJ3Mgc3RvY2sgYGxhdW5jaF90cmFpbmluZ190YXNrYCAoYGBkaWZmc3ludGgvZGlmZnVzaW9uL3J1bm5lci5weWBgKSBhbmQKYGBNb2RlbExvZ2dlcmBgIG9ubHkgc2F2ZS9yZXN0b3JlICoqbW9kZWwgd2VpZ2h0cyoqIOKAlCBubyBnbG9iYWwgc3RlcCwgb3B0aW1pemVyCnN0YXRlLCBvciBkYXRhbG9hZGVyIHBvc2l0aW9uLiBVbmRlciBwcmVlbXB0aW9uIHRoYXQgbWVhbnMgZXZlcnkgcmVzdGFydCByZS1ydW5zCmBgZm9yIGVwb2NoIGluIHJhbmdlKG51bV9lcG9jaHMpOiBmb3IgZGF0YSBpbiBkYXRhbG9hZGVyYGAgZnJvbSBzY3JhdGNoIHdpdGggYQpmcmVzaCBSTkcsIHNvIHRoZSBkYXRhIHByZWZpeCBpcyBvdmVyc2FtcGxlZCBhbmQgImVwb2NocyIgYXJlIG1lYW5pbmdsZXNzLgoKVGhpcyBwYXRjaGVyIHJld3JpdGVzIHRoZSBsb29wICh2aWEgZXhhY3QtYW5jaG9yIHN0cmluZyByZXBsYWNlbWVudCwgdmFsaWRhdGVkIHNvCmEgdmVyc2lvbiBtaXNtYXRjaCBmYWlscyBsb3VkbHkpIHRvIGRvIHRoZSBjYW5vbmljYWwgQWNjZWxlcmF0ZSByZXN1bWFibGUtdHJhaW5pbmcKcmVjaXBlOgoKKiBgYHNldF9zZWVkYGAgKipiZWZvcmUqKiBgYGFjY2VsZXJhdG9yLnByZXBhcmVgYCBzbyB0aGUgcGVyLWVwb2NoIHNodWZmbGUgaXMKICByZXByb2R1Y2libGUgYWNyb3NzIHByb2Nlc3MgcmVzdGFydHMuCiogYGBhY2NlbGVyYXRvci5zYXZlX3N0YXRlYGAgLyBgYGxvYWRfc3RhdGVgYCBhdCB0aGUgYGBzYXZlX3N0ZXBzYGAgY2FkZW5jZSDigJQgc2F2ZXMKICBtb2RlbCArIG9wdGltaXplciArIHNjaGVkdWxlciArIFJORyAoRGVlcFNwZWVkLWF3YXJlOiBzaGFyZGVkIG9wdGltaXplciBzdGF0ZSkuCiogYSBwZXJzaXN0ZWQgYGBnbG9iYWxfc3RlcGBgIChgYGdsb2JhbF9zdGVwLmpzb25gYCkg4oaSIG9uIHJlc3VtZSBjb21wdXRlCiAgYGBzdGFydF9lcG9jaGBgIGFuZCBgYHJlc3VtZV9pbl9lcG9jaGBgIGFuZCB1c2UgYGBkYXRhbG9hZGVyLnNldF9lcG9jaGBgICsKICBgYGFjY2VsZXJhdG9yLnNraXBfZmlyc3RfYmF0Y2hlc2BgIHRvIGZhc3QtZm9yd2FyZCB0byB0aGUgZXhhY3Qgc3BvdC4KClRoZSBzdG9jayB3ZWlnaHRzLW9ubHkgYGBzdGVwLU4uc2FmZXRlbnNvcnNgYCBzYXZlcyBhcmUga2VwdCAoZXZhbCBsb2FkcyB0aG9zZSkuCgpBc3N1bXB0aW9uczogYGBncmFkaWVudF9hY2N1bXVsYXRpb25fc3RlcHMgPT0gMWBgIChvdXIgYmFzZWxpbmUgY29uZmlnKSBzbyBhCiJnbG9iYWwgc3RlcCIgPT0gb25lIGRhdGFsb2FkZXIgaXRlcmF0aW9uID09IG9uZSBvcHRpbWl6ZXIgc3RlcDsgYGBzYXZlX3N0ZXBzYGAgaXMKc2V0IChub3QgcGVyLWVwb2NoKS4gSWRlbXBvdGVudDogcmUtcnVubmluZyBpcyBhIG5vLW9wIG9uY2UgcGF0Y2hlZC4KClVzYWdlOgogICAgcHl0aG9uIGFwcGx5X2NsZWFuX3Jlc3VtZV9wYXRjaC5weSAvcGF0aC90by9EaWZmU3ludGgtU3R1ZGlvCiIiIgoKaW1wb3J0IGxvZ2dpbmcKaW1wb3J0IHN5cwpmcm9tIHBhdGhsaWIgaW1wb3J0IFBhdGgKCmxvZ2dpbmcuYmFzaWNDb25maWcobGV2ZWw9bG9nZ2luZy5JTkZPLCBmb3JtYXQ9IiUoYXNjdGltZSlzICUobGV2ZWxuYW1lKXMgJShtZXNzYWdlKXMiKQpsb2dnZXIgPSBsb2dnaW5nLmdldExvZ2dlcihfX25hbWVfXykKClBBVENIX01BUktFUiA9ICJbdGhpbmstZ2VuIGNsZWFuLXJlc3VtZSBwYXRjaF0iCgojIC0tLSBBbmNob3IgMTogaW5zZXJ0IHNldF9zZWVkIEJFRk9SRSB0aGUgb3B0aW1pemVyIGlzIGJ1aWx0ICh3aGljaCBpcyBiZWZvcmUKIyBhY2NlbGVyYXRvci5wcmVwYXJlKSwgc28gdGhlIHByZXBhcmVkIGRhdGFsb2FkZXIncyBzaHVmZmxlIGlzIHJlcHJvZHVjaWJsZS4gLS0tClNFRURfQU5DSE9SID0gIiAgICBvcHRpbWl6ZXJfY2xhc3MgPSBnZXRfb3B0aW1pemVyX2NsYXNzKGN1c3RvbWl6ZWRfb3B0aW1pemVyKVxuIgpTRUVEX0lOU0VSVCA9ICgKICAgICIgICAgIyAiICsgUEFUQ0hfTUFSS0VSICsgIiBkZXRlcm1pbmlzdGljIHNodWZmbGUgc28gc2tpcF9maXJzdF9iYXRjaGVzIHJlc3VtZXNcbiIKICAgICIgICAgIyB0aGUgZXhhY3Qgc2FtZSBzYW1wbGUgb3JkZXIgYWZ0ZXIgYSBwcmVlbXB0aW9uL3Jlc3RhcnQuXG4iCiAgICAiICAgIGltcG9ydCBvcyBhcyBfdGdfb3NcbiIKICAgICIgICAgZnJvbSBhY2NlbGVyYXRlLnV0aWxzIGltcG9ydCBzZXRfc2VlZCBhcyBfdGdfc2V0X3NlZWRcbiIKICAgICcgICAgX3RnX3NldF9zZWVkKGludChfdGdfb3MuZW52aXJvbi5nZXQoIlRISU5LR0VOX1NFRUQiLCAiNDIiKSkpXG4nCikKCiMgLS0tIEFuY2hvciAyOiByZXBsYWNlIHRoZSB3aG9sZSBzdG9jayB0cmFpbmluZyBsb29wIHdpdGggdGhlIGNsZWFuLXJlc3VtZSBsb29wLiAtLS0KTE9PUF9BTkNIT1IgPSAiIiIgICAgaW5pdGlhbGl6ZV9kZWVwc3BlZWRfZ3JhZGllbnRfY2hlY2twb2ludGluZyhhY2NlbGVyYXRvcikKICAgIGZvciBlcG9jaF9pZCBpbiByYW5nZShudW1fZXBvY2hzKToKICAgICAgICBmb3IgZGF0YSBpbiB0cWRtKGRhdGFsb2FkZXIpOgogICAgICAgICAgICB3aXRoIGFjY2VsZXJhdG9yLmFjY3VtdWxhdGUobW9kZWwpOgogICAgICAgICAgICAgICAgaWYgZGF0YXNldC5sb2FkX2Zyb21fY2FjaGU6CiAgICAgICAgICAgICAgICAgICAgbG9zcyA9IG1vZGVsKHt9LCBpbnB1dHM9ZGF0YSkKICAgICAgICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICAgICAgbG9zcyA9IG1vZGVsKGRhdGEpCiAgICAgICAgICAgICAgICBhY2NlbGVyYXRvci5iYWNrd2FyZChsb3NzKQogICAgICAgICAgICAgICAgaWYgZW5hYmxlX21vZGVsX2NwdV9vZmZsb2FkOgogICAgICAgICAgICAgICAgICAgIG9mZmxvYWRfbWFuYWdlci5hZnRlcl9iYWNrd2FyZCgpCiAgICAgICAgICAgICAgICBvcHRpbWl6ZXIuc3RlcCgpCiAgICAgICAgICAgICAgICBzY2hlZHVsZXIuc3RlcCgpCiAgICAgICAgICAgICAgICBvcHRpbWl6ZXIuemVyb19ncmFkKCkKICAgICAgICAgICAgICAgIG1vZGVsX2xvZ2dlci5vbl9zdGVwX2VuZChhY2NlbGVyYXRvciwgbW9kZWwsIHNhdmVfc3RlcHMsIGxvc3M9bG9zcykKICAgICAgICBpZiBzYXZlX3N0ZXBzIGlzIE5vbmU6CiAgICAgICAgICAgIG1vZGVsX2xvZ2dlci5vbl9lcG9jaF9lbmQoYWNjZWxlcmF0b3IsIG1vZGVsLCBlcG9jaF9pZCkKCiAgICBtb2RlbF9sb2dnZXIub25fdHJhaW5pbmdfZW5kKGFjY2VsZXJhdG9yLCBtb2RlbCwgc2F2ZV9zdGVwcykiIiIKCkxPT1BfUkVQTEFDRU1FTlQgPSAoCiAgICAiIiIgICAgaW5pdGlhbGl6ZV9kZWVwc3BlZWRfZ3JhZGllbnRfY2hlY2twb2ludGluZyhhY2NlbGVyYXRvcikKICAgICMgIiIiCiAgICArIFBBVENIX01BUktFUgogICAgKyAiIiIgZ2xvYmFsLXN0ZXAgc3RhdGVmdWwgcmVzdW1lIChjbGVhbiBlcG9jaHMgdW5kZXIgcHJlZW1wdGlvbikuCiAgICBpbXBvcnQganNvbiBhcyBfdGdfanNvbgogICAgX3RnX3N0YXRlX2RpciA9IF90Z19vcy5wYXRoLmpvaW4obW9kZWxfbG9nZ2VyLm91dHB1dF9wYXRoLCAiYWNjZWxlcmF0ZV9zdGF0ZSIpCiAgICBfdGdfZ3N0ZXBfZmlsZSA9IF90Z19vcy5wYXRoLmpvaW4obW9kZWxfbG9nZ2VyLm91dHB1dF9wYXRoLCAiZ2xvYmFsX3N0ZXAuanNvbiIpCiAgICBfdGdfc3RlcHNfcGVyX2Vwb2NoID0gbWF4KDEsIGxlbihkYXRhbG9hZGVyKSkKICAgIF90Z19nbG9iYWxfc3RlcCA9IDAKICAgIGlmIF90Z19vcy5wYXRoLmlzZGlyKF90Z19zdGF0ZV9kaXIpIGFuZCBfdGdfb3MucGF0aC5leGlzdHMoX3RnX2dzdGVwX2ZpbGUpOgogICAgICAgIHRyeToKICAgICAgICAgICAgYWNjZWxlcmF0b3IubG9hZF9zdGF0ZShfdGdfc3RhdGVfZGlyKQogICAgICAgICAgICB3aXRoIG9wZW4oX3RnX2dzdGVwX2ZpbGUpIGFzIF9mOgogICAgICAgICAgICAgICAgX3RnX2dsb2JhbF9zdGVwID0gaW50KF90Z19qc29uLmxvYWQoX2YpWyJnbG9iYWxfc3RlcCJdKQogICAgICAgICAgICBtb2RlbF9sb2dnZXIubnVtX3N0ZXBzID0gX3RnX2dsb2JhbF9zdGVwCiAgICAgICAgICAgIGlmIGFjY2VsZXJhdG9yLmlzX21haW5fcHJvY2VzczoKICAgICAgICAgICAgICAgIHByaW50KGYiW2NsZWFuLXJlc3VtZV0gUkVTVU1FRCBzdGF0ZSBmcm9tIHtfdGdfc3RhdGVfZGlyfTogIgogICAgICAgICAgICAgICAgICAgICAgZiJnbG9iYWxfc3RlcD17X3RnX2dsb2JhbF9zdGVwfSAiCiAgICAgICAgICAgICAgICAgICAgICBmIihlcG9jaCB7X3RnX2dsb2JhbF9zdGVwIC8vIF90Z19zdGVwc19wZXJfZXBvY2h9LCAiCiAgICAgICAgICAgICAgICAgICAgICBmImJhdGNoIHtfdGdfZ2xvYmFsX3N0ZXAgJSBfdGdfc3RlcHNfcGVyX2Vwb2NofSBvZiB7X3RnX3N0ZXBzX3Blcl9lcG9jaH0pIiwKICAgICAgICAgICAgICAgICAgICAgIGZsdXNoPVRydWUpCiAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbiBhcyBfZToKICAgICAgICAgICAgaWYgYWNjZWxlcmF0b3IuaXNfbWFpbl9wcm9jZXNzOgogICAgICAgICAgICAgICAgcHJpbnQoZiJbY2xlYW4tcmVzdW1lXSBsb2FkX3N0YXRlIGZhaWxlZCAoe19lIXJ9KTsgc3RhcnRpbmcgZnJlc2giLCBmbHVzaD1UcnVlKQogICAgICAgICAgICBfdGdfZ2xvYmFsX3N0ZXAgPSAwCiAgICBlbHNlOgogICAgICAgIGlmIGFjY2VsZXJhdG9yLmlzX21haW5fcHJvY2VzczoKICAgICAgICAgICAgcHJpbnQoZiJbY2xlYW4tcmVzdW1lXSBmcmVzaCBzdGFydCAobm8gc3RhdGUgYXQge190Z19zdGF0ZV9kaXJ9KTsgIgogICAgICAgICAgICAgICAgICBmInN0ZXBzX3Blcl9lcG9jaD17X3RnX3N0ZXBzX3Blcl9lcG9jaH0iLCBmbHVzaD1UcnVlKQogICAgX3RnX3N0YXJ0X2Vwb2NoID0gX3RnX2dsb2JhbF9zdGVwIC8vIF90Z19zdGVwc19wZXJfZXBvY2gKICAgIGZvciBlcG9jaF9pZCBpbiByYW5nZShfdGdfc3RhcnRfZXBvY2gsIG51bV9lcG9jaHMpOgogICAgICAgICMgRGV0ZXJtaW5pc3RpYyBwZXItZXBvY2ggc2h1ZmZsZSBzbyBza2lwX2ZpcnN0X2JhdGNoZXMgcmVzdW1lcyB0aGUgZXhhY3QKICAgICAgICAjIHNhbWUgb3JkZXIuIE1pcnJvciBWaWRlby1SZWFzb24vVkJWUi1XYW4yLjIgKHNhbXBsZXIuc2V0X2Vwb2NoKTsgbmV3ZXIKICAgICAgICAjIGFjY2VsZXJhdGUgZXhwb3NlcyBzZXRfZXBvY2ggb24gdGhlIERhdGFMb2FkZXJTaGFyZCBpdHNlbGYuCiAgICAgICAgaWYgaGFzYXR0cihkYXRhbG9hZGVyLCAic2V0X2Vwb2NoIik6CiAgICAgICAgICAgIGRhdGFsb2FkZXIuc2V0X2Vwb2NoKGVwb2NoX2lkKQogICAgICAgIGVsaWYgaGFzYXR0cihnZXRhdHRyKGRhdGFsb2FkZXIsICJzYW1wbGVyIiwgTm9uZSksICJzZXRfZXBvY2giKToKICAgICAgICAgICAgZGF0YWxvYWRlci5zYW1wbGVyLnNldF9lcG9jaChlcG9jaF9pZCkKICAgICAgICBfdGdfZXBvY2hfZGwgPSBkYXRhbG9hZGVyCiAgICAgICAgaWYgZXBvY2hfaWQgPT0gX3RnX3N0YXJ0X2Vwb2NoOgogICAgICAgICAgICBfdGdfcmVzdW1lX2luX2Vwb2NoID0gX3RnX2dsb2JhbF9zdGVwICUgX3RnX3N0ZXBzX3Blcl9lcG9jaAogICAgICAgICAgICBpZiBfdGdfcmVzdW1lX2luX2Vwb2NoID4gMDoKICAgICAgICAgICAgICAgIF90Z19lcG9jaF9kbCA9IGFjY2VsZXJhdG9yLnNraXBfZmlyc3RfYmF0Y2hlcyhkYXRhbG9hZGVyLCBfdGdfcmVzdW1lX2luX2Vwb2NoKQogICAgICAgICAgICAgICAgaWYgYWNjZWxlcmF0b3IuaXNfbWFpbl9wcm9jZXNzOgogICAgICAgICAgICAgICAgICAgIHByaW50KGYiW2NsZWFuLXJlc3VtZV0gZXBvY2gge2Vwb2NoX2lkfTogc2tpcHBpbmcge190Z19yZXN1bWVfaW5fZXBvY2h9ICIKICAgICAgICAgICAgICAgICAgICAgICAgICBmImFscmVhZHktc2VlbiBiYXRjaGVzIiwgZmx1c2g9VHJ1ZSkKICAgICAgICBmb3IgZGF0YSBpbiB0cWRtKF90Z19lcG9jaF9kbCk6CiAgICAgICAgICAgIHdpdGggYWNjZWxlcmF0b3IuYWNjdW11bGF0ZShtb2RlbCk6CiAgICAgICAgICAgICAgICBpZiBkYXRhc2V0LmxvYWRfZnJvbV9jYWNoZToKICAgICAgICAgICAgICAgICAgICBsb3NzID0gbW9kZWwoe30sIGlucHV0cz1kYXRhKQogICAgICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgICAgICBsb3NzID0gbW9kZWwoZGF0YSkKICAgICAgICAgICAgICAgIGFjY2VsZXJhdG9yLmJhY2t3YXJkKGxvc3MpCiAgICAgICAgICAgICAgICBpZiBlbmFibGVfbW9kZWxfY3B1X29mZmxvYWQ6CiAgICAgICAgICAgICAgICAgICAgb2ZmbG9hZF9tYW5hZ2VyLmFmdGVyX2JhY2t3YXJkKCkKICAgICAgICAgICAgICAgIG9wdGltaXplci5zdGVwKCkKICAgICAgICAgICAgICAgIHNjaGVkdWxlci5zdGVwKCkKICAgICAgICAgICAgICAgIG9wdGltaXplci56ZXJvX2dyYWQoKQogICAgICAgICAgICAgICAgbW9kZWxfbG9nZ2VyLm9uX3N0ZXBfZW5kKGFjY2VsZXJhdG9yLCBtb2RlbCwgc2F2ZV9zdGVwcywgbG9zcz1sb3NzKQogICAgICAgICAgICAgICAgX3RnX2dsb2JhbF9zdGVwID0gbW9kZWxfbG9nZ2VyLm51bV9zdGVwcwogICAgICAgICAgICAgICAgaWYgc2F2ZV9zdGVwcyBpcyBub3QgTm9uZSBhbmQgX3RnX2dsb2JhbF9zdGVwICUgc2F2ZV9zdGVwcyA9PSAwOgogICAgICAgICAgICAgICAgICAgICMgRnVsbCBzdGF0ZSBmb3IgcmVzdW1lIChEZWVwU3BlZWQtYXdhcmU6IGFsbCByYW5rcyBtdXN0IGNhbGwKICAgICAgICAgICAgICAgICAgICAjIHNhdmVfc3RhdGUgY29sbGVjdGl2ZWx5KS4gQ2xlYXIgdGhlIGRpciBmaXJzdCBzbyB0aGUgfjgwR0IKICAgICAgICAgICAgICAgICAgICAjIERlZXBTcGVlZCBzdGF0ZSBPVkVSV1JJVEVTIChib3VuZGVkIGRpc2spIGluc3RlYWQgb2YgcGlsaW5nIHVwCiAgICAgICAgICAgICAgICAgICAgIyBwZXItc3RlcCB0YWcgc3ViZGlycy4gVGhlIGdsb2JhbF9zdGVwLmpzb24gaXMgd3JpdHRlbiBvbmx5CiAgICAgICAgICAgICAgICAgICAgIyBhZnRlciB0aGUgc2F2ZSBjb21wbGV0ZXMsIHNvIGl0IG5ldmVyIHBvaW50cyB0byBhIHBhcnRpYWwgZGlyLgogICAgICAgICAgICAgICAgICAgIGFjY2VsZXJhdG9yLndhaXRfZm9yX2V2ZXJ5b25lKCkKICAgICAgICAgICAgICAgICAgICBpZiBhY2NlbGVyYXRvci5pc19tYWluX3Byb2Nlc3M6CiAgICAgICAgICAgICAgICAgICAgICAgIGltcG9ydCBzaHV0aWwgYXMgX3RnX3NodXRpbAogICAgICAgICAgICAgICAgICAgICAgICBfdGdfc2h1dGlsLnJtdHJlZShfdGdfc3RhdGVfZGlyLCBpZ25vcmVfZXJyb3JzPVRydWUpCiAgICAgICAgICAgICAgICAgICAgYWNjZWxlcmF0b3Iud2FpdF9mb3JfZXZlcnlvbmUoKQogICAgICAgICAgICAgICAgICAgIGFjY2VsZXJhdG9yLnNhdmVfc3RhdGUoX3RnX3N0YXRlX2RpcikKICAgICAgICAgICAgICAgICAgICAjIEZvcmNlIHRoZSB+ODBHQiBjaGVja3BvaW50IHRvIEZMVVNIIHRvIGNlcGhmcyBiZWZvcmUgcmVzdW1pbmcKICAgICAgICAgICAgICAgICAgICAjIGRlY29kZS4gc2F2ZV9zdGF0ZSByZXR1cm5zIHdoaWxlIHdyaXRlYmFjayBpcyBzdGlsbCBhc3luYywgd2hpY2gKICAgICAgICAgICAgICAgICAgICAjIHNhdHVyYXRlcyBjZXBoZnMgZm9yIH4zbWluIGFuZCBzdGFsbHMgdGhlIG5leHQgdmlkZW8ncyBmZm1wZWcKICAgICAgICAgICAgICAgICAgICAjIG9wZW4gLT4gaW1hZ2VpbyB0aW1lcyBvdXQgYW5kIGtpbGxzIGZmbXBlZyAoIkNvdWxkIG5vdCBsb2FkIG1ldGEKICAgICAgICAgICAgICAgICAgICAjIGluZm9ybWF0aW9uIikgLT4gY3Jhc2guIG9zLnN5bmMoKSBibG9ja3MgdW50aWwgdGhlIGZsdXNoIGNvbXBsZXRlcwogICAgICAgICAgICAgICAgICAgICMgc28gZGVjb2RlIHJlc3VtZXMgb24gYSBxdWlldCBmaWxlc3lzdGVtLiAoTWVhc3VyZWQgY2VwaGZzIHdyaXRlCiAgICAgICAgICAgICAgICAgICAgIyB+NTAwIE1CL3MgLT4gfjE4MHMgdG8gZmx1c2ggODBHQjsgcm9vdC1jYXVzZWQgZnJvbSB0cmFpbmluZy5sb2cuKQogICAgICAgICAgICAgICAgICAgIF90Z19vcy5zeW5jKCkKICAgICAgICAgICAgICAgICAgICBhY2NlbGVyYXRvci53YWl0X2Zvcl9ldmVyeW9uZSgpCiAgICAgICAgICAgICAgICAgICAgaWYgYWNjZWxlcmF0b3IuaXNfbWFpbl9wcm9jZXNzOgogICAgICAgICAgICAgICAgICAgICAgICB3aXRoIG9wZW4oX3RnX2dzdGVwX2ZpbGUsICJ3IikgYXMgX2Y6CiAgICAgICAgICAgICAgICAgICAgICAgICAgICBfdGdfanNvbi5kdW1wKHsiZ2xvYmFsX3N0ZXAiOiBfdGdfZ2xvYmFsX3N0ZXB9LCBfZikKICAgICAgICBpZiBzYXZlX3N0ZXBzIGlzIE5vbmU6CiAgICAgICAgICAgIG1vZGVsX2xvZ2dlci5vbl9lcG9jaF9lbmQoYWNjZWxlcmF0b3IsIG1vZGVsLCBlcG9jaF9pZCkKCiAgICBtb2RlbF9sb2dnZXIub25fdHJhaW5pbmdfZW5kKGFjY2VsZXJhdG9yLCBtb2RlbCwgc2F2ZV9zdGVwcykiIiIKKQoKCiMgLS0tIEFuY2hvciA0IChydW5uZXIucHkpOiBlbmFibGUgcHJlZmV0Y2hpbmcgRGF0YUxvYWRlciB3b3JrZXJzIGZvciB2aWRlbyBkZWNvZGUuCiMgVGhlIHN0b2NrIGxvYWRlciBwYXNzZXMgbnVtX3dvcmtlcnMgYnV0IHdpdGggY29sbGF0ZV9mbj1sYW1iZGEgKHVucGlja2xhYmxlIC0+IGNhbid0CiMgdXNlIGEgc3Bhd24gY29udGV4dCkgYW5kIG5vIG11bHRpcHJvY2Vzc2luZ19jb250ZXh0LCBzbyB3b3JrZXJzPjAgZm9ya3MgaW1hZ2VpbydzCiMgZmZtcGVnIHN1YnByb2Nlc3MsIHdoaWNoIGRvZXNuJ3QgcmVpbml0aWFsaXplIGNsZWFubHkgYWNyb3NzIGZvcmsuIFN3aXRjaCB0byBhIFNQQVdOCiMgY29udGV4dCArIGEgcGlja2xhYmxlIGNvbGxhdGUgKG9wZXJhdG9yLml0ZW1nZXR0ZXIoMCkgPT0gbGFtYmRhIHg6IHhbMF0pIHNvIHdvcmtlcnMKIyBwcmVmZXRjaCtkZWNvZGUgb2ZmIHRoZSBHUFUgY3JpdGljYWwgcGF0aCAobnVtX3dvcmtlcnM9MCBzeW5jaHJvbm91cyBkZWNvZGUgc3RhcnZlcwojIHRoZSBHUFVzKS4gT25seSBraWNrcyBpbiB3aGVuIG51bV93b3JrZXJzPjA7IG90aGVyd2lzZSBpZGVudGljYWwgdG8gc3RvY2suIC0tLQpEQVRBTE9BREVSX0FOQ0hPUiA9ICgKICAgICIgICAgZGF0YWxvYWRlciA9IHRvcmNoLnV0aWxzLmRhdGEuRGF0YUxvYWRlcihkYXRhc2V0LCBzaHVmZmxlPVRydWUsICIKICAgICJjb2xsYXRlX2ZuPWxhbWJkYSB4OiB4WzBdLCBudW1fd29ya2Vycz1udW1fd29ya2VycylcbiIKKQpEQVRBTE9BREVSX1JFUExBQ0VNRU5UID0gKAogICAgIiAgICAjICIgKyBQQVRDSF9NQVJLRVIgKyAiIHNwYXduLWNvbnRleHQgcHJlZmV0Y2ggd29ya2VycyAocGlja2xhYmxlIGNvbGxhdGUpLlxuIgogICAgIiAgICBpbXBvcnQgbXVsdGlwcm9jZXNzaW5nIGFzIF90Z19tcFxuIgogICAgIiAgICBpbXBvcnQgb3BlcmF0b3IgYXMgX3RnX29wZXJhdG9yXG4iCiAgICAiICAgIGlmIG51bV93b3JrZXJzIGFuZCBudW1fd29ya2VycyA+IDA6XG4iCiAgICAiICAgICAgICBkYXRhbG9hZGVyID0gdG9yY2gudXRpbHMuZGF0YS5EYXRhTG9hZGVyKFxuIgogICAgIiAgICAgICAgICAgIGRhdGFzZXQsIHNodWZmbGU9VHJ1ZSwgY29sbGF0ZV9mbj1fdGdfb3BlcmF0b3IuaXRlbWdldHRlcigwKSxcbiIKICAgICcgICAgICAgICAgICBudW1fd29ya2Vycz1udW1fd29ya2VycywgbXVsdGlwcm9jZXNzaW5nX2NvbnRleHQ9X3RnX21wLmdldF9jb250ZXh0KCJzcGF3biIpLFxuJwogICAgIiAgICAgICAgICAgIHBlcnNpc3RlbnRfd29ya2Vycz1UcnVlLCBwcmVmZXRjaF9mYWN0b3I9MilcbiIKICAgICIgICAgZWxzZTpcbiIKICAgICIgICAgICAgIGRhdGFsb2FkZXIgPSB0b3JjaC51dGlscy5kYXRhLkRhdGFMb2FkZXIoXG4iCiAgICAiICAgICAgICAgICAgZGF0YXNldCwgc2h1ZmZsZT1UcnVlLCBjb2xsYXRlX2ZuPV90Z19vcGVyYXRvci5pdGVtZ2V0dGVyKDApLCAiCiAgICAibnVtX3dvcmtlcnM9bnVtX3dvcmtlcnMpXG4iCikKCgojIC0tLSBBbmNob3IgMyAoc2VwYXJhdGUgZmlsZTogZGlmZnN5bnRoL2NvcmUvZGF0YS9vcGVyYXRvcnMucHkpOiBtYWtlIHZpZGVvIGRlY29kZQojIHJlc2lsaWVudCB0byB0cmFuc2llbnQgaW1hZ2Vpby9mZm1wZWcgZmFpbHVyZXMgKCJDb3VsZCBub3QgbG9hZCBtZXRhIGluZm9ybWF0aW9uIikKIyB0aGF0IG9jY3VyIHVuZGVyIEkvTyAvIG1lbW9yeSBwcmVzc3VyZSDigJQgZS5nLiByaWdodCBhZnRlciBhbiB+ODBHQiBEZWVwU3BlZWQKIyBzYXZlX3N0YXRlIGJ1cnN0cyBjZXBoZnMg4oCUIHdoaWNoIG90aGVyd2lzZSBjcmFzaCB0aGUgd2hvbGUgbXVsdGktR1BVIGpvYi4gLS0tCkRFQ09ERV9BTkNIT1IgPSAiIiIgICAgZGVmIGdldF9yZWFkZXIoc2VsZiwgZGF0YTogc3RyKToKICAgICAgICByZXR1cm4gaW1hZ2Vpby5nZXRfcmVhZGVyKGRhdGEpCiIiIgpERUNPREVfUkVQTEFDRU1FTlQgPSAoCiAgICAiIiIgICAgZGVmIGdldF9yZWFkZXIoc2VsZiwgZGF0YTogc3RyKToKICAgICAgICAjICIiIgogICAgKyBQQVRDSF9NQVJLRVIKICAgICsgIiIiIHJldHJ5IHRyYW5zaWVudCBpbWFnZWlvL2ZmbXBlZyBmYWlsdXJlcwogICAgICAgICMgKCJDb3VsZCBub3QgbG9hZCBtZXRhIGluZm9ybWF0aW9uIikgdW5kZXIgSS9PL21lbW9yeSBwcmVzc3VyZSAoZS5nLiByaWdodAogICAgICAgICMgYWZ0ZXIgYW4gfjgwR0Igc2F2ZV9zdGF0ZSBidXJzdHMgY2VwaGZzKSBzbyBvbmUgdHJhbnNpZW50IGRlY29kZSBmYWlsdXJlCiAgICAgICAgIyBkb2Vzbid0IGNyYXNoIHRoZSB3aG9sZSBqb2IuIEEgZ2VudWluZWx5IGNvcnJ1cHQgdmlkZW8gc3RpbGwgcmFpc2VzIGFmdGVyLgogICAgICAgIGltcG9ydCB0aW1lIGFzIF90Z190aW1lCiAgICAgICAgX3RnX2xhc3QgPSBOb25lCiAgICAgICAgZm9yIF90Z19hdHRlbXB0IGluIHJhbmdlKDYpOgogICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICByZXR1cm4gaW1hZ2Vpby5nZXRfcmVhZGVyKGRhdGEpCiAgICAgICAgICAgIGV4Y2VwdCAoT1NFcnJvciwgSU9FcnJvcikgYXMgX3RnX2U6CiAgICAgICAgICAgICAgICBfdGdfbGFzdCA9IF90Z19lCiAgICAgICAgICAgICAgICBfdGdfdGltZS5zbGVlcCgyLjAgKiAoX3RnX2F0dGVtcHQgKyAxKSkKICAgICAgICByYWlzZSBfdGdfbGFzdAoiIiIKKQoKCmRlZiBwYXRjaF9vcGVyYXRvcnMob3BlcmF0b3JzX3BhdGg6IFBhdGgpIC0+IGJvb2w6CiAgICAiIiJBZGQgYSB0cmFuc2llbnQtZmFpbHVyZSByZXRyeSB0byBEaWZmU3ludGgncyB2aWRlbyBnZXRfcmVhZGVyLgoKICAgIEFyZ3M6CiAgICAgICAgb3BlcmF0b3JzX3BhdGg6IFBhdGggdG8gYGBkaWZmc3ludGgvY29yZS9kYXRhL29wZXJhdG9ycy5weWBgLgoKICAgIFJldHVybnM6CiAgICAgICAgVHJ1ZSBpZiB0aGUgZmlsZSB3YXMgbW9kaWZpZWQsIEZhbHNlIGlmIGl0IHdhcyBhbHJlYWR5IHBhdGNoZWQuCgogICAgUmFpc2VzOgogICAgICAgIFN5c3RlbUV4aXQ6IGlmIHRoZSBhbmNob3IgaXMgbWlzc2luZyBvciBub24tdW5pcXVlICh2ZXJzaW9uIG1pc21hdGNoKS4KICAgICIiIgogICAgc3JjID0gb3BlcmF0b3JzX3BhdGgucmVhZF90ZXh0KCkKICAgIGlmIFBBVENIX01BUktFUiBpbiBzcmM6CiAgICAgICAgbG9nZ2VyLmluZm8oIkFscmVhZHkgcGF0Y2hlZCAobWFya2VyIHByZXNlbnQpOiAlcyIsIG9wZXJhdG9yc19wYXRoKQogICAgICAgIHJldHVybiBGYWxzZQogICAgY291bnQgPSBzcmMuY291bnQoREVDT0RFX0FOQ0hPUikKICAgIGlmIGNvdW50ICE9IDE6CiAgICAgICAgbG9nZ2VyLmVycm9yKAogICAgICAgICAgICAiRGVjb2RlIGFuY2hvciBmb3VuZCAlZCB0aW1lcyAoZXhwZWN0ZWQgMSkgaW4gJXMg4oCUIERpZmZTeW50aCB2ZXJzaW9uICIKICAgICAgICAgICAgIm1pc21hdGNoOyByZWZ1c2luZyB0byBwYXRjaC4iLAogICAgICAgICAgICBjb3VudCwKICAgICAgICAgICAgb3BlcmF0b3JzX3BhdGgsCiAgICAgICAgKQogICAgICAgIHN5cy5leGl0KDIpCiAgICBzcmMgPSBzcmMucmVwbGFjZShERUNPREVfQU5DSE9SLCBERUNPREVfUkVQTEFDRU1FTlQsIDEpCiAgICBvcGVyYXRvcnNfcGF0aC53cml0ZV90ZXh0KHNyYykKICAgIGxvZ2dlci5pbmZvKCJQYXRjaGVkICVzIiwgb3BlcmF0b3JzX3BhdGgpCiAgICByZXR1cm4gVHJ1ZQoKCmRlZiBwYXRjaF9ydW5uZXIocnVubmVyX3BhdGg6IFBhdGgpIC0+IGJvb2w6CiAgICAiIiJBcHBseSB0aGUgY2xlYW4tcmVzdW1lIHBhdGNoIHRvIGEgRGlmZlN5bnRoIHJ1bm5lci5weS4KCiAgICBBcmdzOgogICAgICAgIHJ1bm5lcl9wYXRoOiBQYXRoIHRvIGBgZGlmZnN5bnRoL2RpZmZ1c2lvbi9ydW5uZXIucHlgYC4KCiAgICBSZXR1cm5zOgogICAgICAgIFRydWUgaWYgdGhlIGZpbGUgd2FzIG1vZGlmaWVkLCBGYWxzZSBpZiBpdCB3YXMgYWxyZWFkeSBwYXRjaGVkLgoKICAgIFJhaXNlczoKICAgICAgICBTeXN0ZW1FeGl0OiBpZiBhbiBhbmNob3IgaXMgbWlzc2luZyBvciBub24tdW5pcXVlICh2ZXJzaW9uIG1pc21hdGNoKS4KICAgICIiIgogICAgc3JjID0gcnVubmVyX3BhdGgucmVhZF90ZXh0KCkKICAgIGlmIFBBVENIX01BUktFUiBpbiBzcmM6CiAgICAgICAgbG9nZ2VyLmluZm8oIkFscmVhZHkgcGF0Y2hlZCAobWFya2VyIHByZXNlbnQpOiAlcyIsIHJ1bm5lcl9wYXRoKQogICAgICAgIHJldHVybiBGYWxzZQoKICAgIGZvciBuYW1lLCBhbmNob3IgaW4gKAogICAgICAgICgic2VlZCIsIFNFRURfQU5DSE9SKSwKICAgICAgICAoImxvb3AiLCBMT09QX0FOQ0hPUiksCiAgICAgICAgKCJkYXRhbG9hZGVyIiwgREFUQUxPQURFUl9BTkNIT1IpLAogICAgKToKICAgICAgICBjb3VudCA9IHNyYy5jb3VudChhbmNob3IpCiAgICAgICAgaWYgY291bnQgIT0gMToKICAgICAgICAgICAgbG9nZ2VyLmVycm9yKAogICAgICAgICAgICAgICAgIkFuY2hvciAnJXMnIGZvdW5kICVkIHRpbWVzIChleHBlY3RlZCAxKSBpbiAlcyDigJQgRGlmZlN5bnRoIHZlcnNpb24gIgogICAgICAgICAgICAgICAgIm1pc21hdGNoOyByZWZ1c2luZyB0byBwYXRjaC4iLAogICAgICAgICAgICAgICAgbmFtZSwKICAgICAgICAgICAgICAgIGNvdW50LAogICAgICAgICAgICAgICAgcnVubmVyX3BhdGgsCiAgICAgICAgICAgICkKICAgICAgICAgICAgc3lzLmV4aXQoMikKCiAgICBzcmMgPSBzcmMucmVwbGFjZShTRUVEX0FOQ0hPUiwgU0VFRF9JTlNFUlQgKyBTRUVEX0FOQ0hPUiwgMSkKICAgIHNyYyA9IHNyYy5yZXBsYWNlKExPT1BfQU5DSE9SLCBMT09QX1JFUExBQ0VNRU5ULCAxKQogICAgc3JjID0gc3JjLnJlcGxhY2UoREFUQUxPQURFUl9BTkNIT1IsIERBVEFMT0FERVJfUkVQTEFDRU1FTlQsIDEpCiAgICBydW5uZXJfcGF0aC53cml0ZV90ZXh0KHNyYykKICAgIGxvZ2dlci5pbmZvKCJQYXRjaGVkICVzIiwgcnVubmVyX3BhdGgpCiAgICByZXR1cm4gVHJ1ZQoKCmRlZiBtYWluKCkgLT4gTm9uZToKICAgICIiIlBhdGNoIERpZmZTeW50aCBpbiBwbGFjZTogY2xlYW4tcmVzdW1lIChydW5uZXIucHkpICsgZGVjb2RlLXJldHJ5IChvcGVyYXRvcnMucHkpLiIiIgogICAgaWYgbGVuKHN5cy5hcmd2KSAhPSAyOgogICAgICAgIGxvZ2dlci5lcnJvcigiVXNhZ2U6IHB5dGhvbiBhcHBseV9jbGVhbl9yZXN1bWVfcGF0Y2gucHkgL3BhdGgvdG8vRGlmZlN5bnRoLVN0dWRpbyIpCiAgICAgICAgc3lzLmV4aXQoMSkKICAgIHJvb3QgPSBQYXRoKHN5cy5hcmd2WzFdKQogICAgcnVubmVyX3BhdGggPSByb290IC8gImRpZmZzeW50aCIgLyAiZGlmZnVzaW9uIiAvICJydW5uZXIucHkiCiAgICBvcGVyYXRvcnNfcGF0aCA9IHJvb3QgLyAiZGlmZnN5bnRoIiAvICJjb3JlIiAvICJkYXRhIiAvICJvcGVyYXRvcnMucHkiCiAgICBmb3IgcCBpbiAocnVubmVyX3BhdGgsIG9wZXJhdG9yc19wYXRoKToKICAgICAgICBpZiBub3QgcC5pc19maWxlKCk6CiAgICAgICAgICAgIGxvZ2dlci5lcnJvcigiZXhwZWN0ZWQgZmlsZSBub3QgZm91bmQ6ICVzIiwgcCkKICAgICAgICAgICAgc3lzLmV4aXQoMSkKICAgIGNoYW5nZWQgPSBwYXRjaF9ydW5uZXIocnVubmVyX3BhdGgpCiAgICBjaGFuZ2VkX29wID0gcGF0Y2hfb3BlcmF0b3JzKG9wZXJhdG9yc19wYXRoKQogICAgbG9nZ2VyLmluZm8oCiAgICAgICAgIkRvbmUgKHJ1bm5lcjogJXMsIG9wZXJhdG9yczogJXMpLiIsCiAgICAgICAgIm1vZGlmaWVkIiBpZiBjaGFuZ2VkIGVsc2UgIm5vLW9wIiwKICAgICAgICAibW9kaWZpZWQiIGlmIGNoYW5nZWRfb3AgZWxzZSAibm8tb3AiLAogICAgKQoKCmlmIF9fbmFtZV9fID09ICJfX21haW5fXyI6CiAgICBtYWluKCkK" | base64 -d > /tmp/clean_resume_patch.py
+          python /tmp/clean_resume_patch.py /workspace/DiffSynth-Studio
+          pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -3
+          pip install modelscope wandb pandas pyarrow deepspeed librosa 2>&1 | tail -3
+
+          # think-gen is staged on the PVC (private repo → no in-pod git auth).
+          # Not needed for pure DiffSynth training; installed if present.
+          pip install -e /outputs/think-gen-src 2>&1 | tail -2 || true
+
+          if [ ! -f "${DATASET_METADATA_PATH}" ]; then
+            echo "ERROR: ${DATASET_METADATA_PATH} missing — run prepare_vbvr.py on the helper pod first." >&2
+            exit 1
+          fi
+          mkdir -p "${OUTPUT_PATH}"
+          echo "=== metadata.csv header ==="; head -n 3 "${DATASET_METADATA_PATH}" || true
+
+          # === Stage dataset cephfs -> node-local NVMe (DATASET_BASE_PATH) ===
+          # cephfs collapses on per-step random reads of 100k tiny clips: a 200KB read
+          # took 4m56s under load -> ranks wedge in uninterruptible D-state (step-445
+          # freeze). Node-local NVMe reads ~2.6 GB/s, immune to cephfs metadata stalls.
+          # The copy is driven by metadata.csv (exactly the 100k balanced clips, only
+          # ground_truth.mp4 — no sidecars/.cache/parquet). MUST use a real CSV parser:
+          # ~5000 VBVR prompts have embedded newlines, so `cut -d,` would corrupt the
+          # file list. Parallel -P 32 beats cephfs per-file latency ~50x (~6 min for
+          # 100k files) and the run aborts if any clip fails to copy.
+          echo "=== Staging dataset ${SRC_BASE_PATH} -> ${DATASET_BASE_PATH} (node-local NVMe) ==="
+          mkdir -p "${DATASET_BASE_PATH}"
+          python3 -c "import csv,sys; csv.field_size_limit(10**9); [sys.stdout.write(r['video']+'\n') for r in csv.DictReader(open('${DATASET_METADATA_PATH}'))]" > /tmp/vids.txt
+          N_CLIPS=$(wc -l < /tmp/vids.txt); echo "staging ${N_CLIPS} clips ..."
+          # Pre-create the dir tree single-threaded (mkdir -p is idempotent) so the
+          # parallel copy NEVER races on directory creation. `cp --parents -P 32`
+          # raced here: many workers mkdir the same generator/task dir at once ->
+          # "cannot make directory: File exists" -> nonzero xargs -> set -e abort.
+          sed 's#/[^/]*$##' /tmp/vids.txt | sort -u | tr '\n' '\0' | ( cd "${DATASET_BASE_PATH}" && xargs -0 -n 500 mkdir -p )
+          # Parallel copy into the pre-made tree (no --parents -> no race). -P 32
+          # beats cephfs per-small-file latency ~50x (~6 min for 100k clips). NUL-
+          # delimited (tr|xargs -0) is portable + safe for any path.
+          ( cd "${SRC_BASE_PATH}" && export DEST="${DATASET_BASE_PATH}" && \
+            time tr '\n' '\0' < /tmp/vids.txt | xargs -0 -P 32 -n 64 sh -c 'for f do cp "$f" "$DEST/$f"; done' _ )
+          GOT_CLIPS=$(find "${DATASET_BASE_PATH}" -name ground_truth.mp4 | wc -l)
+          echo "staged ${GOT_CLIPS} / ${N_CLIPS} clips into ${DATASET_BASE_PATH}"
+          [ "${GOT_CLIPS}" = "${N_CLIPS}" ] || { echo "ERROR: staging incomplete (${GOT_CLIPS}/${N_CLIPS})" >&2; exit 1; }
+
+          # Accelerate/DeepSpeed config from DiffSynth's bundled ZeRO-3, with ZeRO stage
+          # + accum set from env (config ladder: ZeRO-1/accum-2 -> ZeRO-1/accum-1 ->
+          # ZeRO-3/accum-2 -> ZeRO-3/accum-1).
+          ACCEL_CFG=/tmp/accel.yaml
+          cp /workspace/DiffSynth-Studio/examples/wanvideo/model_training/full/accelerate_config_zero3.yaml "${ACCEL_CFG}"
+          sed -i "s/^  zero_stage: 3$/  zero_stage: ${ZERO_STAGE}/" "${ACCEL_CFG}"
+          sed -i "s/^  gradient_accumulation_steps: 1$/  gradient_accumulation_steps: ${GRAD_ACCUM}/" "${ACCEL_CFG}"
+          # zero3_init_flag only valid for ZeRO-3; disable for stage<3.
+          [ "${ZERO_STAGE}" = "3" ] || sed -i "s/^  zero3_init_flag: true$/  zero3_init_flag: false/" "${ACCEL_CFG}"
+          echo "=== accelerate config (ZeRO-${ZERO_STAGE}, accum ${GRAD_ACCUM}) ==="; cat "${ACCEL_CFG}"
+
+          # Auto-resume OFF by default (RESUME=0). DiffSynth's resume_from_checkpoint is a
+          # plain load_state_dict in __init__; under ZeRO-3 the params are [0]-partitioned
+          # at that point -> size mismatch -> crash-loop. So we do NOT auto-resume under
+          # ZeRO-3 (only safe for ZeRO-1/2). Checkpoints are still saved (save_steps) for
+          # eval/manual use; a preemption restarts fresh (the reserved node is stable).
+          RESUME_ARG=""
+          if [ "${RESUME:-0}" = "1" ]; then
+            LATEST_CKPT=$(ls -t "${OUTPUT_PATH}"/*.safetensors 2>/dev/null | head -n1 || true)
+            [ -n "${LATEST_CKPT}" ] && { RESUME_ARG="--resume_from_checkpoint ${LATEST_CKPT}"; echo "=== RESUMING from ${LATEST_CKPT} ==="; }
+          else
+            echo "=== Auto-resume OFF (RESUME=0): fresh start (ZeRO-3 resume is broken in DiffSynth) ==="
+          fi
+
+          # FIND_UNUSED=1 -> --find_unused_parameters: documented DiffSynth full-FT hang
+          # fix (issue #1001) — an ungradiented trainable param stalls the NCCL reduce at
+          # the first optimizer step -> deadlock. Harmless if all params get gradients.
+          echo "=== Train (ZeRO-${ZERO_STAGE} x ${NUM_GPUS} GPU, accum ${GRAD_ACCUM}, find_unused='${FIND_UNUSED}', save_steps=${SAVE_STEPS}) ==="
+          # Checkpoint retention: keep only the KEEP_CKPTS newest step-*.safetensors.
+          # DiffSynth has NO built-in retention — it would accumulate one per save (~10GB
+          # each). Resume uses accelerate_state (NOT these weight files), and eval uses the
+          # final checkpoint (always the newest), so pruning older step-*.safetensors is
+          # safe. We keep the mtime-newest, so the file currently being written is never
+          # deleted. Background loop; dies with the pod. KEEP_CKPTS=0 disables it.
+          if [ "${KEEP_CKPTS:-0}" -gt 0 ]; then
+            ( while sleep 120; do
+                ls -t "${OUTPUT_PATH}"/step-*.safetensors 2>/dev/null | tail -n +$((KEEP_CKPTS+1)) | xargs -r rm -f
+              done ) &
+            echo "=== ckpt pruner armed: keep newest ${KEEP_CKPTS} step-*.safetensors (bg pid $!) ==="
+          fi
+          cd /workspace/DiffSynth-Studio
+          accelerate launch \
+            --num_processes ${NUM_GPUS} \
+            --config_file "${ACCEL_CFG}" \
+            examples/wanvideo/model_training/train.py \
+            --dataset_base_path "${DATASET_BASE_PATH}" \
+            --dataset_metadata_path "${DATASET_METADATA_PATH}" \
+            --data_file_keys "${DATA_FILE_KEYS}" \
+            --height ${HEIGHT} --width ${WIDTH} --num_frames ${NUM_FRAMES} \
+            --dataset_repeat ${DATASET_REPEAT} \
+            --dataset_num_workers ${NUM_WORKERS} \
+            --gradient_accumulation_steps ${GRAD_ACCUM} \
+            --model_paths "${MODEL_PATHS}" \
+            --tokenizer_path "${TOKENIZER_PATH}" \
+            --learning_rate ${LEARNING_RATE} --num_epochs ${NUM_EPOCHS} \
+            --save_steps ${SAVE_STEPS} \
+            --remove_prefix_in_ckpt "pipe.dit." \
+            --lora_base_model "${LORA_BASE_MODEL}" \
+            --lora_target_modules "${LORA_TARGET_MODULES}" \
+            --lora_rank ${LORA_RANK} \
+            --extra_inputs "input_image" \
+            ${FIND_UNUSED:+--find_unused_parameters} \
+            --enable_wandb_log --wandb_project "${WANDB_PROJECT}" \
+            ${RESUME_ARG} \
+            --output_path "${OUTPUT_PATH}" 2>&1 | tee -a "${OUTPUT_PATH}/training.log"
+          echo "=== LoRA training complete ==="
+        env:
+        - name: NUM_GPUS
+          value: "4"
+        # SRC_BASE_PATH = cephfs source (copied once at startup); DATASET_BASE_PATH =
+        # node-local NVMe where clips are staged + read per-step. metadata.csv 'video'
+        # paths are relative, so they resolve under either base after the copy.
+        - name: SRC_BASE_PATH
+          value: "/outputs/vbvr"
+        - name: DATASET_BASE_PATH
+          value: "/localdata/vbvr"
+        # metadata.csv stays on cephfs (read once at startup, balanced 1000/generator).
+        - name: DATASET_METADATA_PATH
+          value: "/outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv"
+        - name: DATA_FILE_KEYS
+          value: "video"
+        # Square 384x384 mirrors the VBVR authors' recipe (Video-Reason/VBVR-Wan2.2,
+        # scripts/wan2.2-I2V-14B_vbvr_dataset.sh): source clips are 1024x1024 square,
+        # so a square target = isotropic resize (DiffSynth cover+center-crop becomes a
+        # no-op crop) — NOT 480x832, which would center-crop ~21% off every frame.
+        # NUM_FRAMES=209 mirrors the VBVR authors (Video-Reason/VBVR-Wan2.2). It is an
+        # UPPER CAP, not a fixed length: DiffSynth clamps each clip to min(209, available)
+        # then snaps down to ≡1 mod 4. Measured all-generator max = 144 frames (1 clip in
+        # ~12k; 99.99% ≤141), so 209 truncates NOTHING — every clip trains at full native
+        # length. VRAM caveat: peak is set by the longest clips (~141 frames @ 384²), and we
+        # now do LoRA (frozen 5B base, far lighter than full-FT -> ample headroom). Verify a ~141-frame clip fits before
+        # trusting this; if it OOMs on the long-clip tail, lower the cap (145→0% truncated,
+        # 101→~4%, 81→~16%, 61→~36%).
+        - name: HEIGHT
+          value: "384"
+        - name: WIDTH
+          value: "384"
+        - name: NUM_FRAMES
+          value: "209"
+        # Local HF-prefetched weights on the PVC (avoids slow modelscope + per-rank lock).
+        - name: MODEL_PATHS
+          value: '[["/outputs/models/Wan2.2-TI2V-5B/diffusion_pytorch_model-00001-of-00003.safetensors","/outputs/models/Wan2.2-TI2V-5B/diffusion_pytorch_model-00002-of-00003.safetensors","/outputs/models/Wan2.2-TI2V-5B/diffusion_pytorch_model-00003-of-00003.safetensors"],"/outputs/models/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-bf16.pth","/outputs/models/Wan2.2-TI2V-5B/Wan2.2_VAE.pth"]'
+        - name: TOKENIZER_PATH
+          value: "/outputs/models/Wan2.2-TI2V-5B/google/umt5-xxl"
+        - name: DATASET_REPEAT
+          value: "1"
+        # dataset_num_workers: prefetch workers that decode video off the GPU critical
+        # path. The clean-resume patch makes the DataLoader spawn-safe (picklable
+        # operator.itemgetter(0) collate + multiprocessing_context="spawn"), so workers
+        # no longer fork imageio's ffmpeg. 0 = old synchronous decode (GPUs ~bursty
+        # 0<->100%, ~4.6 s/it); 8 overlaps decode with compute. needs CPU to feed (cpu 16).
+        - name: NUM_WORKERS
+          value: "8"
+        # 1 epoch over the balanced 100k (1000/generator). At 4 GPU x batch 1 x
+        # grad-accum 1 => ~25,000 steps/epoch (was ~2.5k on the old 10k set).
+        - name: NUM_EPOCHS
+          value: "1"
+        - name: LEARNING_RATE
+          value: "1e-4"
+        # LoRA config. DiffSynth v2.0.14 has NO --lora_alpha flag -> alpha is
+        # hardwired = rank (scale 1.0). rank 32 / targets q,k,v,o,ffn.0,ffn.2 +
+        # lr 1e-4 mirror the VBVR authors' proven LoRA recipe (Video-Reason/
+        # VBVR-Wan2.2 -> 0.685 on A14B; they also left alpha=rank=32, so we match
+        # exactly with zero patching). TI2V-5B is a DENSE denoiser -> a SINGLE
+        # adapter (no dual high/low-noise experts, no --min/max_timestep_boundary).
+        - name: LORA_BASE_MODEL
+          value: "dit"
+        - name: LORA_TARGET_MODULES
+          value: "q,k,v,o,ffn.0,ffn.2"
+        - name: LORA_RANK
+          value: "32"
+        # save_steps: a tiny LoRA adapter .safetensors (eval; ~154MB MEASURED on the
+        # smoke) + accelerate_state (resume) every N steps. LoRA's accelerate_state is
+        # ~44GB (MEASURED) vs ~89GB full-FT: DeepSpeed still checkpoints the frozen 5B
+        # base, but there's no full-model Adam state -> each save stalls ~130s (vs ~267s
+        # full-FT), os.sync flush. 1000 over ~25k steps -> ~25 saves ≈ ~54min stall; a
+        # preemption redoes <=1000 steps (~30min). The ~44GB state dir is OVERWRITTEN each
+        # save (bounded); the 154MB adapters accumulate (KEEP_CKPTS=0 -> ~4GB for ~25).
+        - name: SAVE_STEPS
+          value: "1000"
+        # KEEP_CKPTS: retain only the N newest step-*.safetensors. 0 = keep all — fine for
+        # LoRA (adapters are ~154MB each, not the ~10GB full-FT weights), so no pruner.
+        - name: KEEP_CKPTS
+          value: "0"
+        # WORKING CONFIG (2026-06-17). Training is PROVEN (reached step 726 at ~4.2 s/it).
+        # The only blocker was PREEMPTION on the opportunistic node + no resume (ZeRO-3
+        # resume is broken). ZeRO-2 trains identically AND supports resume (params aren't
+        # [0]-partitioned at __init__ when zero3_init_flag=false). The clean-resume patch then
+        # restores full state (model+optimizer+scheduler+RNG) + global_step after each eviction
+        # via accelerator.load_state -> gap-free epochs, not just accumulated weights.
+        - name: ZERO_STAGE
+          value: "2"
+        - name: GRAD_ACCUM
+          value: "1"
+        - name: FIND_UNUSED
+          value: "1"
+        # RESUME=0: the OLD weights-only --resume_from_checkpoint path is DISABLED. The
+        # clean-resume patch handles resume via accelerator.load_state(<OUTPUT_PATH>/
+        # accelerate_state) + global_step (restores optimizer/scheduler/RNG, skips consumed
+        # batches). Leaving the old path on would double-load weights + hit the ZeRO bug.
+        - name: RESUME
+          value: "0"
+        # NOTE: the earlier "hang at step 1/2" was a FALSE ALARM — GPUs were at
+        # 100% util (computing); the first DeepSpeed optimizer step for 5B lazily
+        # allocates ~60GB of optimizer state + does a heavy first all-gather, which
+        # legitimately takes several MINUTES. The proven run reached step 269 at
+        # ~6 s/it once left uninterrupted. (NCCL_P2P_DISABLE was reverted — it only
+        # slowed cross-GPU comm via shared-memory transport.) Be patient on step 1.
+        # Fresh dir for the 100k/1-epoch baseline (2026-06-18): no stale
+        # accelerate_state, clean wandb run + training.log. The earlier 10k dirs
+        # (...-baseline, -baseline-clean, -baseline-v2) are left untouched as
+        # backups. On preemption the clean-resume patch finds this dir's own state.
+        - name: OUTPUT_PATH
+          value: "/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-lora"
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: MODELSCOPE_CACHE
+          value: "/outputs/cache/modelscope"
+        - name: TORCH_HOME
+          value: "/outputs/cache/torch"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: WANDB_ENTITY
+          value: "sccn"
+        - name: WANDB_PROJECT
+          value: "think-get"
+        - name: WANDB_API_KEY
+          valueFrom:
+            secretKeyRef:
+              name: wandb-api-key
+              key: key
+              optional: true
+        # CPU 12 / mem 160Gi (2026-06-18): dataset_num_workers=8 moves decode to 8
+        # workers that need cores to feed the GPUs (at workers=0 the GPUs were bursty
+        # 0<->100% on synchronous decode); 12 is enough for 8 workers + the main proc
+        # while staying schedulable (16cpu/196Gi narrowed eligible A100 nodes and the
+        # pod queued Pending). save_state buffers ~60GiB optimizer state to CPU across
+        # the 4 ranks (~105GiB transient spike); 160Gi covers that + worker prefetch.
+        # ephemeral-storage: node-local NVMe budget for the /localdata emptyDir
+        # (~20GB staged dataset) + the container overlay (DiffSynth clone + pip
+        # deps, a few GB). request 60Gi reserves room at schedule time; limit
+        # 120Gi leaves slack (A100 nodes measured 3.0T local, 1.7T free).
+        resources:
+          limits:
+            nvidia.com/a100: "4"
+            memory: "160Gi"
+            cpu: "12"
+            ephemeral-storage: "120Gi"
+          requests:
+            nvidia.com/a100: "4"
+            memory: "160Gi"
+            cpu: "12"
+            ephemeral-storage: "120Gi"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: localdata
+          mountPath: /localdata
+        - name: dev-shm
+          mountPath: /dev/shm
+      tolerations:
+      # Re-added (owner decision 2026-06-17): the no-reservation rule left no
+      # schedulable non-reserved 4×A100 node (csu-tide ×15 + others are reserved),
+      # so this 4-GPU training job tolerates reserved nodes. Scoped to THIS job;
+      # smoke/eval/helper stay reservation-free. Preemption is handled by
+      # backoffLimit 6 + auto-resume.
+      - key: nautilus.io/reservation
+        operator: Exists
+        effect: NoSchedule
+      - key: nautilus.io/hardware
+        operator: Equal
+        value: large-gpu
+      - effect: PreferNoSchedule
+        key: nvidia.com/gpu
+        operator: Exists
+      - key: nautilus.io/issue
+        operator: Exists
+        effect: NoSchedule
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: nvidia.com/gpu.product
+                operator: In
+                values:
+                - NVIDIA-A100-SXM4-80GB
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      # Node-local NVMe scratch (default medium = node disk, NOT Memory) for the
+      # per-step dataset reads. Wiped on pod death — only a stage cache; the source
+      # of truth stays on cephfs /outputs and is re-copied at each (re)start.
+      - name: localdata
+        emptyDir: {}
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

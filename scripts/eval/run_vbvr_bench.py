@@ -72,6 +72,20 @@ def parse_args() -> argparse.Namespace:
         help="Local fine-tuned DiT checkpoint (.safetensors). Empty = base TI2V-5B.",
     )
     p.add_argument(
+        "--lora-path",
+        type=str,
+        default="",
+        help="Local LoRA adapter (.safetensors) to fuse onto the BASE DiT via "
+        "pipe.load_lora. Mutually exclusive with --dit-path (full-FT replacement).",
+    )
+    p.add_argument(
+        "--lora-alpha",
+        type=float,
+        default=1.0,
+        help="Inference-time LoRA merge strength for --lora-path (1.0 = full; the "
+        "authors' eval default). NOT the training-time alpha.",
+    )
+    p.add_argument(
         "--height",
         type=int,
         default=0,
@@ -190,8 +204,14 @@ def capped_size(width: int, height: int, max_pixels: int) -> tuple[int, int]:
     return max(16, int(w) // 16 * 16), max(16, int(h) // 16 * 16)
 
 
-def build_pipeline(model_dir: str, dit_path: str, offload: bool = False):
-    """Build the TI2V-5B pipeline from local PVC weights (base, or fine-tuned DiT).
+def build_pipeline(
+    model_dir: str,
+    dit_path: str,
+    offload: bool = False,
+    lora_path: str = "",
+    lora_alpha: float = 1.0,
+):
+    """Build the TI2V-5B pipeline from local PVC weights (base, full-FT DiT, or +LoRA).
 
     Args:
         model_dir: dir with HF-prefetched TI2V-5B files (DiT shards, T5, VAE,
@@ -199,6 +219,10 @@ def build_pipeline(model_dir: str, dit_path: str, offload: bool = False):
         dit_path: optional fine-tuned DiT checkpoint; overrides the base DiT shards.
         offload: enable CPU offload (mirrors the authors' vram_config) for native-res
             generation on a smaller GPU.
+        lora_path: optional LoRA adapter (.safetensors) fused onto the BASE DiT via
+            ``pipe.load_lora`` at strength ``lora_alpha``. Mutually exclusive with
+            ``dit_path`` (the base DiT must stay for the adapter to fuse onto).
+        lora_alpha: inference-time LoRA merge strength (1.0 = full).
     """
     import torch
     from diffsynth.pipelines.wan_video import ModelConfig, WanVideoPipeline
@@ -233,6 +257,10 @@ def build_pipeline(model_dir: str, dit_path: str, offload: bool = False):
         ],
         tokenizer_config=ModelConfig(str(md / "google" / "umt5-xxl")),
     )
+    if lora_path:
+        # LoRA: keep the BASE DiT, fuse the trained adapter on top. The dense
+        # TI2V-5B has a single ``pipe.dit`` (unlike the A14B's dit/dit2 experts).
+        pipe.load_lora(pipe.dit, lora_path, alpha=lora_alpha)
     return pipe
 
 
@@ -243,22 +271,35 @@ def main() -> None:
     from PIL import Image
 
     args = parse_args()
+    if args.dit_path and args.lora_path:
+        raise SystemExit(
+            "--dit-path (full-FT replacement) and --lora-path (adapter on base) are "
+            "mutually exclusive; pass exactly one (or neither for the base model)."
+        )
     samples = list_samples(args.gt_base)
     if args.limit:
         samples = samples[: args.limit]
     shard = [s for i, s in enumerate(samples) if i % args.num_shards == args.shard]
     logger.info(
-        "shard %d/%d: %d of %d samples; dit=%s; seed=%d; offload=%s",
+        "shard %d/%d: %d of %d samples; model=%s; seed=%d; offload=%s",
         args.shard,
         args.num_shards,
         len(shard),
         len(samples),
-        args.dit_path or "BASE",
+        f"LORA({args.lora_path}@{args.lora_alpha})"
+        if args.lora_path
+        else (args.dit_path or "BASE"),
         args.seed,
         args.offload,
     )
 
-    pipe = build_pipeline(args.model_dir, args.dit_path, offload=args.offload)
+    pipe = build_pipeline(
+        args.model_dir,
+        args.dit_path,
+        offload=args.offload,
+        lora_path=args.lora_path,
+        lora_alpha=args.lora_alpha,
+    )
     done = 0
     failed = 0
     for folder, task, idx in shard:

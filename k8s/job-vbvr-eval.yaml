@@ -1,7 +1,8 @@
 # VBVR-Bench evaluation: generate videos with Wan2.2-TI2V-5B (base or fine-tuned)
 # across 4 GPUs (sharded), then score with VBVR-EvalKit -> mean_score.
 #   kubectl apply -f k8s/job-vbvr-eval.yaml
-# Env: DIT_PATH (empty = base TI2V-5B; else a fine-tuned .safetensors on the PVC);
+# Env: DIT_PATH (empty = base TI2V-5B; else a full-FT .safetensors on the PVC) OR
+#      LORA_PATH (a LoRA adapter fused onto the base DiT; mutually exclusive w/ DIT_PATH);
 #      LIMIT>0 caps samples for a quick harness smoke; OUT_DIR / RESULTS_LOG on PVC.
 # Prereqs on PVC: /outputs/vbvr-bench (VBVR-Bench) + /outputs/think-gen-src (staged).
 apiVersion: batch/v1
@@ -42,11 +43,12 @@ spec:
 
           SCRIPT=/outputs/think-gen-src/scripts/eval/run_vbvr_bench.py
           mkdir -p "${OUT_DIR}"
-          echo "=== generate VBVR-Bench videos (4-GPU sharded; dit='${DIT_PATH:-BASE}') ==="
+          echo "=== generate VBVR-Bench videos (4-GPU sharded; dit='${DIT_PATH:-BASE}' lora='${LORA_PATH:-none}') ==="
           for i in $(seq 0 $((NUM_GPUS-1))); do
             CUDA_VISIBLE_DEVICES=$i python "$SCRIPT" \
               --gt-base /outputs/vbvr-bench --out "${OUT_DIR}" \
               --dit-path "${DIT_PATH}" \
+              --lora-path "${LORA_PATH}" --lora-alpha "${LORA_ALPHA}" \
               --height ${HEIGHT} --width ${WIDTH} --num-frames ${NUM_FRAMES} \
               --max-pixels ${MAX_PIXELS} --fps ${FPS} ${OFFLOAD:+--offload} \
               --num-shards ${NUM_GPUS} --shard $i --limit ${LIMIT} \
@@ -54,7 +56,11 @@ spec:
           done
           wait
           echo "=== generation done; sample tree ==="
-          find "${OUT_DIR}" -name '*.mp4' | head -5; echo "video count:"; find "${OUT_DIR}" -name '*.mp4' | wc -l
+          # NOTE: `find | head` SIGPIPEs find once head closes the pipe; under
+          # `set -o pipefail` that aborts the job (only bites when >5 files exist,
+          # e.g. a resumed/full OUT_DIR). `|| true` swallows the SIGPIPE exit.
+          (find "${OUT_DIR}" -name '*.mp4' | head -5) || true
+          echo "video count:"; find "${OUT_DIR}" -name '*.mp4' | wc -l
 
           echo "=== score with VBVR-EvalKit ==="
           cd /workspace/VBVR-EvalKit
@@ -65,6 +71,15 @@ spec:
           value: "/outputs/eval/ti2v5b-base-native"
         - name: DIT_PATH
           value: ""
+        # LoRA eval: leave DIT_PATH empty and set LORA_PATH to a trained adapter
+        # (.safetensors, e.g. /outputs/checkpoints/wan22-ti2v5b-vbvr-100k-lora/
+        # step-*.safetensors) to score base-DiT + fused LoRA. Mutually exclusive with
+        # DIT_PATH (full-FT replacement). LORA_ALPHA = inference merge strength (1.0
+        # = full, the authors' eval default).
+        - name: LORA_PATH
+          value: ""
+        - name: LORA_ALPHA
+          value: "1.0"
         # EXACT replication of the VBVR authors' eval_vbvr_bench.py: 0/0/0 = generate
         # at each bench sample's RAW first-frame resolution + RAW GT frame count (no
         # /16 snap, no 4n+1 snap), standard Wan negative prompt + seed=1 (script
@@ -109,24 +124,21 @@ spec:
         resources:
           limits:
             nvidia.com/rtxa6000: "1"
-            memory: "48Gi"
-            cpu: "4"
+            memory: "32Gi"
+            cpu: "2"
           requests:
             nvidia.com/rtxa6000: "1"
-            memory: "48Gi"
-            cpu: "4"
+            memory: "32Gi"
+            cpu: "2"
         volumeMounts:
         - name: outputs
           mountPath: /outputs
         - name: dev-shm
           mountPath: /dev/shm
       tolerations:
-      # Added so the eval can also schedule on reserved A6000-class nodes (it was
-      # stuck Pending on contention). Resumes from already-generated mp4s, so a
-      # preemption on a reserved node is fine (backoffLimit 6).
-      - key: nautilus.io/reservation
-        operator: Exists
-        effect: NoSchedule
+      # NOTE: nautilus.io/reservation toleration removed (owner pref: reserved
+      # nodes are off-limits). Eval may queue longer under A6000 contention; it
+      # resumes from already-generated mp4s (backoffLimit 6) so that's fine.
       - key: nautilus.io/hardware
         operator: Equal
         value: large-gpu
