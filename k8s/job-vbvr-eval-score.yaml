@@ -1,0 +1,108 @@
+# VBVR-Bench SCORING (rule-based, CPU-only) — TEMPLATE.
+# Rendered + applied by scripts/eval/launch_vbvr_eval.sh (do NOT `kubectl apply`
+# directly; @@TOKEN@@ placeholders must be substituted first).
+#
+# An initContainer BLOCKS until all @@NUM_SHARDS@@ shard-done markers
+# (.done.shard*) appear under the run's OUT dir, so this can be applied at the
+# same time as the gen Job and will auto-start the moment generation finishes.
+# Then run_evaluation.py (task_specific_only -> mean_score) over the 500 videos.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vbvr-score-@@RUN_NAME@@
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: vbvr-eval-score
+    run: "@@RUN_NAME@@"
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: vbvr-eval-score
+        run: "@@RUN_NAME@@"
+    spec:
+      restartPolicy: Never
+      initContainers:
+      - name: wait-for-gen
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          OUT="/outputs/eval/@@RUN_NAME@@"
+          NEED=@@NUM_SHARDS@@
+          MAX=@@MAX_WAIT_SECONDS@@
+          waited=0
+          echo "waiting for $NEED shard-done markers under $OUT (max ${MAX}s)..."
+          until [ "$(ls "$OUT"/.done.shard* 2>/dev/null | wc -l)" -ge "$NEED" ]; do
+            sleep 60; waited=$((waited+60))
+            if [ "$waited" -ge "$MAX" ]; then
+              echo "TIMEOUT after ${waited}s: only $(ls "$OUT"/.done.shard* 2>/dev/null | wc -l)/$NEED shards done"; exit 1
+            fi
+            [ $((waited % 600)) -eq 0 ] && echo "  ... ${waited}s; $(ls "$OUT"/.done.shard* 2>/dev/null | wc -l)/$NEED shards, $(find "$OUT" -name '*.mp4' 2>/dev/null | wc -l) mp4s"
+          done
+          echo "all $NEED shards done; $(find "$OUT" -name '*.mp4' | wc -l) mp4s present"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+      containers:
+      - name: score
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          OUT="/outputs/eval/@@RUN_NAME@@"
+          RESULTS_LOG="/outputs/eval/@@RUN_NAME@@.results.log"
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+          pip install -U pip 2>&1 | tail -1
+          git clone https://github.com/Video-Reason/VBVR-EvalKit.git /workspace/VBVR-EvalKit
+          (pip install -e /workspace/VBVR-EvalKit 2>&1 | tail -3) || \
+            (pip install -r /workspace/VBVR-EvalKit/requirements.txt 2>&1 | tail -3) || true
+          echo "=== video count (expect 500) ==="; find "$OUT" -name '*.mp4' | wc -l
+          echo "=== score with VBVR-EvalKit -> mean_score ==="
+          cd /workspace/VBVR-EvalKit
+          python run_evaluation.py --model_path "$OUT" --gt_base "@@GT_BASE@@" 2>&1 | tee "$RESULTS_LOG"
+          echo "=== scoring complete; results at $RESULTS_LOG ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        resources:
+          limits:
+            memory: "24Gi"
+            cpu: "2"
+          requests:
+            memory: "24Gi"
+            cpu: "2"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      tolerations:
+      - key: nautilus.io/hardware
+        operator: Equal
+        value: large-gpu
+      - key: nautilus.io/issue
+        operator: Exists
+        effect: NoSchedule
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 16Gi
