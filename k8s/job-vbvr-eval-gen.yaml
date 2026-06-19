@@ -3,8 +3,9 @@
 # this file directly: the @@TOKEN@@ placeholders must be substituted first).
 #
 # Generates all 500 VBVR-Bench videos sharded as an Indexed Job: @@NUM_SHARDS@@
-# pods, 1 A6000 each (probe-proven 1 GPU/32Gi; offload puts the ~24 GB model on
-# CPU RAM PER PROCESS, so never pack many GPUs in one pod). Each pod renders its
+# pods, 1 A6000 each (1 GPU/64Gi; offload puts the ~24 GB model on CPU RAM PER
+# PROCESS, and the heaviest 1024^2 ~200-frame samples peak >32Gi post-VAE-decode
+# -> 64Gi clears them; never pack many GPUs in one pod). Each pod renders its
 # round-robin shard (i % N == JOB_COMPLETION_INDEX) at full native res
 # (MAX_PIXELS=@@MAX_PIXELS@@; 0 = authors' native, up to 1024^2) with offload, then
 # writes a .done.shard<i> marker the scoring job waits on. Resume-safe (skips
@@ -78,11 +79,11 @@ spec:
         resources:
           limits:
             nvidia.com/rtxa6000: "1"
-            memory: "32Gi"
+            memory: "64Gi"
             cpu: "2"
           requests:
             nvidia.com/rtxa6000: "1"
-            memory: "32Gi"
+            memory: "64Gi"
             cpu: "2"
         volumeMounts:
         - name: outputs
