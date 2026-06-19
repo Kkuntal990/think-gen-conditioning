@@ -28,6 +28,7 @@ SLOW_INTERVAL="${SLOW_INTERVAL:-1800}"    # 30 min once smooth
 FAST_CHECKS="${FAST_CHECKS:-3}"           # min fast cycles before allowing slow
 STALL_STRIKES="${STALL_STRIKES:-2}"       # consecutive frozen-step cycles -> stall
 SETUP_BUDGET_S="${SETUP_BUDGET_S:-1500}"  # 25 min: install+stage+first-step grace
+PENDING_BUDGET_S="${PENDING_BUDGET_S:-2700}"  # 45 min: opportunistic 4xA100 can queue
 STATUS_LOG="${STATUS_LOG:-/tmp/think-gen-train-status.log}"
 
 backoff_limit="$(kubectl get job "$JOB" -n "$NS" -o jsonpath='{.spec.backoffLimit}' 2>/dev/null || echo '')"
@@ -54,7 +55,8 @@ while : ; do
   jobfailed="$(kubectl get job "$JOB" -n "$NS" -o jsonpath='{.status.failed}' 2>/dev/null || echo 0)"
   logs="$(kubectl logs "$pod" -n "$NS" --tail=400 2>/dev/null)"
 
-  step="$(printf '%s' "$logs" | grep -oE '[0-9]+/'"$TOTAL_STEPS"' \[' | tail -1 | grep -oE '^[0-9]+')"
+  # tqdm bar "N/<total> [" — match any total (count shifts if clips are dropped).
+  step="$(printf '%s' "$logs" | grep -oE '[0-9]+/[0-9]{3,} \[' | tail -1 | grep -oE '^[0-9]+')"
   staged="$(printf '%s' "$logs" | grep -oE 'staged [0-9]+ / [0-9]+ clips' | tail -1)"
   loss="$(printf '%s' "$logs" | grep -oiE 'loss[=:[:space:]]+[0-9.eE+-]+' | tail -1)"
   ckpts="$(kubectl exec "$pod" -n "$NS" -- bash -c "ls $OUTPUT_PATH/*.safetensors 2>/dev/null | wc -l" 2>/dev/null | tr -d '[:space:]')"
@@ -76,7 +78,7 @@ while : ; do
     echo "[$cycle] pod Failed (job.failed=$jobfailed/<=$backoff_limit) — backoffLimit will recreate; watching new pod" | tee -a "$STATUS_LOG"
   fi
   if [ "$phase" = "Succeeded" ]; then echo "[$cycle] TRAINING COMPLETE (pod Succeeded). ckpts=$ckpts" | tee -a "$STATUS_LOG"; exit 0; fi
-  if [ "$phase" = "Pending" ] && [ "$elapsed" -gt 900 ]; then esc "pod Pending > 15 min (cannot schedule 4xA100)"; fi
+  if [ "$phase" = "Pending" ] && [ "$elapsed" -gt "$PENDING_BUDGET_S" ]; then esc "pod Pending > $((PENDING_BUDGET_S/60)) min (cannot schedule 4xA100 at priority 0)"; fi
 
   # --- progress / stall ---
   status="phase=$phase staged='${staged:-no}' step=${step:-none}/$TOTAL_STEPS ckpts=$ckpts ${loss:+$loss}"

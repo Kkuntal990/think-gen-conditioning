@@ -161,6 +161,33 @@ LOOP_REPLACEMENT = (
 )
 
 
+# --- Anchor 4 (runner.py): enable prefetching DataLoader workers for video decode.
+# The stock loader passes num_workers but with collate_fn=lambda (unpicklable -> can't
+# use a spawn context) and no multiprocessing_context, so workers>0 forks imageio's
+# ffmpeg subprocess, which doesn't reinitialize cleanly across fork. Switch to a SPAWN
+# context + a picklable collate (operator.itemgetter(0) == lambda x: x[0]) so workers
+# prefetch+decode off the GPU critical path (num_workers=0 synchronous decode starves
+# the GPUs). Only kicks in when num_workers>0; otherwise identical to stock. ---
+DATALOADER_ANCHOR = (
+    "    dataloader = torch.utils.data.DataLoader(dataset, shuffle=True, "
+    "collate_fn=lambda x: x[0], num_workers=num_workers)\n"
+)
+DATALOADER_REPLACEMENT = (
+    "    # " + PATCH_MARKER + " spawn-context prefetch workers (picklable collate).\n"
+    "    import multiprocessing as _tg_mp\n"
+    "    import operator as _tg_operator\n"
+    "    if num_workers and num_workers > 0:\n"
+    "        dataloader = torch.utils.data.DataLoader(\n"
+    "            dataset, shuffle=True, collate_fn=_tg_operator.itemgetter(0),\n"
+    '            num_workers=num_workers, multiprocessing_context=_tg_mp.get_context("spawn"),\n'
+    "            persistent_workers=True, prefetch_factor=2)\n"
+    "    else:\n"
+    "        dataloader = torch.utils.data.DataLoader(\n"
+    "            dataset, shuffle=True, collate_fn=_tg_operator.itemgetter(0), "
+    "num_workers=num_workers)\n"
+)
+
+
 # --- Anchor 3 (separate file: diffsynth/core/data/operators.py): make video decode
 # resilient to transient imageio/ffmpeg failures ("Could not load meta information")
 # that occur under I/O / memory pressure — e.g. right after an ~80GB DeepSpeed
@@ -237,7 +264,11 @@ def patch_runner(runner_path: Path) -> bool:
         logger.info("Already patched (marker present): %s", runner_path)
         return False
 
-    for name, anchor in (("seed", SEED_ANCHOR), ("loop", LOOP_ANCHOR)):
+    for name, anchor in (
+        ("seed", SEED_ANCHOR),
+        ("loop", LOOP_ANCHOR),
+        ("dataloader", DATALOADER_ANCHOR),
+    ):
         count = src.count(anchor)
         if count != 1:
             logger.error(
@@ -251,6 +282,7 @@ def patch_runner(runner_path: Path) -> bool:
 
     src = src.replace(SEED_ANCHOR, SEED_INSERT + SEED_ANCHOR, 1)
     src = src.replace(LOOP_ANCHOR, LOOP_REPLACEMENT, 1)
+    src = src.replace(DATALOADER_ANCHOR, DATALOADER_REPLACEMENT, 1)
     runner_path.write_text(src)
     logger.info("Patched %s", runner_path)
     return True
