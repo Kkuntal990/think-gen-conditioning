@@ -219,14 +219,15 @@ spec:
         - name: LEARNING_RATE
           value: "1e-5"
         # save_steps: weights .safetensors (eval) + full accelerate_state (resume) every N
-        # steps. RAISED 500 -> 5000 (2026-06-19): each save STALLS training ~267s (the
-        # ~89GB accelerate_state flush + os.sync, MEASURED on the live run). At 500 that's
-        # ~50 saves ≈ ~3.7h of pure stall (~22% of wall-clock); at 5000 it's ~5 saves
-        # ≈ ~22min. Trade-off: a preemption now loses up to 5000 steps (~2.7h) of work
-        # vs ~17min at 500 — acceptable given saves dominate the overhead. The ~89GB state
-        # dir is OVERWRITTEN each save (bounded), and clean-resume fast-forwards on restart.
+        # steps. SET TO 2000 (2026-06-19): each save STALLS training ~267s (the ~89GB
+        # accelerate_state flush + os.sync, MEASURED live). 2000 balances save overhead vs
+        # preemption redo, chosen because the cluster's been failure-heavy (3 in ~8h):
+        #   500  -> ~50 saves ~3.7h stall (~22% of wall-clock), <=~17min redo/failure
+        #   2000 -> ~13 saves ~58min stall,                     <=~1.1h  redo/failure  <-- chosen
+        #   5000 -> ~5  saves ~22min stall,                     <=~2.7h  redo/failure
+        # The ~89GB state dir is OVERWRITTEN each save (bounded); clean-resume fast-forwards.
         - name: SAVE_STEPS
-          value: "5000"
+          value: "2000"
         # KEEP_CKPTS: retain only the N newest step-*.safetensors (see pruner above). The
         # final checkpoint is always the newest, so it is always kept. 0 disables pruning.
         - name: KEEP_CKPTS
