@@ -27,7 +27,9 @@ FAST_INTERVAL="${FAST_INTERVAL:-300}"     # 5 min while ramping up
 SLOW_INTERVAL="${SLOW_INTERVAL:-1800}"    # 30 min once smooth
 FAST_CHECKS="${FAST_CHECKS:-3}"           # min fast cycles before allowing slow
 STALL_STRIKES="${STALL_STRIKES:-2}"       # consecutive frozen-step cycles -> stall
-SETUP_BUDGET_S="${SETUP_BUDGET_S:-1500}"  # 25 min: install+stage+first-step grace
+SETUP_BUDGET_S="${SETUP_BUDGET_S:-2400}"  # 40 min: pip install + stage 100k + model load
+                                          # + (on a RESUME) the ~89GB accelerate_state load
+                                          # from cephfs — much longer than a fresh start.
 PENDING_BUDGET_S="${PENDING_BUDGET_S:-2700}"  # 45 min: opportunistic 4xA100 can queue
 STATUS_LOG="${STATUS_LOG:-/tmp/think-gen-train-status.log}"
 # AUTO_REDEPLOY=1 -> when the Job's backoffLimit is EXHAUSTED (it gave up), delete+apply
@@ -67,7 +69,14 @@ while : ; do
     case "$jc" in *Complete*) echo "[$cycle] job Complete (no pod)" | tee -a "$STATUS_LOG"; exit 0;; esac
     esc "no pod for job (conditions='$jc') — job missing or unschedulable"
   fi
-  [ "$pod" != "$prev_pod" ] && [ -n "$prev_pod" ] && echo "[$cycle] NOTE pod changed $prev_pod -> $pod (restart/preemption); verifying resume" | tee -a "$STATUS_LOG"
+  if [ "$pod" != "$prev_pod" ] && [ -n "$prev_pod" ]; then
+    # Natural pod change (backoffLimit recreate / preemption / node failure): reset the
+    # per-pod setup timer + step/smooth state so SETUP_BUDGET_S applies to THIS pod's
+    # setup, not cumulative watcher uptime (otherwise a mid-watch restart false-escalates
+    # "no step after Ns" even though the new pod is still legitimately staging/loading).
+    echo "[$cycle] NOTE pod changed $prev_pod -> $pod (restart/preemption); reset setup timer, verifying resume" | tee -a "$STATUS_LOG"
+    start_ts="$(date +%s 2>/dev/null || echo 0)" ; prev_step=-1 ; stall=0 ; smooth=0 ; perf_done=0
+  fi
   prev_pod="$pod"
 
   phase="$(kubectl get pod "$pod" -n "$NS" -o jsonpath='{.status.phase}' 2>/dev/null)"
