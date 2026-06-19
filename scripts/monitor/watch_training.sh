@@ -32,7 +32,7 @@ PENDING_BUDGET_S="${PENDING_BUDGET_S:-2700}"  # 45 min: opportunistic 4xA100 can
 STATUS_LOG="${STATUS_LOG:-/tmp/think-gen-train-status.log}"
 
 backoff_limit="$(kubectl get job "$JOB" -n "$NS" -o jsonpath='{.spec.backoffLimit}' 2>/dev/null || echo '')"
-prev_step=-1 ; stall=0 ; smooth=0 ; cycle=0 ; prev_pod="" ; start_ts="$(date +%s 2>/dev/null || echo 0)"
+prev_step=-1 ; stall=0 ; smooth=0 ; cycle=0 ; prev_pod="" ; perf_done=0 ; start_ts="$(date +%s 2>/dev/null || echo 0)"
 
 esc () { echo "ESCALATE[$JOB]: $1" | tee -a "$STATUS_LOG" ; echo "--- recent logs ---" ; kubectl logs -n "$NS" -l "$LBL" --tail=40 2>/dev/null | grep -ivE 'already satisfied' | tail -30 ; exit 1 ; }
 
@@ -85,6 +85,14 @@ while : ; do
   if [ -n "$step" ]; then
     if [ "$step" -gt "$prev_step" ] 2>/dev/null; then stall=0; else stall=$((stall+1)); fi
     prev_step="$step"
+    # One-time GPU perf snapshot the first time we observe a real step (folds in
+    # the old separate perf-probe): throughput + per-second util/VRAM for 8s.
+    if [ "$perf_done" = "0" ]; then
+      perf_done=1
+      echo "[$cycle] --- PERF SNAPSHOT (first observed step) ---" | tee -a "$STATUS_LOG"
+      printf '%s' "$logs" | grep -oE '[0-9]+/[0-9]{3,} \[[^]]*\]' | tail -1 | sed 's/^/  throughput: /' | tee -a "$STATUS_LOG"
+      kubectl exec "$pod" -n "$NS" -- nvidia-smi dmon -s um -c 8 -d 1 2>/dev/null | tee -a "$STATUS_LOG"
+    fi
     if [ "$stall" -ge "$STALL_STRIKES" ]; then esc "training STALLED: step frozen at $step across $stall cycles (cephfs D-state wedge?)"; fi
     # smooth = stepping AND >=1 checkpoint written
     [ "$ckpts" != "?" ] && [ "${ckpts:-0}" -ge 1 ] 2>/dev/null && smooth=1
