@@ -129,6 +129,18 @@ spec:
           # fix (issue #1001) — an ungradiented trainable param stalls the NCCL reduce at
           # the first optimizer step -> deadlock. Harmless if all params get gradients.
           echo "=== Train (ZeRO-${ZERO_STAGE} x ${NUM_GPUS} GPU, accum ${GRAD_ACCUM}, find_unused='${FIND_UNUSED}', save_steps=${SAVE_STEPS}) ==="
+          # Checkpoint retention: keep only the KEEP_CKPTS newest step-*.safetensors.
+          # DiffSynth has NO built-in retention — it would accumulate one per save (~10GB
+          # each). Resume uses accelerate_state (NOT these weight files), and eval uses the
+          # final checkpoint (always the newest), so pruning older step-*.safetensors is
+          # safe. We keep the mtime-newest, so the file currently being written is never
+          # deleted. Background loop; dies with the pod. KEEP_CKPTS=0 disables it.
+          if [ "${KEEP_CKPTS:-0}" -gt 0 ]; then
+            ( while sleep 120; do
+                ls -t "${OUTPUT_PATH}"/step-*.safetensors 2>/dev/null | tail -n +$((KEEP_CKPTS+1)) | xargs -r rm -f
+              done ) &
+            echo "=== ckpt pruner armed: keep newest ${KEEP_CKPTS} step-*.safetensors (bg pid $!) ==="
+          fi
           cd /workspace/DiffSynth-Studio
           accelerate launch \
             --num_processes ${NUM_GPUS} \
@@ -207,11 +219,18 @@ spec:
         - name: LEARNING_RATE
           value: "1e-5"
         # save_steps: weights .safetensors (eval) + full accelerate_state (resume) every N
-        # steps (~25k steps/epoch on the 100k set / 4 GPUs). 500 → ~50 saves/epoch; the
-        # ~80GB state dir is OVERWRITTEN each save (bounded I/O), and the clean-resume
-        # patch fast-forwards to global_step on restart, so losing <500 steps is fine.
+        # steps. RAISED 500 -> 5000 (2026-06-19): each save STALLS training ~267s (the
+        # ~89GB accelerate_state flush + os.sync, MEASURED on the live run). At 500 that's
+        # ~50 saves ≈ ~3.7h of pure stall (~22% of wall-clock); at 5000 it's ~5 saves
+        # ≈ ~22min. Trade-off: a preemption now loses up to 5000 steps (~2.7h) of work
+        # vs ~17min at 500 — acceptable given saves dominate the overhead. The ~89GB state
+        # dir is OVERWRITTEN each save (bounded), and clean-resume fast-forwards on restart.
         - name: SAVE_STEPS
-          value: "500"
+          value: "5000"
+        # KEEP_CKPTS: retain only the N newest step-*.safetensors (see pruner above). The
+        # final checkpoint is always the newest, so it is always kept. 0 disables pruning.
+        - name: KEEP_CKPTS
+          value: "2"
         # WORKING CONFIG (2026-06-17). Training is PROVEN (reached step 726 at ~4.2 s/it).
         # The only blocker was PREEMPTION on the opportunistic node + no resume (ZeRO-3
         # resume is broken). ZeRO-2 trains identically AND supports resume (params aren't

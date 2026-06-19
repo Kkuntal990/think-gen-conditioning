@@ -30,11 +30,31 @@ STALL_STRIKES="${STALL_STRIKES:-2}"       # consecutive frozen-step cycles -> st
 SETUP_BUDGET_S="${SETUP_BUDGET_S:-1500}"  # 25 min: install+stage+first-step grace
 PENDING_BUDGET_S="${PENDING_BUDGET_S:-2700}"  # 45 min: opportunistic 4xA100 can queue
 STATUS_LOG="${STATUS_LOG:-/tmp/think-gen-train-status.log}"
+# AUTO_REDEPLOY=1 -> when the Job's backoffLimit is EXHAUSTED (it gave up), delete+apply
+# the Job so the clean-resume patch reloads the latest checkpoint (gap-free resume). This
+# is the only failure class that auto-redeploy is safe for: K8s already auto-recreates the
+# pod within backoffLimit (clean-resume self-heals each preemption), and genuine code bugs
+# (Traceback/OOM/NCCL/...) escalate via the fatal-pattern grep BEFORE reaching here, so we
+# never loop a deterministic bug. MAX_REDEPLOYS caps it as a final backstop.
+AUTO_REDEPLOY="${AUTO_REDEPLOY:-0}"
+MAX_REDEPLOYS="${MAX_REDEPLOYS:-3}"
+JOB_YAML="${JOB_YAML:-/Users/kuntalkokate/svcl-projects/think-gen/k8s/job-wan-ti2v-5b-baseline.yaml}"
 
 backoff_limit="$(kubectl get job "$JOB" -n "$NS" -o jsonpath='{.spec.backoffLimit}' 2>/dev/null || echo '')"
-prev_step=-1 ; stall=0 ; smooth=0 ; cycle=0 ; prev_pod="" ; perf_done=0 ; start_ts="$(date +%s 2>/dev/null || echo 0)"
+prev_step=-1 ; stall=0 ; smooth=0 ; cycle=0 ; prev_pod="" ; perf_done=0 ; redeploy_count=0 ; start_ts="$(date +%s 2>/dev/null || echo 0)"
 
 esc () { echo "ESCALATE[$JOB]: $1" | tee -a "$STATUS_LOG" ; echo "--- recent logs ---" ; kubectl logs -n "$NS" -l "$LBL" --tail=40 2>/dev/null | grep -ivE 'already satisfied' | tail -30 ; exit 1 ; }
+
+# Autonomous recovery: delete+apply the Job so clean-resume loads the latest checkpoint.
+# Resets per-run state so the next cycles re-evaluate the fresh pod from scratch.
+redeploy () {
+  redeploy_count=$((redeploy_count+1))
+  echo "AUTO-REDEPLOY[$JOB] #$redeploy_count/$MAX_REDEPLOYS: $1 — delete+apply (clean-resume reloads latest checkpoint)" | tee -a "$STATUS_LOG"
+  kubectl delete job "$JOB" -n "$NS" --ignore-not-found 2>&1 | tee -a "$STATUS_LOG"
+  sleep 5
+  kubectl apply -f "$JOB_YAML" 2>&1 | tee -a "$STATUS_LOG"
+  prev_step=-1 ; stall=0 ; smooth=0 ; prev_pod="" ; perf_done=0 ; start_ts="$(date +%s 2>/dev/null || echo 0)"
+}
 
 echo "=== watch_training armed $(date -u 2>/dev/null) job=$JOB out=$OUTPUT_PATH fast=${FAST_INTERVAL}s slow=${SLOW_INTERVAL}s ===" | tee -a "$STATUS_LOG"
 
@@ -69,12 +89,21 @@ while : ; do
   # run.py:779] Setting OMP_NUM_THREADS ...") so they don't trip the error grep.
   # Match only genuine fatal patterns (NOT a bare "torch.distributed" substring).
   if printf '%s' "$logs" | grep -vE '^[WI][0-9]{4} |run\.py:[0-9]+\]|WARNING|warnings\.warn' \
-     | grep -qiE 'Traceback \(most recent|CUDA out of memory|RuntimeError|NCCL (error|.*unhandled|.*timeout|.*remote process)|ProcessGroupNCCL|staging incomplete|load_state failed|AssertionError|Killing subprocess|terminate called'; then
+     | grep -qiE 'Traceback \(most recent|CUDA out of memory|RuntimeError|NCCL (error|.*unhandled|.*timeout|.*remote process)|ProcessGroupNCCL|staging incomplete|load_state failed|AssertionError'; then
+    # NOTE: 'Killing subprocess'/'terminate called' were dropped — they are benign
+    # teardown noise on preemption/SIGTERM and would false-escalate, defeating the
+    # backoffLimit + clean-resume auto-resume. Genuine bugs still match above.
     esc "fatal pattern in logs"
   fi
   if printf '%s' "$logs" | grep -qiE 'loss[=:[:space:]]+(nan|inf)'; then esc "loss is NaN/Inf"; fi
   if [ "$phase" = "Failed" ]; then
-    [ -n "$backoff_limit" ] && [ "${jobfailed:-0}" -ge "$backoff_limit" ] 2>/dev/null && esc "pod Failed and job.failed=$jobfailed >= backoffLimit=$backoff_limit (retries exhausted)"
+    if [ -n "$backoff_limit" ] && [ "${jobfailed:-0}" -ge "$backoff_limit" ] 2>/dev/null; then
+      if [ "$AUTO_REDEPLOY" = "1" ] && [ "$redeploy_count" -lt "$MAX_REDEPLOYS" ]; then
+        redeploy "pod Failed and job.failed=$jobfailed >= backoffLimit=$backoff_limit (retries exhausted)"
+        sleep "$FAST_INTERVAL" ; continue
+      fi
+      esc "pod Failed and job.failed=$jobfailed >= backoffLimit=$backoff_limit (retries exhausted; AUTO_REDEPLOY=$AUTO_REDEPLOY count=$redeploy_count/$MAX_REDEPLOYS)"
+    fi
     echo "[$cycle] pod Failed (job.failed=$jobfailed/<=$backoff_limit) — backoffLimit will recreate; watching new pod" | tee -a "$STATUS_LOG"
   fi
   if [ "$phase" = "Succeeded" ]; then echo "[$cycle] TRAINING COMPLETE (pod Succeeded). ckpts=$ckpts" | tee -a "$STATUS_LOG"; exit 0; fi
