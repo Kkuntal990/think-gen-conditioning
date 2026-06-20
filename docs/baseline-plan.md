@@ -11,13 +11,13 @@ the **video's first frame**, so the metadata is just `video,prompt`.
 **Metric = VBVR-Bench `mean_score`** (In-Domain / Out-of-Domain / Overall) via
 VBVR-EvalKit. Reference comparator: VBVR-Wan2.2 (A14B) = 0.685.
 
-## Status (2026-06-18): Phases 0–3 done; Phase 4 TRAINING on full 100k VBVR; Phase 5 next
+## Status (2026-06-20): Phases 0–5 DONE — baseline measured
 
-> Updates after this header may lag — `CLAUDE.md` (status block) + `experiments.md`
-> are authoritative for the current run. Latest: balanced **100k** VBVR (1000/gen),
-> **1 epoch**, ZeRO-2, grad-accum 1, save_steps 500, **node-local NVMe data staging**
-> (cephfs small-file reads collapse → wedge), clean-resume + `os.sync`, output
-> `wan22-ti2v5b-vbvr-100k`, monitored by `/monitor-think-gen-training`.
+> **Baseline complete.** Wan2.2-TI2V-5B on the balanced 100k VBVR (1 epoch), native-res
+> VBVR-Bench `mean_score`: **base 0.2955 → full-FT (step-24990) 0.5636 → LoRA r32 0.5704**
+> (Overall; +90.7% / +93.0% over base). **LoRA ≈ full-FT** (LoRA nominally ahead on ID+OOD).
+> Matched comparator = A14B paper Table 4 @100k = **0.623** (our 5B ~91% of it, ~3× fewer
+> active params) — *not* the 0.685 full-data SOTA. Full breakdown in `experiments.md`.
 
 ### Phase 0 — Infra ✅
 PVC `think-gen-outputs-pvc` (**5 TB** rook-cephfs) bound; helper pod + A100 +
@@ -83,10 +83,22 @@ throughput** on this run.
 | scheduling | priority 0 (no priorityClassName) | far less preemptible than opportunistic |
 | logging | wandb `sccn` / `think-get` | |
 
-### Phase 5 — Eval fine-tuned + report ⏳
-Re-run `job-vbvr-eval.yaml` with `DIT_PATH=/outputs/checkpoints/<run>/epoch-*.safetensors`
-→ `mean_score`. Log base vs fine-tuned to `experiments.md`; contextualize vs
-A14B = 0.685.
+### Phase 5 — Eval fine-tuned + report ✅ (2026-06-20)
+Native-res 500-sample VBVR-Bench via `scripts/eval/launch_vbvr_eval.sh` (sharded
+8×A6000 gen → VBVR-EvalKit scoring; EvalKit pre-staged at `/outputs/tools/VBVR-EvalKit`).
+**Results (Overall / ID / OOD):**
+
+| Model | Overall | In-Domain | Out-of-Domain |
+|---|---|---|---|
+| base (zero-shot) | **0.2955** | 0.3339 | 0.2572 |
+| full-FT (step-24990) | **0.5636** | 0.6594 | 0.4677 |
+| LoRA r32 (step-24990) | **0.5704** | 0.6631 | 0.4778 |
+
+Fine-tuning ~doubles the base (+90.7% full-FT, +93.0% LoRA). **LoRA ≈ full-FT** (LoRA
+nominally ahead on both ID and OOD; 161 MB adapter vs 9.3 GB full weights). Contextualized
+against the **matched** A14B comparator — paper **Table 4 data-scale ablation @100k = 0.623**
+(ID 0.701 / OOD 0.545), our 5B ~91% of it with ~3× fewer active params — *not* the 500k
+full-data SOTA 0.685 (data-advantaged). Full breakdown + per-category in `experiments.md`.
 
 ## Built (was "still-to-build")
 - ✅ `scripts/data/download_vbvr.py` — HF parquet + per-generator tar → disk.

@@ -7,15 +7,21 @@ with WAN. Trained/evaluated on the **VBVR dataset**
 ([Video-Reason/VBVR-Dataset](https://huggingface.co/datasets/Video-Reason/VBVR-Dataset),
 arXiv:2602.20159).
 
-> **Status (2026-06-16): Phase 4 launched.** Using
-> [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio): Phases 0–3
-> (infra, 1.3B smoke train, VBVR data prep, eval harness) are done and the
-> data→train→eval path is proven. The **Wan2.2-TI2V-5B full fine-tune (Phase 4)**
-> is now queued on 4×A100 (square 384², effective batch 8, frequent checkpoints +
-> auto-resume, wandb), and the corrected **native-res base eval** is re-measuring
-> the 500-sample VBVR-Bench `mean_score` (the earlier 0.1478 8-sample probe used a
-> since-fixed stretched harness). **Next:** training loss/VRAM + base vs
-> fine-tuned scores (Phase 5). See [`experiments.md`](experiments.md) and
+> **Status (2026-06-20): baseline measured — Phases 0–5 done.** Using
+> [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio), we fine-tuned
+> **Wan2.2-TI2V-5B** on the balanced 100k VBVR (1 epoch) and scored native-res
+> VBVR-Bench `mean_score` (500 samples):
+>
+> | Model (100k) | Overall | In-Domain | Out-of-Domain |
+> |---|---|---|---|
+> | base (zero-shot) | 0.2955 | 0.3339 | 0.2572 |
+> | full-FT | **0.5636** | 0.6594 | 0.4677 |
+> | LoRA r32 | **0.5704** | 0.6631 | 0.4778 |
+>
+> Fine-tuning ~doubles the base (+90–93%), and **rank-32 LoRA matches full FT** (161 MB
+> adapter vs 9.3 GB weights). At the matched 100k budget our 5B reaches **~91% of the
+> A14B-LoRA** (paper Table 4 @100k = 0.623) with ~3× fewer active params. **Next:** the
+> VLM→WAN conditioning thesis. See [`experiments.md`](experiments.md) and
 > [`docs/baseline-plan.md`](docs/baseline-plan.md).
 
 ## Why DiffSynth-Studio (not ms-swift / verl)
