@@ -1,0 +1,90 @@
+# VLM→WAN conditioning OVERFIT smoke test pod (experiment/vlm-wan-conditioning).
+# First real end-to-end validation of Approach B: patch the real Wan2.2-TI2V-5B
+# with the connector + gated VLM cross-attn, freeze the 5B, and overfit a couple
+# of cached clips — confirming the flow-matching loss drops and the zero-init
+# gates move off zero. One A6000-48GB (off the a100-limit quota; the 5B is frozen
+# + gradient-checkpointed so connector-only training at 384^2x41f fits).
+#
+# Driven by scripts/train/launch_vlm_overfit.sh (applies this, stages the branch
+# source, runs scripts/train/overfit_vlm_cond.py). The pod installs DiffSynth at
+# the pinned commit a205acb + deps, then idles; it writes /workspace/.setup-done.
+#
+#   scripts/train/launch_vlm_overfit.sh
+#   kubectl -n svcl-self-improve delete pod vlm-overfit   # when done
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vlm-overfit
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: vlm-overfit
+spec:
+  restartPolicy: Never
+  containers:
+  - name: overfit
+    image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+    command: ["bash", "-c"]
+    args:
+    - |
+      set -e
+      set -o pipefail
+      echo "=== System deps ==="
+      apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+      echo "=== GPU ==="; nvidia-smi -L || true
+      pip install -U pip 2>&1 | tail -1
+      echo "=== DiffSynth-Studio @ a205acb (pinned) ==="
+      git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
+      git -C /workspace/DiffSynth-Studio checkout a205acb 2>&1 | tail -1
+      pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -2
+      pip install modelscope huggingface_hub imageio imageio-ffmpeg librosa 2>&1 | tail -2
+      python -c "import torch, diffsynth; print('torch', torch.__version__)"
+      mkdir -p /workspace/think-gen
+      touch /workspace/.setup-done
+      echo "READY: stage source + exec the overfit harness."
+      sleep infinity
+    env:
+    - name: HF_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: hf-token
+          key: token
+          optional: true
+    - name: HF_HOME
+      value: "/outputs/cache/hf"
+    - name: PYTHONUNBUFFERED
+      value: "1"
+    resources:   # bare Pods are capped at 16 cores / 32Gi by the Nautilus webhook.
+      # A6000 (48Gi, off the a100-limit quota): the 5B is frozen + grad-checkpointed,
+      # so connector-only training at 384^2x41f fits. (A100 was unschedulable.)
+      limits:
+        nvidia.com/rtxa6000: "1"
+        memory: "32Gi"
+        cpu: "12"
+      requests:
+        nvidia.com/rtxa6000: "1"
+        memory: "32Gi"
+        cpu: "12"
+    volumeMounts:
+    - name: outputs
+      mountPath: /outputs
+    - name: dev-shm
+      mountPath: /dev/shm
+  tolerations:
+  - key: nautilus.io/hardware
+    operator: Equal
+    value: large-gpu
+  - effect: PreferNoSchedule
+    key: nvidia.com/gpu
+    operator: Exists
+  - key: nautilus.io/issue
+    operator: Exists
+    effect: NoSchedule
+  volumes:
+  - name: outputs
+    persistentVolumeClaim:
+      claimName: think-gen-outputs-pvc
+  - name: dev-shm
+    emptyDir:
+      medium: Memory
+      sizeLimit: 2Gi

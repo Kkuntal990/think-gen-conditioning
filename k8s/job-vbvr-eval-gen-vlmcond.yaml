@@ -1,0 +1,114 @@
+# VBVR-Bench GENERATION for the VLM-CONDITIONED model (sharded) — TEMPLATE.
+# Rendered + applied by scripts/eval/launch_vbvr_eval_vlmcond.sh (do NOT kubectl
+# apply directly: the @@TOKEN@@ placeholders must be substituted first).
+#
+# Same as job-vbvr-eval-gen.yaml but runs run_vbvr_bench_vlmcond.py: each shard
+# loads the frozen Qwen3-VL (~10 GB) AND the WAN pipe, reconstructs the conditioned
+# model from @@CKPT@@, and runs the VLM in the generation loop. Output + the
+# .done.shard<i> markers are identical, so the SAME scoring job (job-vbvr-eval-
+# score.yaml) scores it. Resume-safe (skips existing mp4s).
+#
+# GPU: VLM-resident + WAN at native 1024^2 is tighter than baseline gen; default
+# @@GPU@@ is overridable (use a100 / --max-pixels if a 48 GB A6000 OOMs — a skipped
+# sample lowers coverage, so prefer fitting over skipping).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vbvr-gen-vlmcond-@@RUN_NAME@@
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: vbvr-eval-gen
+    run: "@@RUN_NAME@@"
+spec:
+  completions: @@NUM_SHARDS@@
+  parallelism: @@NUM_SHARDS@@
+  completionMode: Indexed
+  backoffLimit: 24
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: vbvr-eval-gen
+        run: "@@RUN_NAME@@"
+    spec:
+      restartPolicy: Never
+      @@PRIORITY@@
+      containers:
+      - name: gen
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          SRC=/outputs/think-gen-vlmcond-src
+          export PYTHONPATH="${SRC}/src"
+          OUT="/outputs/eval/@@RUN_NAME@@"
+          echo "=== vlmcond shard ${JOB_COMPLETION_INDEX}/@@NUM_SHARDS@@ on $(hostname); out=$OUT ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+          pip install -U pip 2>&1 | tail -1
+          git clone -q https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
+          pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -2
+          pip install "transformers>=4.57.0" accelerate modelscope huggingface_hub \
+            imageio imageio-ffmpeg librosa safetensors 2>&1 | tail -3
+          # Pre-warm the VLM once so shards on the same node don't race the download.
+          python -c "import huggingface_hub as h; h.snapshot_download('@@VLM_MODEL_ID@@')" 2>&1 | tail -1
+          mkdir -p "$OUT"
+          echo "=== generate (conditioned) shard ${JOB_COMPLETION_INDEX}: ckpt='@@CKPT@@' max_pixels=@@MAX_PIXELS@@ ==="
+          python "${SRC}/scripts/eval/run_vbvr_bench_vlmcond.py" \
+            --gt-base "@@GT_BASE@@" --out "$OUT" --model-dir "@@MODEL_DIR@@" \
+            --ckpt "@@CKPT@@" --vlm-model-id "@@VLM_MODEL_ID@@" \
+            --height 0 --width 0 --num-frames 0 --max-pixels @@MAX_PIXELS@@ --fps 16 --offload \
+            --num-shards @@NUM_SHARDS@@ --shard ${JOB_COMPLETION_INDEX} --limit @@LIMIT@@ \
+            2>&1 | tee "$OUT/gen.shard${JOB_COMPLETION_INDEX}.log"
+          touch "$OUT/.done.shard${JOB_COMPLETION_INDEX}"
+          echo "=== shard ${JOB_COMPLETION_INDEX} DONE (marker written) ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: MODELSCOPE_CACHE
+          value: "/outputs/cache/modelscope"
+        - name: TORCH_HOME
+          value: "/outputs/cache/torch"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        resources:
+          limits:
+            nvidia.com/@@GPU@@: "1"
+            memory: "64Gi"
+            cpu: "4"
+          requests:
+            nvidia.com/@@GPU@@: "1"
+            memory: "64Gi"
+            cpu: "4"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      tolerations:
+      - key: nautilus.io/hardware
+        operator: Equal
+        value: large-gpu
+      - effect: PreferNoSchedule
+        key: nvidia.com/gpu
+        operator: Exists
+      - key: nautilus.io/issue
+        operator: Exists
+        effect: NoSchedule
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

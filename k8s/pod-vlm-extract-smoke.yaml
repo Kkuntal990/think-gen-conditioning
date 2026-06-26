@@ -1,0 +1,86 @@
+# VLM feature-extraction SMOKE TEST pod (Approach B, experiment/vlm-wan-conditioning).
+# Validates scripts/data/extract_vlm_features.py end-to-end on 1-2 VBVR clips:
+# Qwen3-VL-4B-Thinking loads -> generates a <think> trace -> re-encode taps
+# [8, T, 2560] -> cache round-trips. A frozen 4B fits easily in a 48 GB A6000,
+# so this stays OFF the a100-limit quota (no opportunistic priorityClass needed).
+#
+# Driven by scripts/data/launch_vlm_extract_smoke.sh (applies this pod, stages
+# the *uncommitted* branch source via a tar pipe, runs the extractor, inspects a
+# cache). The pod only installs deps then idles; it writes /workspace/.setup-done
+# when ready (the pod is Ready before pip finishes, so the launcher polls that).
+#
+#   scripts/data/launch_vlm_extract_smoke.sh            # apply + stage + run + inspect
+#   kubectl -n svcl-self-improve delete pod vlm-extract-smoke   # when done
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vlm-extract-smoke
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: vlm-extract-smoke
+spec:
+  restartPolicy: Never
+  containers:
+  - name: extract
+    image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+    command: ["bash", "-c"]
+    args:
+    - |
+      set -e
+      set -o pipefail
+      echo "=== System deps (base image has no git/ffmpeg) ==="
+      apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+      echo "=== GPU ==="; nvidia-smi -L || true
+      pip install -U pip 2>&1 | tail -1
+      echo "=== Python deps (transformers>=4.57 for Qwen3VLForConditionalGeneration) ==="
+      pip install "transformers>=4.57.0" accelerate "imageio[ffmpeg]" \
+        pandas pyarrow pillow 2>&1 | tail -3
+      python -c "import torch, transformers; print('torch', torch.__version__, '| transformers', transformers.__version__)"
+      mkdir -p /workspace/think-gen
+      touch /workspace/.setup-done
+      echo "READY: deps installed; stage source + exec the extractor."
+      sleep infinity
+    env:
+    - name: HF_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: hf-token
+          key: token
+          optional: true
+    - name: HF_HOME
+      value: "/outputs/cache/hf"
+    - name: PYTHONUNBUFFERED
+      value: "1"
+    resources:
+      limits:
+        memory: "32Gi"
+        cpu: "4"
+        nvidia.com/rtxa6000: "1"
+      requests:
+        memory: "32Gi"
+        cpu: "4"
+        nvidia.com/rtxa6000: "1"
+    volumeMounts:
+    - name: outputs
+      mountPath: /outputs
+    - name: dev-shm
+      mountPath: /dev/shm
+  tolerations:
+  - key: nautilus.io/hardware
+    operator: Equal
+    value: large-gpu
+  - effect: PreferNoSchedule
+    key: nvidia.com/gpu
+    operator: Exists
+  - key: nautilus.io/issue
+    operator: Exists
+    effect: NoSchedule
+  volumes:
+  - name: outputs
+    persistentVolumeClaim:
+      claimName: think-gen-outputs-pvc
+  - name: dev-shm
+    emptyDir:
+      medium: Memory
+      sizeLimit: 16Gi

@@ -1,0 +1,206 @@
+"""Tests for the WAN monkey-patch (CPU, stubs mirroring DiffSynth's interface)."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from think_gen.connector import VLMWanConnector
+from think_gen.wan_patch import (
+    DecoupledVLMCrossAttn,
+    VLMConditioner,
+    attach_vlm_branches,
+    default_inject_layers,
+    patch_wan_pipeline,
+    set_vlm_conditioning_trainable,
+)
+
+DIM, HEADS = 12, 2
+
+
+class _Attn(nn.Module):
+    """Multi-head attention matching WAN's AttentionModule(q,k,v) contract."""
+
+    def __init__(self, num_heads: int) -> None:
+        super().__init__()
+        self.num_heads = num_heads
+
+    def forward(self, q, k, v):
+        n = self.num_heads
+        b, s, d = q.shape
+        hd = d // n
+        qh = q.view(b, s, n, hd).transpose(1, 2)
+        kh = k.view(b, -1, n, hd).transpose(1, 2)
+        vh = v.view(b, -1, n, hd).transpose(1, 2)
+        x = F.scaled_dot_product_attention(qh, kh, vh)
+        return x.transpose(1, 2).reshape(b, s, d)
+
+
+class _CrossAttn(nn.Module):
+    """Stub of WAN CrossAttention (has_image_input=False path)."""
+
+    def __init__(self, dim: int, num_heads: int) -> None:
+        super().__init__()
+        self.dim = dim
+        self.num_heads = num_heads
+        self.has_image_input = False
+        self.q = nn.Linear(dim, dim)
+        self.k = nn.Linear(dim, dim)
+        self.v = nn.Linear(dim, dim)
+        self.o = nn.Linear(dim, dim)
+        self.norm_q = nn.RMSNorm(dim)
+        self.norm_k = nn.RMSNorm(dim)
+        self.attn = _Attn(num_heads)
+
+    def forward(self, x, y):
+        q = self.norm_q(self.q(x))
+        k = self.norm_k(self.k(y))
+        v = self.v(y)
+        return self.o(self.attn(q, k, v))
+
+
+class _Block(nn.Module):
+    def __init__(self, dim: int, num_heads: int) -> None:
+        super().__init__()
+        self.norm3 = nn.LayerNorm(dim)
+        self.cross_attn = _CrossAttn(dim, num_heads)
+
+    def forward(self, x, context):
+        return x + self.cross_attn(self.norm3(x), context)
+
+
+class _WanStub(nn.Module):
+    def __init__(self, dim: int, num_blocks: int, num_heads: int) -> None:
+        super().__init__()
+        self.dim = dim
+        self.blocks = nn.ModuleList(_Block(dim, num_heads) for _ in range(num_blocks))
+
+    def forward(self, x, context):
+        for block in self.blocks:
+            x = block(x, context)
+        return x
+
+
+def _base_model_fn(dit, x, context, **kwargs):
+    """Stand-in for model_fn_wan_video: reimplements the forward over dit.blocks."""
+    return dit(x, context)
+
+
+class _PipeStub(nn.Module):
+    def __init__(self, dim: int, num_blocks: int, num_heads: int) -> None:
+        super().__init__()
+        self.dim = dim
+        self.dit = _WanStub(dim, num_blocks, num_heads)
+        self.model_fn = _base_model_fn
+
+
+def _connector():
+    return VLMWanConnector(
+        d_vlm=16, n_tap_layers=3, d_dit=DIM, num_latents=5, depth=1, num_heads=HEADS, ffn_mult=2
+    )
+
+
+# --------------------------------------------------------------------------- #
+# the load-bearing property: patched == baseline at init (gate = 0)
+# --------------------------------------------------------------------------- #
+def test_zero_init_identity() -> None:
+    orig = _CrossAttn(DIM, HEADS).eval()
+    wrap = DecoupledVLMCrossAttn(orig).eval()
+    x, y = torch.randn(2, 7, DIM), torch.randn(2, 5, DIM)
+    wrap.vlm_tokens = torch.randn(2, 4, DIM)  # present, but gate is 0
+    with torch.no_grad():
+        assert torch.allclose(wrap(x, y), orig(x, y), atol=1e-6)
+
+
+def test_open_gate_changes_output() -> None:
+    orig = _CrossAttn(DIM, HEADS).eval()
+    wrap = DecoupledVLMCrossAttn(orig).eval()
+    wrap.gate.data.fill_(1.0)
+    x, y = torch.randn(1, 6, DIM), torch.randn(1, 5, DIM)
+    wrap.vlm_tokens = torch.randn(1, 4, DIM)
+    with torch.no_grad():
+        assert not torch.allclose(wrap(x, y), orig(x, y), atol=1e-5)
+
+
+def test_none_tokens_falls_back_to_original() -> None:
+    orig = _CrossAttn(DIM, HEADS).eval()
+    wrap = DecoupledVLMCrossAttn(orig).eval()  # vlm_tokens is None
+    x, y = torch.randn(1, 6, DIM), torch.randn(1, 5, DIM)
+    with torch.no_grad():
+        assert torch.allclose(wrap(x, y), orig(x, y), atol=1e-6)
+
+
+# --------------------------------------------------------------------------- #
+# wiring: branches, conditioner, pipeline
+# --------------------------------------------------------------------------- #
+def test_default_inject_layers_first_third() -> None:
+    assert default_inject_layers(30) == list(range(10))
+    assert default_inject_layers(1) == [0]
+
+
+def test_attach_branches_only_injected_and_idempotent() -> None:
+    dit = _WanStub(DIM, num_blocks=4, num_heads=HEADS)
+    attach_vlm_branches(dit, [0, 1])
+    attach_vlm_branches(dit, [0, 1])  # idempotent: must not double-wrap
+    assert isinstance(dit.blocks[0].cross_attn, DecoupledVLMCrossAttn)
+    assert isinstance(dit.blocks[0].cross_attn.orig, _CrossAttn)
+    assert isinstance(dit.blocks[2].cross_attn, _CrossAttn)
+
+
+def test_conditioner_adds_batch_dim_and_clears() -> None:
+    dit = _WanStub(DIM, num_blocks=2, num_heads=HEADS)
+    branches = attach_vlm_branches(dit, [0])
+    cond = VLMConditioner(_connector(), branches)
+    cond.set_features(torch.randn(3, 8, 16), torch.randint(0, 4, (8,)))  # un-batched [L,T,d], [T]
+    assert branches[0].vlm_tokens.shape == (1, 5, DIM)
+    cond.set_features(None, None)
+    assert branches[0].vlm_tokens is None
+
+
+def test_patch_pipeline_runs_connector_via_model_fn() -> None:
+    pipe = _PipeStub(DIM, num_blocks=3, num_heads=HEADS)
+    patch_wan_pipeline(pipe, _connector(), inject_layers=[0, 1])
+    assert pipe.vlm_inject_layers == [0, 1]
+    feat = {"hidden": torch.randn(3, 8, 16), "token_region": torch.randint(0, 4, (8,))}
+    out = pipe.model_fn(dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM),
+                        vlm_feature=feat)
+    assert out.shape == (1, 6, DIM)
+    # stash persists after the call (set-and-overwrite; cleared only by next call)
+    assert pipe.dit.blocks[0].cross_attn.vlm_tokens is not None
+
+
+def test_width_mismatch_raises() -> None:
+    pipe = _PipeStub(DIM, num_blocks=2, num_heads=HEADS)
+    bad = VLMWanConnector(d_vlm=16, n_tap_layers=3, d_dit=DIM + 4, num_heads=HEADS)
+    with pytest.raises(ValueError):
+        patch_wan_pipeline(pipe, bad, inject_layers=[0])
+
+
+def test_conditioning_gradients_flow() -> None:
+    pipe = _PipeStub(DIM, num_blocks=2, num_heads=HEADS)
+    patch_wan_pipeline(pipe, _connector(), inject_layers=[0])
+    set_vlm_conditioning_trainable(pipe)
+    feat = {"hidden": torch.randn(3, 8, 16), "token_region": torch.randint(0, 4, (8,))}
+    out = pipe.model_fn(dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM),
+                        vlm_feature=feat)
+    out.pow(2).mean().backward()
+    assert pipe.dit.blocks[0].cross_attn.gate.grad is not None
+    assert pipe.vlm_conditioner.connector.proj_w.grad is not None
+
+
+# --------------------------------------------------------------------------- #
+# freeze / trainable selection
+# --------------------------------------------------------------------------- #
+def test_trainable_selection_freezes_base_only() -> None:
+    pipe = _PipeStub(DIM, num_blocks=3, num_heads=HEADS)
+    patch_wan_pipeline(pipe, _connector(), inject_layers=[0])
+    names = set_vlm_conditioning_trainable(pipe)
+    params = dict(pipe.named_parameters())
+    assert params["dit.blocks.0.cross_attn.orig.q.weight"].requires_grad is False  # base frozen
+    assert params["dit.blocks.0.cross_attn.k_vlm.weight"].requires_grad is True  # new branch
+    assert params["dit.blocks.0.cross_attn.gate"].requires_grad is True
+    assert any(n.startswith("vlm_conditioner.connector.") for n in names)  # connector trainable
+    assert all(params[n].requires_grad for n in names)
+    assert params["dit.blocks.2.cross_attn.q.weight"].requires_grad is False  # un-injected frozen

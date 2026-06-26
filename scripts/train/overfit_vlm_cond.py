@@ -1,0 +1,178 @@
+"""Overfit smoke test: does the VLM→WAN conditioning path actually learn?
+
+First end-to-end validation of Approach B on the REAL Wan2.2-TI2V-5B. We reuse
+DiffSynth's ``WanTrainingModule`` (so VAE encode, flow-matching loss, and the
+TI2V first-frame conditioning are its tested code), then:
+
+1. build the module with ``trainable_models="dit"`` + ``extra_inputs=
+   "input_image,vlm_feature"`` (input_image = TI2V conditioning; vlm_feature =
+   our cached features, carried through ``parse_extra_inputs``'s passthrough);
+2. ``patch_wan_pipeline`` to add the gated VLM cross-attn branch + connector;
+3. ``set_vlm_conditioning_trainable`` to freeze the 5B DiT and train ONLY the
+   connector + new branch params;
+4. overfit a couple of cached clips for N steps.
+
+Success = the flow-matching loss drops AND the zero-init gates move off zero
+(proof the connector is actually used). Run on one A100-80GB.
+
+    PYTHONPATH=/workspace/think-gen/src python scripts/train/overfit_vlm_cond.py \
+        --ds-dir /workspace/DiffSynth-Studio \
+        --base-path /outputs/vbvr \
+        --cache-dir vlm_cache/smoke-qwen3vl4b-planning \
+        --model-dir /outputs/models/Wan2.2-TI2V-5B \
+        --steps 100 --height 384 --width 384 --num-frames 41
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import glob
+import json
+import logging
+import os
+import sys
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--ds-dir", required=True, help="DiffSynth-Studio clone (for train.py).")
+    p.add_argument("--base-path", default="/outputs/vbvr", help="VBVR root (paths resolve here).")
+    p.add_argument("--cache-dir", default="vlm_cache/smoke-qwen3vl4b-planning",
+                   help="VLM cache dir, relative to --base-path.")
+    p.add_argument("--model-dir", default="/outputs/models/Wan2.2-TI2V-5B")
+    p.add_argument("--work", default="/workspace/overfit", help="Scratch dir for the metadata csv.")
+    p.add_argument("--steps", type=int, default=100)
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--height", type=int, default=384)
+    p.add_argument("--width", type=int, default=384)
+    p.add_argument("--num-frames", type=int, default=41)
+    p.add_argument("--num-latents", type=int, default=128)
+    p.add_argument("--inject-layers", default="", help="Comma indices (default: first ~1/3).")
+    return p.parse_args()
+
+
+def main() -> None:
+    import torch
+
+    from think_gen.connector import VLMWanConnector
+    from think_gen.wan_patch import (
+        default_inject_layers,
+        patch_wan_pipeline,
+        set_vlm_conditioning_trainable,
+    )
+
+    args = parse_args()
+    md = args.model_dir
+    # parse_model_configs json.loads() this, so pass a JSON STRING (as the CLI does).
+    model_paths = json.dumps([
+        [f"{md}/diffusion_pytorch_model-0000{i}-of-00003.safetensors" for i in (1, 2, 3)],
+        f"{md}/models_t5_umt5-xxl-enc-bf16.pth",
+        f"{md}/Wan2.2_VAE.pth",
+    ])
+    tokenizer_path = f"{md}/google/umt5-xxl"
+
+    sys.path.insert(0, os.path.join(args.ds_dir, "examples/wanvideo/model_training"))
+    from train import WanTrainingModule  # DiffSynth example module
+
+    logger.info("Building WanTrainingModule (TI2V-5B, bf16) ...")
+    module = WanTrainingModule(
+        model_paths=model_paths,
+        tokenizer_path=tokenizer_path,
+        trainable_models="dit",  # re-frozen below by set_vlm_conditioning_trainable
+        extra_inputs="input_image,vlm_feature",
+        use_gradient_checkpointing=True,
+        task="sft",
+        device="cuda",
+    )
+    pipe = module.pipe
+    dev, dt = pipe.device, pipe.torch_dtype
+    logger.info("Pipe ready: dim=%d blocks=%d dtype=%s", pipe.dit.dim, len(pipe.dit.blocks), dt)
+
+    # --- discover caches, infer connector dims from one ---
+    cache_root = os.path.join(args.base_path, args.cache_dir)
+    caches = sorted(glob.glob(os.path.join(cache_root, "**", "*.pt"), recursive=True))
+    if not caches:
+        raise SystemExit(f"no caches under {cache_root}")
+    sample = torch.load(caches[0], map_location="cpu", weights_only=False)
+    n_tap, _, d_vlm = sample["hidden"].shape
+    logger.info("Found %d caches; hidden=%s n_tap=%d d_vlm=%d",
+                len(caches), tuple(sample["hidden"].shape), n_tap, d_vlm)
+
+    connector = VLMWanConnector(
+        d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=pipe.dit.dim, num_latents=args.num_latents
+    ).to(dev, dt)
+    inject = (
+        [int(x) for x in args.inject_layers.split(",")]
+        if args.inject_layers
+        else default_inject_layers(len(pipe.dit.blocks))
+    )
+    patch_wan_pipeline(pipe, connector, inject_layers=inject)
+    for i in pipe.vlm_inject_layers:  # move freshly-added branch params to device/dtype
+        pipe.dit.blocks[i].cross_attn.to(dev, dt)
+    trainable = set_vlm_conditioning_trainable(module)
+    n_params = sum(p.numel() for p in module.parameters() if p.requires_grad)
+    logger.info("Inject %s; %d trainable tensors, %.1fM", inject, len(trainable), n_params / 1e6)
+
+    # --- build a tiny metadata.csv (video, prompt, vlm_feature) from the caches ---
+    os.makedirs(args.work, exist_ok=True)
+    meta = os.path.join(args.work, "overfit_metadata.csv")
+    rows = []
+    for c in caches:
+        rec = torch.load(c, map_location="cpu", weights_only=False)
+        rows.append({
+            "video": rec["video"],
+            "prompt": rec["prompt"],
+            "vlm_feature": os.path.relpath(c, args.base_path),
+        })
+    with open(meta, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["video", "prompt", "vlm_feature"])
+        w.writeheader()
+        w.writerows(rows)
+    logger.info("Wrote %d-row metadata: %s", len(rows), meta)
+
+    def load_feat(rel: str):  # keep only the tensors the connector needs
+        t = torch.load(os.path.join(args.base_path, rel), map_location="cpu", weights_only=False)
+        return {"hidden": t["hidden"], "token_region": t["token_region"]}
+
+    from diffsynth.core import UnifiedDataset
+
+    dataset = UnifiedDataset(
+        base_path=args.base_path,
+        metadata_path=meta,
+        data_file_keys=["video", "vlm_feature"],
+        main_data_operator=UnifiedDataset.default_video_operator(
+            base_path=args.base_path, height=args.height, width=args.width,
+            num_frames=args.num_frames, height_division_factor=16, width_division_factor=16,
+        ),
+        special_operator_map={"vlm_feature": load_feat},
+    )
+
+    # --- overfit loop ---
+    opt = torch.optim.AdamW((p for p in module.parameters() if p.requires_grad), lr=args.lr)
+    module.train()
+    gate0 = pipe.dit.blocks[inject[0]].cross_attn.gate
+    losses = []
+    for step in range(args.steps):
+        data = dataset[step % len(dataset)]
+        loss = module.forward(data)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        losses.append(float(loss.item()))
+        if step % 5 == 0:
+            logger.info("step %3d  loss %.4f  |gate0|=%.3e",
+                        step, losses[-1], float(gate0.detach().abs().mean()))
+
+    first = sum(losses[:5]) / min(5, len(losses))
+    last = sum(losses[-5:]) / min(5, len(losses))
+    drop = 100 * (1 - last / max(1e-9, first))
+    logger.info("=== OVERFIT DONE: first5=%.4f last5=%.4f drop=%.1f%% |gate0|=%.3e ===",
+                first, last, drop, float(gate0.detach().abs().mean()))
+
+
+if __name__ == "__main__":
+    main()

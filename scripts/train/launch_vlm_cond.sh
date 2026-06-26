@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Launch the VLM-conditioned Wan2.2-TI2V-5B fine-tune (or a smoke of it).
+#
+# Renders k8s/job-wan-ti2v-5b-vlm-cond.yaml and applies it. Re-stages THIS
+# branch's source to the PVC first (the new train_vlm_cond.py / build_vlm_metadata.py
+# must be present at /outputs/think-gen-vlmcond-src), via a stager pod with /outputs
+# mounted (default: vlmcond-stager).
+#
+# Two modes:
+#   --mode smoke  2xA100, 41 frames, 8 clips, save_steps 50  -> validates the
+#                 DeepSpeed + connector + gated-branch + find_unused path end to end
+#                 on whatever caches exist (run ANYTIME during extraction).
+#   --mode full   4xA100, 209 frames, ALL caches, save_steps 2000 -> the real run,
+#                 matched to the 0.5636 baseline except for the conditioning.
+#                 Launch only AFTER extraction completes (full cache coverage).
+#
+# Usage:
+#   scripts/train/launch_vlm_cond.sh --mode smoke [opts]
+#   scripts/train/launch_vlm_cond.sh --mode full  [opts]
+#     --train-mode full|bridge   trainable surface (default full = DiT+connector)
+#     --gpus N                   override A100 count
+#     --num-latents N            connector output tokens (default 128)
+#     --frames N                 num_frames cap override
+#     --limit N                  metadata clip cap (0 = all)
+#     --save-steps N             checkpoint cadence override
+#     --no-stage                 skip re-staging source to the PVC
+#     --dry-run                  render + client-validate only
+set -euo pipefail
+
+NS="svcl-self-improve"
+MODE="full"
+TRAIN_MODE="full"
+GPUS="" NUM_LATENTS="128" FRAMES="" LIMIT="" SAVE_STEPS=""
+STAGE=1
+DRY=""
+STAGER="vlmcond-stager"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mode) MODE="$2"; shift 2 ;;
+    --train-mode) TRAIN_MODE="$2"; shift 2 ;;
+    --gpus) GPUS="$2"; shift 2 ;;
+    --num-latents) NUM_LATENTS="$2"; shift 2 ;;
+    --frames) FRAMES="$2"; shift 2 ;;
+    --limit) LIMIT="$2"; shift 2 ;;
+    --save-steps) SAVE_STEPS="$2"; shift 2 ;;
+    --no-stage) STAGE=0; shift ;;
+    --dry-run) DRY="--dry-run=client"; shift ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+    *) echo "ERROR: unknown arg '$1'" >&2; exit 2 ;;
+  esac
+done
+
+case "$MODE" in
+  smoke)
+    JOB_NAME="wan-ti2v-5b-vlm-cond-smoke"
+    : "${GPUS:=2}"; : "${FRAMES:=41}"; : "${LIMIT:=8}"; : "${SAVE_STEPS:=50}"
+    VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm_smoke.csv"
+    OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-smoke"
+    PRIORITY=""   # priority 0 (less preemptible); <=8 A100 via a100-limit quota, matches main jobs
+    ;;
+  full)
+    JOB_NAME="wan-ti2v-5b-vlm-cond"
+    : "${GPUS:=4}"; : "${FRAMES:=209}"; : "${LIMIT:=0}"; : "${SAVE_STEPS:=2000}"
+    VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm.csv"
+    OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond"
+    PRIORITY=""   # priority 0 (less preemptible), matched to baseline; <=8 A100 cap
+    ;;
+  *) echo "ERROR: --mode must be smoke or full" >&2; exit 2 ;;
+esac
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SRC_DEST="/outputs/think-gen-vlmcond-src"
+
+if [ "$STAGE" = 1 ]; then
+  echo "=== stage source -> PVC:$SRC_DEST (via $STAGER) ==="
+  kubectl -n "$NS" exec "$STAGER" -- bash -lc "rm -rf $SRC_DEST && mkdir -p $SRC_DEST"
+  tar -C "$ROOT" -cf - src scripts pyproject.toml \
+    | kubectl -n "$NS" exec -i "$STAGER" -- tar -C "$SRC_DEST" -xf -
+  echo "staged."
+fi
+
+echo "=== apply $JOB_NAME: mode=$MODE train-mode=$TRAIN_MODE gpus=$GPUS frames=$FRAMES limit=$LIMIT N=$NUM_LATENTS ==="
+sed -e "s|@@JOB_NAME@@|$JOB_NAME|g" \
+    -e "s|@@PRIORITY@@|$PRIORITY|g" \
+    -e "s|@@NUM_GPUS@@|$GPUS|g" \
+    -e "s|@@NUM_FRAMES@@|$FRAMES|g" \
+    -e "s|@@META_LIMIT@@|$LIMIT|g" \
+    -e "s|@@SAVE_STEPS@@|$SAVE_STEPS|g" \
+    -e "s|@@VLM_TRAIN_MODE@@|$TRAIN_MODE|g" \
+    -e "s|@@VLM_NUM_LATENTS@@|$NUM_LATENTS|g" \
+    -e "s|@@VLM_METADATA_PATH@@|$VLM_METADATA_PATH|g" \
+    -e "s|@@OUTPUT_PATH@@|$OUTPUT_PATH|g" \
+    "$ROOT/k8s/job-wan-ti2v-5b-vlm-cond.yaml" \
+  | kubectl apply -n "$NS" $DRY -f -
+
+if [ -z "$DRY" ]; then
+  echo
+  echo "Watch:    kubectl -n $NS get pods -l task=$JOB_NAME -o wide"
+  echo "Logs:     kubectl -n $NS logs -l task=$JOB_NAME -f --tail=20"
+  echo "Output:   $OUTPUT_PATH"
+fi

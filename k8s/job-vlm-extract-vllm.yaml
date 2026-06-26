@@ -1,0 +1,124 @@
+# vLLM-accelerated VLM feature extraction (sharded Indexed Job) — TEMPLATE.
+# Rendered + applied by scripts/data/launch_vlm_extract_vllm.sh (do NOT kubectl
+# apply directly: the @@TOKEN@@ placeholders must be substituted first).
+#
+# Faster replacement for job-vlm-extract.yaml: ONE vLLM proc/pod (continuous
+# batching saturates the A100) instead of 5 batch-1 HF procs. Runs
+# extract_vlm_features_vllm.py — vLLM generates the reasoning trace, HF re-encodes
+# for the cached hidden states (identical .pt format → resume-safe over the HF
+# caches). @@NUM_PODS@@ pods = @@NUM_PODS@@ shards. Reads source from the PVC
+# (/outputs/think-gen-vlmcond-src) and the training set from @@METADATA@@.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: @@JOB_NAME@@
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: vlm-extract-vllm
+spec:
+  completions: @@NUM_PODS@@
+  parallelism: @@NUM_PODS@@
+  completionMode: Indexed
+  backoffLimit: 48          # preemptible; resume skips done caches
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: vlm-extract-vllm
+    spec:
+      restartPolicy: Never
+      @@PRIORITY@@
+      affinity:
+        nodeAffinity:   # 80GB A100 only (vLLM KV cache + HF re-encode); avoid stuck cephfs node
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values: ["alveo.sdsu.edu"]
+              - key: nvidia.com/gpu.product
+                operator: In
+                values: ["NVIDIA-A100-SXM4-80GB"]
+      containers:
+      - name: extract
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          SRC=/outputs/think-gen-vlmcond-src
+          NUM_SHARDS=@@NUM_PODS@@
+          POD=${JOB_COMPLETION_INDEX}
+          echo "=== vllm-extract pod ${POD}/${NUM_SHARDS} on $(hostname) ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+          pip install -U pip 2>&1 | tail -1
+          # vLLM (pulls its own torch) + transformers w/ Qwen3-VL + decode deps.
+          pip install "vllm==0.23.0" "transformers>=4.57.1" "qwen-vl-utils>=0.0.14" \
+            accelerate "imageio[ffmpeg]" pandas pyarrow pillow 2>&1 | tail -4
+          # Pre-warm the HF cache once (vLLM + HF both read it; warm => fast load).
+          python -c "import huggingface_hub as h; h.snapshot_download('@@MODEL_ID@@')" 2>&1 | tail -1
+          mkdir -p "@@OUT@@"
+          echo "=== generate shard ${POD}: out=@@OUT@@ batch=@@BATCH@@ gpu_mem=@@VLLM_GPU_MEM@@ ==="
+          PYTHONPATH=$SRC/src python $SRC/scripts/data/extract_vlm_features_vllm.py \
+            --metadata-csv "@@METADATA@@" --base-path /outputs/vbvr --out "@@OUT@@" \
+            --model-id "@@MODEL_ID@@" \
+            --prompt-variant planning --tap-policy multi_no_final --tap-count 8 \
+            --pool none --max-think-tokens 768 --max-new-tokens @@MAX_NEW_TOKENS@@ --dtype bfloat16 \
+            --temperature 0.6 --top-p 0.95 --top-k 20 \
+            --device cuda --require-video-exists --limit @@LIMIT@@ \
+            --batch-size @@BATCH@@ --vllm-gpu-mem @@VLLM_GPU_MEM@@ \
+            --vllm-max-model-len @@MAX_MODEL_LEN@@ --vllm-max-num-seqs @@BATCH@@ @@EXTRA_ARGS@@ \
+            --num-shards ${NUM_SHARDS} --shard-index ${POD} \
+            2>&1 | tee "@@OUT@@/vllm.shard${POD}.log"
+          echo "=== pod ${POD} DONE ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: VLLM_WORKER_MULTIPROC_METHOD
+          value: "spawn"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        resources:
+          limits:
+            nvidia.com/@@GPU@@: "1"
+            memory: "64Gi"
+            cpu: "12"
+          requests:
+            nvidia.com/@@GPU@@: "1"
+            memory: "64Gi"
+            cpu: "12"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      tolerations:
+      - key: nautilus.io/reservation   # reserved A100 nodes (matches main jobs)
+        operator: Exists
+        effect: NoSchedule
+      - key: nautilus.io/hardware
+        operator: Equal
+        value: large-gpu
+      - effect: PreferNoSchedule
+        key: nvidia.com/gpu
+        operator: Exists
+      - key: nautilus.io/issue
+        operator: Exists
+        effect: NoSchedule
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 16Gi

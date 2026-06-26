@@ -1,7 +1,9 @@
 # think-gen's dedicated data + checkpoint volume.
 # rook-cephfs = RWX (so the training Job and the helper pod can mount it at the
-# same time) and supports volume expansion if 2 TB proves tight.
-#   kubectl apply -f k8s/pvc.yaml
+# same time) and supports volume expansion (allowVolumeExpansion: true).
+#   kubectl apply -f k8s/pvc.yaml   # apply again to expand; cephfs grows in place.
+# Expanded 5 TB -> 20 TB (2026-06-24) for the full-fidelity VLM feature caches:
+# ~58 MB/clip x 100k = ~5.6 TB, plus data/models/checkpoints/eval + ablation room.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -13,4 +15,4 @@ spec:
   storageClassName: rook-cephfs
   resources:
     requests:
-      storage: 5000Gi
+      storage: 20000Gi

@@ -1,0 +1,257 @@
+"""Conditioned SFT: VLM-conditioned Wan2.2-TI2V-5B fine-tune (the real run).
+
+Clones the baseline full fine-tune recipe (same DiffSynth ``train.py`` /
+``runner.py`` accelerate+DeepSpeed loop, clean-resume patched, same lr / steps /
+data) and adds ONLY the VLM conditioning path, so a comparison to the 0.5636
+baseline isolates the effect of the conditioning. The validated overfit harness
+(``overfit_vlm_cond.py``) proved the path learns; this scales it to a real,
+checkpointed, multi-GPU run by reusing DiffSynth's own training machinery
+instead of a hand-rolled loop.
+
+It imports DiffSynth's ``train.py`` as a module (the ``__main__`` guard means the
+stock script body does NOT run), reconstructs the same ``UnifiedDataset`` +
+``WanTrainingModule`` + ``ModelLogger`` + ``launch_training_task`` it would, and
+injects three things:
+
+1. a ``vlm_feature`` dataset operator that loads our ``.pt`` caches (the stock
+   ``special_operator_map`` has no entry for it; ``parse_extra_inputs`` then
+   passes the loaded dict straight through to ``model_fn`` kwargs);
+2. the gated VLM cross-attn branches + connector via ``patch_wan_pipeline``;
+3. overrides of ``trainable_modules()`` (the runner builds the optimizer from it)
+   and ``export_trainable_state_dict()`` (ModelLogger saves from it) so BOTH the
+   connector (added at ``pipe.vlm_conditioner.*``, after DiffSynth's own
+   trainable-tracking ran) and the new branch params are optimized AND saved.
+
+Trainable surface:
+* ``--vlm_train_mode full`` (default): the full DiT (exactly as the baseline,
+  ``--trainable_models dit``) PLUS the connector + gated branches. Matched to the
+  baseline except for the conditioning → clean A/B.
+* ``--vlm_train_mode bridge``: freeze the DiT, train only connector + branches
+  (cheap ablation: "can a frozen WAN be steered by VLM features?").
+
+Checkpoints keep FULL key names (no ``--remove_prefix_in_ckpt``) because the
+patch renames the injected blocks' cross-attn to ``cross_attn.orig.*`` and adds
+``cross_attn.{k_vlm,v_vlm,norm_k_vlm,gate}`` + ``vlm_conditioner.connector.*``;
+the conditioned-eval loader rebuilds that exact structure (base pipe →
+``patch_wan_pipeline`` → ``load_state_dict(strict=False)``) and runs the VLM in
+the loop. The clean-resume patch's ``accelerate_state`` separately holds the full
+model+optimizer for preemption resume.
+
+Launch exactly like the baseline (accelerate + the same DeepSpeed config):
+    accelerate launch --num_processes 4 --config_file <zero2.yaml> \\
+        scripts/train/train_vlm_cond.py \\
+        --ds_dir /workspace/DiffSynth-Studio \\
+        --dataset_base_path /localdata/vbvr \\
+        --vlm_cache_base /outputs/vbvr \\
+        --dataset_metadata_path /outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm.csv \\
+        --data_file_keys video,vlm_feature \\
+        --extra_inputs input_image,vlm_feature \\
+        --height 384 --width 384 --num_frames 209 --dataset_repeat 1 \\
+        --dataset_num_workers 8 --gradient_accumulation_steps 1 \\
+        --model_paths "<json>" --tokenizer_path <path> \\
+        --learning_rate 1e-5 --num_epochs 1 --save_steps 2000 \\
+        --trainable_models dit --find_unused_parameters \\
+        --output_path /outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import logging
+import os
+import sys
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
+
+
+def _read_first_vlm_feature(metadata_path: str) -> str:
+    """Return the ``vlm_feature`` value of the first metadata row (to infer dims)."""
+    with open(metadata_path, newline="") as f:
+        row = next(csv.DictReader(f))
+    if "vlm_feature" not in row:
+        raise SystemExit(
+            f"metadata {metadata_path} has no 'vlm_feature' column "
+            "(build it with scripts/data/build_vlm_metadata.py)"
+        )
+    return row["vlm_feature"]
+
+
+def main() -> None:
+    # Stage 1: find --ds_dir so we can import DiffSynth's train.py before building
+    # the real parser (its arg definitions live in add_general/video_size_config).
+    boot = argparse.ArgumentParser(add_help=False)
+    boot.add_argument("--ds_dir", required=True)
+    ds_dir = boot.parse_known_args()[0].ds_dir
+    sys.path.insert(0, os.path.join(ds_dir, "examples/wanvideo/model_training"))
+
+    import accelerate
+    import torch
+
+    import train as ds_train  # DiffSynth example module (import does not run __main__)
+
+    from think_gen.connector import VLMWanConnector
+    from think_gen.wan_patch import (
+        default_inject_layers,
+        patch_wan_pipeline,
+        set_vlm_conditioning_trainable,
+    )
+
+    # Stage 2: full parser = DiffSynth's wan_parser() + our VLM-conditioning args.
+    parser = ds_train.wan_parser()
+    parser.add_argument("--ds_dir", required=True, help="DiffSynth-Studio clone root.")
+    parser.add_argument(
+        "--vlm_cache_base", default=None,
+        help="Base dir for resolving the vlm_feature .pt paths. Defaults to "
+             "--dataset_base_path, but for the real run the caches live on cephfs "
+             "(/outputs/vbvr) while videos are staged to node-local NVMe, so set it.",
+    )
+    parser.add_argument("--vlm_num_latents", type=int, default=128,
+                        help="Connector output tokens N.")
+    parser.add_argument("--vlm_inject_layers", default="",
+                        help="Comma block indices; default first ~1/3.")
+    parser.add_argument(
+        "--vlm_train_mode", choices=["full", "bridge"], default="full",
+        help="full = DiT + connector + branches (matched to baseline + conditioning); "
+             "bridge = freeze DiT, train only connector + branches.",
+    )
+    args = parser.parse_args()
+    if args.task not in ("sft", "sft:train"):
+        raise SystemExit(f"VLM-cond wrapper supports task=sft, got {args.task!r}")
+
+    vlm_base = args.vlm_cache_base or args.dataset_base_path
+
+    # --- Accelerator (identical to DiffSynth train.py) ---
+    accelerator = accelerate.Accelerator(
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        kwargs_handlers=[
+            accelerate.DistributedDataParallelKwargs(
+                find_unused_parameters=args.find_unused_parameters
+            )
+        ],
+    )
+
+    # --- Dataset: stock video operator + our vlm_feature .pt loader ---
+    # Only vlm_feature needs a special operator; our VBVR metadata has no
+    # animate_face_video/input_audio columns, so the stock entries are moot.
+    def load_vlm_feature(rel: str) -> dict:
+        rec = torch.load(os.path.join(vlm_base, rel), map_location="cpu", weights_only=False)
+        return {"hidden": rec["hidden"], "token_region": rec["token_region"]}
+
+    dataset = ds_train.UnifiedDataset(
+        base_path=args.dataset_base_path,
+        metadata_path=args.dataset_metadata_path,
+        repeat=args.dataset_repeat,
+        data_file_keys=args.data_file_keys.split(","),
+        main_data_operator=ds_train.UnifiedDataset.default_video_operator(
+            base_path=args.dataset_base_path,
+            max_pixels=args.max_pixels,
+            height=args.height,
+            width=args.width,
+            height_division_factor=16,
+            width_division_factor=16,
+            num_frames=args.num_frames,
+            time_division_factor=4 if not args.framewise_decoding else 1,
+            time_division_remainder=1 if not args.framewise_decoding else 0,
+        ),
+        special_operator_map={"vlm_feature": load_vlm_feature},
+    )
+
+    # --- Model: identical WanTrainingModule construction ---
+    model = ds_train.WanTrainingModule(
+        model_paths=args.model_paths,
+        model_id_with_origin_paths=args.model_id_with_origin_paths,
+        tokenizer_path=args.tokenizer_path,
+        audio_processor_path=args.audio_processor_path,
+        trainable_models=args.trainable_models,
+        lora_base_model=args.lora_base_model,
+        lora_target_modules=args.lora_target_modules,
+        lora_rank=args.lora_rank,
+        lora_checkpoint=args.lora_checkpoint,
+        preset_lora_path=args.preset_lora_path,
+        preset_lora_model=args.preset_lora_model,
+        use_gradient_checkpointing=args.use_gradient_checkpointing,
+        use_gradient_checkpointing_offload=args.use_gradient_checkpointing_offload,
+        extra_inputs=args.extra_inputs,
+        fp8_models=args.fp8_models,
+        offload_models=args.offload_models,
+        resume_from_checkpoint=args.resume_from_checkpoint,
+        remove_prefix_in_ckpt=args.remove_prefix_in_ckpt,
+        task=args.task,
+        device="cpu"
+        if (args.initialize_model_on_cpu or args.enable_model_cpu_offload)
+        else accelerator.device,
+        max_timestep_boundary=args.max_timestep_boundary,
+        min_timestep_boundary=args.min_timestep_boundary,
+    )
+
+    # --- Inject VLM conditioning ---
+    pipe = model.pipe
+    dev, dt = accelerator.device, pipe.torch_dtype
+    sample = torch.load(
+        os.path.join(vlm_base, _read_first_vlm_feature(args.dataset_metadata_path)),
+        map_location="cpu", weights_only=False,
+    )
+    n_tap, _, d_vlm = sample["hidden"].shape
+    connector = VLMWanConnector(
+        d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=pipe.dit.dim, num_latents=args.vlm_num_latents
+    ).to(dev, dt)
+    inject = (
+        [int(x) for x in args.vlm_inject_layers.split(",")]
+        if args.vlm_inject_layers
+        else default_inject_layers(len(pipe.dit.blocks))
+    )
+    patch_wan_pipeline(pipe, connector, inject_layers=inject)
+    for i in pipe.vlm_inject_layers:  # newly-added branch params start on CPU/fp32
+        pipe.dit.blocks[i].cross_attn.to(dev, dt)
+
+    if args.vlm_train_mode == "bridge":
+        set_vlm_conditioning_trainable(model)  # freeze DiT; train connector + branches only
+    else:
+        for p in connector.parameters():  # DiT already trainable (trainable_models=dit)
+            p.requires_grad_(True)
+
+    # The runner builds the optimizer from model.trainable_modules() and ModelLogger
+    # saves from model.export_trainable_state_dict(); make BOTH live requires_grad
+    # scans so the connector (registered after DiffSynth's trainable-tracking) and the
+    # new branch params are optimized AND checkpointed. Keep full key names so the
+    # eval loader can rebuild the patched structure.
+    model.trainable_modules = lambda: [p for p in model.parameters() if p.requires_grad]
+
+    def export_trainable_state_dict(state_dict, remove_prefix=None):
+        want = {n for n, p in model.named_parameters() if p.requires_grad}
+        out = {k: v for k, v in state_dict.items() if k in want}
+        if remove_prefix:
+            out = {
+                (k[len(remove_prefix):] if k.startswith(remove_prefix) else k): v
+                for k, v in out.items()
+            }
+        return out
+
+    model.export_trainable_state_dict = export_trainable_state_dict
+
+    n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    if accelerator.is_main_process:
+        logger.info(
+            "VLM-cond ready: mode=%s inject=%s d_vlm=%d n_tap=%d N=%d dit.dim=%d blocks=%d | "
+            "trainable=%.1fM",
+            args.vlm_train_mode, inject, d_vlm, n_tap, args.vlm_num_latents,
+            pipe.dit.dim, len(pipe.dit.blocks), n_train / 1e6,
+        )
+
+    # --- Logger + launch (the clean-resume-patched runner) ---
+    model_logger = ds_train.ModelLogger(
+        args.output_path,
+        remove_prefix_in_ckpt=args.remove_prefix_in_ckpt,
+        enable_tensorboard_log=args.enable_tensorboard_log,
+        enable_swanlab_log=args.enable_swanlab_log,
+        swanlab_project=args.swanlab_project,
+        enable_wandb_log=args.enable_wandb_log,
+        wandb_project=args.wandb_project,
+    )
+    ds_train.launch_training_task(accelerator, dataset, model, model_logger, args=args)
+
+
+if __name__ == "__main__":
+    main()

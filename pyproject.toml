@@ -20,6 +20,15 @@ dev = [
     "pytest>=8.0.0",
     "pytest-cov>=5.0.0",
 ]
+# VLM feature extraction (scripts/data/extract_vlm_features.py). Installed on the
+# extraction pod, NOT in the DiffSynth training image. transformers>=4.57.0 is
+# required for Qwen3VLForConditionalGeneration (Qwen3-VL).
+vlm = [
+    "torch>=2.4.0",
+    "transformers>=4.57.0",
+    "accelerate>=0.34.0",
+    "imageio[ffmpeg]>=2.34.0",
+]
 
 [build-system]
 requires = ["hatchling"]

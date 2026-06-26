@@ -1,0 +1,150 @@
+"""VLM→WAN connector (Approach B): frozen-VLM hidden states → DiT cross-attn tokens.
+
+Maps the cached multi-layer VLM features ``[B, L, T, d_vlm]`` written by
+``scripts/data/extract_vlm_features.py`` to a fixed set of ``N`` conditioning
+tokens ``[B, N, d_dit]`` consumed by the WAN DiT's **decoupled cross-attention**
+(the DiT-side injection lives in the DiffSynth integration, not here). The VLM
+and WAN are frozen; **this module is the main trainable component.**
+
+Pipeline (design doc §5.4, with the conditioning-literature priors):
+
+    per-layer Linear(d_vlm → d_dit)          # calibrate each tapped depth separately
+      + layer-embedding + region-embedding   # depth & modality cues (ThinkJEPA two-stream)
+      → RMSNorm rescue (Sana: var≈1)         # tame LLM-activation variance → no NaN loss
+      → Perceiver resampler (N learned latents, cross+self attention)
+      → [B, N, d_dit]
+
+It is shared across all injected DiT blocks (IP-Adapter pattern: compute the
+``N`` tokens once; each block keeps its own small k/v projection + zero-init
+gate). Defaults match Qwen3-VL-4B-Thinking (d_vlm 2560, 8 tapped layers) → WAN
+TI2V-5B (d_dit 3072).
+"""
+
+from __future__ import annotations
+
+import torch
+from torch import nn
+
+from think_gen.conditioning import TokenRegion
+
+
+class _ResamplerBlock(nn.Module):
+    """One Perceiver block: latents cross-attend to context, then self-attend, then FFN."""
+
+    def __init__(self, dim: int, num_heads: int, ffn_mult: int) -> None:
+        super().__init__()
+        self.norm_lat = nn.LayerNorm(dim)
+        self.norm_ctx = nn.LayerNorm(dim)
+        self.cross_attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
+        self.norm_self = nn.LayerNorm(dim)
+        self.self_attn = nn.MultiheadAttention(dim, num_heads, batch_first=True)
+        self.norm_ff = nn.LayerNorm(dim)
+        self.ff = nn.Sequential(
+            nn.Linear(dim, dim * ffn_mult), nn.GELU(), nn.Linear(dim * ffn_mult, dim)
+        )
+
+    def forward(
+        self, latents: torch.Tensor, context: torch.Tensor, key_padding_mask: torch.Tensor | None
+    ) -> torch.Tensor:
+        q = self.norm_lat(latents)
+        kv = self.norm_ctx(context)
+        latents = latents + self.cross_attn(
+            q, kv, kv, key_padding_mask=key_padding_mask, need_weights=False
+        )[0]
+        s = self.norm_self(latents)
+        latents = latents + self.self_attn(s, s, s, need_weights=False)[0]
+        latents = latents + self.ff(self.norm_ff(latents))
+        return latents
+
+
+class VLMWanConnector(nn.Module):
+    """Frozen-VLM multi-layer features → ``N`` DiT-space conditioning tokens.
+
+    Args:
+        d_vlm: VLM hidden size (Qwen3-VL-4B = 2560).
+        n_tap_layers: number of tapped layers ``L`` (= ``len(TapConfig.tap_layers)``).
+        d_dit: WAN DiT hidden size (TI2V-5B = 3072).
+        num_latents: output token budget ``N`` (ablate 64/128/256).
+        depth: Perceiver-resampler blocks.
+        num_heads: attention heads (must divide ``d_dit``).
+        ffn_mult: FFN expansion in each resampler block.
+        num_regions: distinct :class:`TokenRegion` codes (image/instruction/think/other).
+    """
+
+    def __init__(
+        self,
+        d_vlm: int = 2560,
+        n_tap_layers: int = 8,
+        d_dit: int = 3072,
+        num_latents: int = 128,
+        depth: int = 2,
+        num_heads: int = 8,
+        ffn_mult: int = 4,
+        num_regions: int = len(TokenRegion),
+    ) -> None:
+        super().__init__()
+        if d_dit % num_heads != 0:
+            raise ValueError(f"d_dit={d_dit} must be divisible by num_heads={num_heads}")
+        self.d_vlm = d_vlm
+        self.n_tap_layers = n_tap_layers
+        self.d_dit = d_dit
+        self.num_latents = num_latents
+
+        # Per-layer projection d_vlm→d_dit, applied as a grouped matmul over L.
+        self.proj_w = nn.Parameter(torch.empty(n_tap_layers, d_vlm, d_dit))
+        self.proj_b = nn.Parameter(torch.zeros(n_tap_layers, d_dit))
+        nn.init.normal_(self.proj_w, std=d_vlm**-0.5)
+
+        # Depth + modality cues, added before normalization (init small so they
+        # start as a gentle bias, not a dominant signal).
+        self.layer_emb = nn.Parameter(torch.randn(n_tap_layers, d_dit) * 0.02)
+        self.region_emb = nn.Embedding(num_regions, d_dit)
+        nn.init.normal_(self.region_emb.weight, std=0.02)
+
+        # Sana rescue: RMSNorm to unit variance tames the large decoder-LLM
+        # activations that otherwise overflow the cross-attention softmax.
+        self.in_norm = nn.RMSNorm(d_dit)
+
+        self.latents = nn.Parameter(torch.randn(num_latents, d_dit) * 0.02)
+        self.blocks = nn.ModuleList(
+            _ResamplerBlock(d_dit, num_heads, ffn_mult) for _ in range(depth)
+        )
+        self.out_norm = nn.LayerNorm(d_dit)
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        token_region: torch.Tensor,
+        token_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Map cached VLM features to conditioning tokens.
+
+        Args:
+            hidden: ``[B, L, T, d_vlm]`` tapped hidden states (L == ``n_tap_layers``).
+            token_region: ``[B, T]`` integer :class:`TokenRegion` codes per position.
+            token_mask: optional ``[B, T]`` bool, ``True`` = valid (for padded
+                batches). With DiffSynth's per-GPU batch of 1 this is unneeded.
+
+        Returns:
+            ``[B, num_latents, d_dit]`` conditioning tokens.
+        """
+        b, layers, t, _ = hidden.shape
+        if layers != self.n_tap_layers:
+            raise ValueError(f"expected L={self.n_tap_layers} tapped layers, got {layers}")
+
+        x = torch.einsum("bltv,lvd->bltd", hidden, self.proj_w) + self.proj_b[None, :, None, :]
+        x = x + self.layer_emb[None, :, None, :]
+        x = x + self.region_emb(token_region.long())[:, None, :, :]  # [B,1,T,d] broadcast over L
+        x = self.in_norm(x)
+
+        context = x.reshape(b, layers * t, self.d_dit)
+        key_padding_mask = None
+        if token_mask is not None:
+            # MultiheadAttention masks where True; invalid positions, repeated per layer.
+            invalid = ~token_mask.bool()
+            key_padding_mask = invalid[:, None, :].expand(b, layers, t).reshape(b, layers * t)
+
+        latents = self.latents.unsqueeze(0).expand(b, -1, -1).contiguous()
+        for block in self.blocks:
+            latents = block(latents, context, key_padding_mask)
+        return self.out_norm(latents)

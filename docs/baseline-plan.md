@@ -5,7 +5,8 @@
 data → train → eval pipeline works end-to-end.
 
 **Setup:** DiffSynth-Studio, full FT of the `dit` (DeepSpeed ZeRO-3, 4×A100-80GB
-for training; `priorityClassName: opportunistic`). Conditioning = image+text →
+for training; **priority 0 / no `priorityClassName`** — the `a100-limit` quota gives
+priority-0 pods ≤8 A100 and is far less preemptible than opportunistic). Conditioning = image+text →
 video — `--extra_inputs input_image` auto-derives the conditioning image from
 the **video's first frame**, so the metadata is just `video,prompt`.
 **Metric = VBVR-Bench `mean_score`** (In-Domain / Out-of-Domain / Overall) via
@@ -21,7 +22,7 @@ VBVR-EvalKit. Reference comparator: VBVR-Wan2.2 (A14B) = 0.685.
 
 ### Phase 0 — Infra ✅
 PVC `think-gen-outputs-pvc` (**5 TB** rook-cephfs) bound; helper pod + A100 +
-opportunistic scheduling validated.
+priority-0 scheduling validated (no `priorityClassName`; ≤8 A100 via `a100-limit`).
 
 ### Phase 1 — Smoke train ✅
 `job-wan-1p3b-smoke.yaml` (Wan2.1-T2V-1.3B full-FT, DiffSynth example data,
