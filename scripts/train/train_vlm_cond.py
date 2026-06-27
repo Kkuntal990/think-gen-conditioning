@@ -28,6 +28,9 @@ Trainable surface:
   baseline except for the conditioning → clean A/B.
 * ``--vlm_train_mode bridge``: freeze the DiT, train only connector + branches
   (cheap ablation: "can a frozen WAN be steered by VLM features?").
+* ``--vlm_train_mode lora``: LoRA adapters on the DiT (passed via ``--lora_base_model
+  dit --lora_target_modules q,k,v,o,ffn.0,ffn.2 --lora_rank N``; base frozen) PLUS the
+  connector + gated branches. Matched to the LoRA baseline (0.5704) + conditioning.
 
 Checkpoints keep FULL key names (no ``--remove_prefix_in_ckpt``) because the
 patch renames the injected blocks' cross-attn to ``cross_attn.orig.*`` and adds
@@ -112,9 +115,11 @@ def main() -> None:
     parser.add_argument("--vlm_inject_layers", default="",
                         help="Comma block indices; default first ~1/3.")
     parser.add_argument(
-        "--vlm_train_mode", choices=["full", "bridge"], default="full",
-        help="full = DiT + connector + branches (matched to baseline + conditioning); "
-             "bridge = freeze DiT, train only connector + branches.",
+        "--vlm_train_mode", choices=["full", "bridge", "lora"], default="full",
+        help="full = DiT + connector + branches (matched to full-FT baseline); "
+             "bridge = freeze DiT, train only connector + branches; "
+             "lora = LoRA adapters on the DiT (via --lora_*) + connector + branches "
+             "(matched to the LoRA baseline).",
     )
     args = parser.parse_args()
     if args.task not in ("sft", "sft:train"):
@@ -220,7 +225,20 @@ def main() -> None:
 
     if args.vlm_train_mode == "bridge":
         set_vlm_conditioning_trainable(model)  # freeze DiT; train connector + branches only
-    else:
+    elif args.vlm_train_mode == "lora":
+        # WanTrainingModule already applied LoRA (DiT base frozen, adapters trainable).
+        # The connector + gated branches were added AFTER and default to requires_grad
+        # =True; set them explicitly. Do NOT touch cross_attn.orig.* — that keeps the
+        # LoRA adapters trainable and the base frozen, exactly as WanTrainingModule left it.
+        for p in connector.parameters():
+            p.requires_grad_(True)
+        for i in pipe.vlm_inject_layers:
+            br = pipe.dit.blocks[i].cross_attn
+            for m in (br.k_vlm, br.v_vlm, br.norm_k_vlm):
+                for p in m.parameters():
+                    p.requires_grad_(True)
+            br.gate.requires_grad_(True)
+    else:  # full
         for p in connector.parameters():  # DiT already trainable (trainable_models=dit)
             p.requires_grad_(True)
 

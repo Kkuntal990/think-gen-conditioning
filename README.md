@@ -12,8 +12,10 @@ arXiv:2602.20159).
 > training set — a **two-stage v2 cache** per clip (prefill view: image+instruction
 > +first-16 think; post-gen view: last-768 think; 8-layer tap *including* the final
 > layer; `</think>` forced at a 512 thinking-budget via vLLM). The connector + WAN
-> patch now read the v2 cache (stage-aware, prefill-dominant). **Next:** conditioned
-> SFT vs the matched no-VLM baseline below, then VBVR-Bench. See
+> patch now read the v2 cache (stage-aware, prefill-dominant). **Next (in progress):**
+> conditioned SFT — **LoRA** (rank 32, lr 1e-4) on the DiT + trained connector +
+> gated cross-attn branches (~670M trainable), 384²/209, prefill+postgen, matched to
+> the **0.5704 LoRA baseline** except for the conditioning; then VBVR-Bench. See
 > [`experiments.md`](experiments.md) and
 > [`docs/vlm-wan-conditioning-plan.md`](docs/vlm-wan-conditioning-plan.md).
 >

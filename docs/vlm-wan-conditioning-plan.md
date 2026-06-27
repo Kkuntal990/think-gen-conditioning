@@ -11,15 +11,18 @@ the four agent briefs summarized in this doc + [`vbvr-and-thinkjepa.md`](vbvr-an
 [`wan-stack-research.md`](wan-stack-research.md), [`video-reasoning-benchmarks.md`](video-reasoning-benchmarks.md).
 
 > **Implementation update (2026-06-27)** — built end-to-end through the data stage
-> (run log: [`../experiments.md`](../experiments.md)). Three deliberate deviations
+> (run log: [`../experiments.md`](../experiments.md)). Four deliberate deviations
 > from the plan below: (1) the frozen VLM is **Qwen3-VL-8B-Thinking** (d_vlm 4096),
 > not 4B — a stronger reasoner; (2) the tap is **`multi_with_final`** (the final
 > layer IS included, per owner request) rather than `multi_no_final`; (3) features
 > are cached as a **two-stage v2 layout** — a prefill view (image+instruction+first-16
 > think) and a post-gen window (last-768 think), tagged by a `stage_mask`, with
-> `</think>` forced at a 512 thinking-budget via vLLM. The connector adds a learned
-> stage embedding to read v2. Everything else (frozen VLM + trained connector, gated
-> decoupled cross-attn, multi-layer features, SFT→RL) matches the plan.
+> `</think>` forced at a 512 thinking-budget via vLLM; (4) the conditioned run uses
+> **LoRA** (rank 32 on the DiT q,k,v,o,ffn.0,ffn.2 @ lr 1e-4) + trained connector +
+> gated branches (~670M trainable) — matched to the **0.5704 LoRA baseline** — rather
+> than full fine-tuning. The connector adds a learned stage embedding to read v2.
+> Everything else (frozen VLM + trained connector, gated decoupled cross-attn,
+> multi-layer features, SFT→RL) matches the plan.
 
 ---
 

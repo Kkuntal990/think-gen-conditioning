@@ -17,7 +17,8 @@
 # Usage:
 #   scripts/train/launch_vlm_cond.sh --mode smoke [opts]
 #   scripts/train/launch_vlm_cond.sh --mode full  [opts]
-#     --train-mode full|bridge   trainable surface (default full = DiT+connector)
+#     --train-mode full|bridge|lora  trainable surface (default full; lora = rank-32
+#                                DiT adapter @ lr 1e-4 + connector + branches)
 #     --gpus N                   override A100 count
 #     --num-latents N            connector output tokens (default 128)
 #     --frames N                 num_frames cap override
@@ -33,7 +34,9 @@ TRAIN_MODE="full"
 GPUS="" NUM_LATENTS="128" FRAMES="" LIMIT="" SAVE_STEPS=""
 STAGE=1
 DRY=""
-STAGER="vlmcond-stager"
+STAGER="think-gen-jupyter"   # persistent helper pod (mounts /outputs); the old vlmcond-stager is gone
+LORA_RANK="32"
+LORA_TARGET_MODULES="q,k,v,o,ffn.0,ffn.2"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,19 +54,28 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Trainable surface + matched LR per mode. LoRA baseline uses lr 1e-4 (10x full-FT's
+# 1e-5); the TAG keeps lora/full/bridge runs in separate job + output names.
+case "$TRAIN_MODE" in
+  full)   TRAINABLE_ARGS="--trainable_models dit"; LR="1e-5"; TAG="full" ;;
+  bridge) TRAINABLE_ARGS="--trainable_models dit"; LR="1e-5"; TAG="bridge" ;;
+  lora)   TRAINABLE_ARGS="--lora_base_model dit --lora_target_modules ${LORA_TARGET_MODULES} --lora_rank ${LORA_RANK}"; LR="1e-4"; TAG="lora" ;;
+  *) echo "ERROR: --train-mode must be full|bridge|lora" >&2; exit 2 ;;
+esac
+
 case "$MODE" in
   smoke)
-    JOB_NAME="wan-ti2v-5b-vlm-cond-smoke"
+    JOB_NAME="wan-ti2v-5b-vlm-cond-${TAG}-smoke"
     : "${GPUS:=2}"; : "${FRAMES:=41}"; : "${LIMIT:=8}"; : "${SAVE_STEPS:=50}"
     VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm_smoke.csv"
-    OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-smoke"
+    OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-${TAG}-smoke"
     PRIORITY=""   # priority 0 (less preemptible); <=8 A100 via a100-limit quota, matches main jobs
     ;;
   full)
-    JOB_NAME="wan-ti2v-5b-vlm-cond"
-    : "${GPUS:=4}"; : "${FRAMES:=209}"; : "${LIMIT:=0}"; : "${SAVE_STEPS:=2000}"
+    JOB_NAME="wan-ti2v-5b-vlm-cond-${TAG}"
+    : "${GPUS:=4}"; : "${FRAMES:=209}"; : "${LIMIT:=0}"; : "${SAVE_STEPS:=4000}"
     VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm.csv"
-    OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond"
+    OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-${TAG}"
     PRIORITY=""   # priority 0 (less preemptible), matched to baseline; <=8 A100 cap
     ;;
   *) echo "ERROR: --mode must be smoke or full" >&2; exit 2 ;;
@@ -80,7 +92,7 @@ if [ "$STAGE" = 1 ]; then
   echo "staged."
 fi
 
-echo "=== apply $JOB_NAME: mode=$MODE train-mode=$TRAIN_MODE gpus=$GPUS frames=$FRAMES limit=$LIMIT N=$NUM_LATENTS ==="
+echo "=== apply $JOB_NAME: mode=$MODE train-mode=$TRAIN_MODE lr=$LR gpus=$GPUS frames=$FRAMES limit=$LIMIT N=$NUM_LATENTS save_steps=$SAVE_STEPS ==="
 sed -e "s|@@JOB_NAME@@|$JOB_NAME|g" \
     -e "s|@@PRIORITY@@|$PRIORITY|g" \
     -e "s|@@NUM_GPUS@@|$GPUS|g" \
@@ -91,6 +103,8 @@ sed -e "s|@@JOB_NAME@@|$JOB_NAME|g" \
     -e "s|@@VLM_NUM_LATENTS@@|$NUM_LATENTS|g" \
     -e "s|@@VLM_METADATA_PATH@@|$VLM_METADATA_PATH|g" \
     -e "s|@@OUTPUT_PATH@@|$OUTPUT_PATH|g" \
+    -e "s|@@TRAINABLE_ARGS@@|$TRAINABLE_ARGS|g" \
+    -e "s|@@LEARNING_RATE@@|$LR|g" \
     "$ROOT/k8s/job-wan-ti2v-5b-vlm-cond.yaml" \
   | kubectl apply -n "$NS" $DRY -f -
 

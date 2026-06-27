@@ -122,7 +122,7 @@ spec:
             --tokenizer_path "${TOKENIZER_PATH}" \
             --learning_rate ${LEARNING_RATE} --num_epochs ${NUM_EPOCHS} \
             --save_steps ${SAVE_STEPS} \
-            --trainable_models "dit" \
+            ${TRAINABLE_ARGS} \
             --vlm_train_mode ${VLM_TRAIN_MODE} \
             --vlm_num_latents ${VLM_NUM_LATENTS} \
             --find_unused_parameters \
@@ -148,6 +148,10 @@ spec:
           value: "@@META_LIMIT@@"
         - name: VLM_TRAIN_MODE
           value: "@@VLM_TRAIN_MODE@@"
+        # Trainable surface: "--trainable_models dit" (full/bridge) OR the LoRA flags
+        # "--lora_base_model dit --lora_target_modules ... --lora_rank N" (lora mode).
+        - name: TRAINABLE_ARGS
+          value: "@@TRAINABLE_ARGS@@"
         - name: VLM_NUM_LATENTS
           value: "@@VLM_NUM_LATENTS@@"
         - name: HEIGHT
@@ -165,7 +169,7 @@ spec:
         - name: NUM_EPOCHS
           value: "1"
         - name: LEARNING_RATE
-          value: "1e-5"
+          value: "@@LEARNING_RATE@@"
         - name: SAVE_STEPS
           value: "@@SAVE_STEPS@@"
         - name: KEEP_CKPTS
