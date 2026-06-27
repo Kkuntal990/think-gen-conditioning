@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import functools
 import logging
 import os
 import sys
@@ -79,6 +80,25 @@ def _read_first_vlm_feature(metadata_path: str) -> str:
             "(build it with scripts/data/build_vlm_metadata.py)"
         )
     return row["vlm_feature"]
+
+
+def _load_vlm_feature(rel: str, vlm_base: str) -> dict:
+    """Load one cached ``.pt`` for DiffSynth's ``special_operator_map``.
+
+    MUST be a module-level function (bound to ``vlm_base`` via ``functools.partial``),
+    not a local closure: the clean-resume patch runs the DataLoader with
+    ``multiprocessing_context="spawn"``, which pickles the operator to ship it to
+    workers — a local closure raises ``Can't pickle local object``. Passes the v2
+    ``stage_mask`` through when present (a ``None`` would break DiffSynth's
+    tensor-to-device pass over the feature dict; v1 caches omit it).
+    """
+    import torch
+
+    rec = torch.load(os.path.join(vlm_base, rel), map_location="cpu", weights_only=False)
+    feat = {"hidden": rec["hidden"], "token_region": rec["token_region"]}
+    if rec.get("stage_mask") is not None:
+        feat["stage_mask"] = rec["stage_mask"]
+    return feat
 
 
 def main() -> None:
@@ -139,18 +159,10 @@ def main() -> None:
 
     # --- Dataset: stock video operator + our vlm_feature .pt loader ---
     # Only vlm_feature needs a special operator; our VBVR metadata has no
-    # animate_face_video/input_audio columns, so the stock entries are moot.
-    def load_vlm_feature(rel: str) -> dict:
-        rec = torch.load(os.path.join(vlm_base, rel), map_location="cpu", weights_only=False)
-        feat = {"hidden": rec["hidden"], "token_region": rec["token_region"]}
-        # v2 two-stage cache: pass the stage bitmask through to the connector. Only
-        # include it when present — a None would break DiffSynth's tensor-to-device
-        # pass over the feature dict; v1 caches simply omit it (connector adds no
-        # stage cue then).
-        if rec.get("stage_mask") is not None:
-            feat["stage_mask"] = rec["stage_mask"]
-        return feat
-
+    # animate_face_video/input_audio columns, so the stock entries are moot. The
+    # loader is the module-level _load_vlm_feature bound via functools.partial (NOT a
+    # local closure) so it pickles for the DataLoader's spawn workers (clean-resume
+    # sets multiprocessing_context="spawn").
     dataset = ds_train.UnifiedDataset(
         base_path=args.dataset_base_path,
         metadata_path=args.dataset_metadata_path,
@@ -167,7 +179,7 @@ def main() -> None:
             time_division_factor=4 if not args.framewise_decoding else 1,
             time_division_remainder=1 if not args.framewise_decoding else 0,
         ),
-        special_operator_map={"vlm_feature": load_vlm_feature},
+        special_operator_map={"vlm_feature": functools.partial(_load_vlm_feature, vlm_base=vlm_base)},
     )
 
     # --- Model: identical WanTrainingModule construction ---
