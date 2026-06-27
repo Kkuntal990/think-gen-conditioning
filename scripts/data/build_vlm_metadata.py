@@ -10,13 +10,13 @@ clips — coverage is logged so any gap vs the baseline's 100k is explicit.
 
 ``vlm_feature`` is relative to ``--vlm_base`` (cephfs ``/outputs/vbvr``), NOT to
 the training ``--dataset_base_path`` (which for the real run is node-local
-``/localdata/vbvr`` holding only the videos — the 5.6 TB cache set stays on
+``/localdata/vbvr`` holding only the videos — the ~12.7 TB v2 cache set stays on
 cephfs and is read from there).
 
 Run on the helper pod (needs the PVC mounted to stat the caches):
     PYTHONPATH=/outputs/think-gen-vlmcond-src/src python build_vlm_metadata.py \\
         --base_metadata /outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv \\
-        --cache_root /outputs/vbvr/vlm_cache/qwen3vl4b-planning \\
+        --cache_root /outputs/vbvr/vlm_cache/qwen3vl8b-planning-100k \\
         --vlm_base /outputs/vbvr \\
         --out /outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm.csv
 """
@@ -39,7 +39,7 @@ logger = logging.getLogger(__name__)
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base_metadata", default="/outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv")
-    p.add_argument("--cache_root", default="/outputs/vbvr/vlm_cache/qwen3vl4b-planning")
+    p.add_argument("--cache_root", default="/outputs/vbvr/vlm_cache/qwen3vl8b-planning-100k")
     p.add_argument("--vlm_base", default="/outputs/vbvr",
                    help="vlm_feature is written relative to this (where caches live).")
     p.add_argument("--out", default="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm.csv")

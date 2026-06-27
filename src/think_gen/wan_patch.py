@@ -115,13 +115,14 @@ class VLMConditioner(nn.Module):
         self,
         hidden: torch.Tensor | None,
         token_region: torch.Tensor | None,
+        stage_mask: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Run the connector and stash tokens on every injected branch (or clear with ``None``).
 
         Accepts un-batched cache tensors (``hidden`` ``[L,T,d]``, ``token_region``
-        ``[T]``) — DiffSynth's collate yields a single sample with no batch dim —
-        and adds the batch dim here.
+        ``[T]``, optional v2 ``stage_mask`` ``[T]``) — DiffSynth's collate yields a
+        single sample with no batch dim — and adds the batch dim here.
         """
         if hidden is None or token_region is None:
             tokens = None
@@ -130,9 +131,11 @@ class VLMConditioner(nn.Module):
                 hidden = hidden.unsqueeze(0)
             if token_region.dim() == 1:
                 token_region = token_region.unsqueeze(0)
+            if stage_mask is not None and stage_mask.dim() == 1:
+                stage_mask = stage_mask.unsqueeze(0)
             if token_mask is not None and token_mask.dim() == 1:
                 token_mask = token_mask.unsqueeze(0)
-            tokens = self.connector(hidden, token_region, token_mask)
+            tokens = self.connector(hidden, token_region, stage_mask, token_mask)
         for branch in self.branches:
             branch.vlm_tokens = tokens
         return tokens
@@ -182,7 +185,10 @@ def patch_wan_pipeline(
         feat = kwargs.pop(feature_key, None)
         if isinstance(feat, dict):
             conditioner.set_features(
-                feat.get("hidden"), feat.get("token_region"), feat.get("token_mask")
+                feat.get("hidden"),
+                feat.get("token_region"),
+                stage_mask=feat.get("stage_mask"),  # v2 two-stage cache; None for v1
+                token_mask=feat.get("token_mask"),
             )
         else:
             conditioner.set_features(None, None)  # overwrite (never clear in finally)
@@ -219,6 +225,7 @@ def prime_inference_features(
     pipe: Any,
     hidden: torch.Tensor | None,
     token_region: torch.Tensor | None,
+    stage_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Stash one clip's VLM conditioning for INFERENCE (eval-in-the-loop).
 
@@ -231,7 +238,8 @@ def prime_inference_features(
        steps (the wrapper would overwrite it with ``None``).
 
     Call once per clip before ``pipe(...)``. The cached ``hidden``/``token_region``
-    (un-batched, on any device) are moved to the connector's device/dtype here.
+    (and optional v2 ``stage_mask``; un-batched, on any device) are moved to the
+    connector's device/dtype here.
 
     Returns:
         The ``[1, N, d_dit]`` conditioning tokens (or ``None`` if features absent).
@@ -240,7 +248,8 @@ def prime_inference_features(
     param = next(conditioner.connector.parameters())
     h = hidden.to(param.device, param.dtype) if hidden is not None else None
     r = token_region.to(param.device) if token_region is not None else None
-    tokens = conditioner.set_features(h, r)
+    s = stage_mask.to(param.device) if stage_mask is not None else None
+    tokens = conditioner.set_features(h, r, stage_mask=s)
     if hasattr(pipe, "_orig_model_fn"):
         pipe.model_fn = pipe._orig_model_fn
     return tokens

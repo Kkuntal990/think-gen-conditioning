@@ -68,10 +68,15 @@ from extract_vlm_features import (  # noqa: E402
     load_models,
     pool_features,
     select_rows,
+    select_two_stage,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
+
+# Qwen's official "thinking budget" bridge: forced (before </think>) when the token
+# budget is hit, so the model transitions into a coherent answer instead of a bare cut.
+_QWEN_BRIDGE = "I have to give the solution based on the thinking directly now.</think>"
 
 
 def parse_args() -> argparse.Namespace:
@@ -92,7 +97,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-shards", type=int, default=1)
     p.add_argument("--overwrite", action="store_true")
     # model / prompt / tap (MUST match the HF extractor for cache parity)
-    p.add_argument("--model-id", default="Qwen/Qwen3-VL-4B-Thinking")
+    p.add_argument("--model-id", default="Qwen/Qwen3-VL-8B-Thinking")
     p.add_argument("--prompt-variant", default="planning",
                    choices=[v.value for v in PromptVariant])
     p.add_argument("--tap-policy", default="multi_no_final",
@@ -100,6 +105,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--tap-count", type=int, default=8)
     p.add_argument("--pool", default="none", choices=["none", "region_mean"])
     p.add_argument("--max-think-tokens", type=int, default=768)
+    # two-stage cache (prefill stub + post-gen window) — see select_two_stage
+    p.add_argument("--two-stage", action="store_true",
+                   help="Cache TWO stages from one forward (prefill img+instr+first-K think; "
+                        "post-gen img+instr+last-M think) via a stage_mask.")
+    p.add_argument("--prefill-tokens", type=int, default=16)
+    p.add_argument("--postgen-tokens", type=int, default=768)
     p.add_argument("--dtype", default="bfloat16", choices=list(_DTYPES))
     # generation (matched to the HF extractor defaults)
     p.add_argument("--max-new-tokens", type=int, default=1024)
@@ -118,7 +129,94 @@ def parse_args() -> argparse.Namespace:
                    help="prompt(~1237) + max_new_tokens(1024) headroom.")
     p.add_argument("--vllm-max-num-seqs", type=int, default=64,
                    help="vLLM concurrent sequences (continuous batching width).")
+    # reasoning length control (vLLM thinking_token_budget; 0 = off / unbounded)
+    p.add_argument("--thinking-budget", type=int, default=0,
+                   help=">0 forces </think> after N tokens inside <think> via vLLM's "
+                        "ReasoningBudgetLogitsProcessor (needs --reasoning-parser). 0=off.")
+    p.add_argument("--reasoning-parser", default="qwen3",
+                   help="vLLM reasoning parser; required for --thinking-budget to fire.")
+    p.add_argument("--reasoning-end-str", default=_QWEN_BRIDGE,
+                   help="String forced when the budget is hit. Qwen's official bridge phrase "
+                        "(before </think>) keeps the forced answer coherent vs a bare cut.")
     return p.parse_args()
+
+
+def build_llm_and_sampling(args: argparse.Namespace):
+    """Construct the vLLM ``LLM`` + ``SamplingParams``, wiring the thinking budget.
+
+    The budget path (``--thinking-budget > 0``) needs BOTH a reasoning parser on the
+    ``LLM`` and ``thinking_token_budget`` on ``SamplingParams``. vLLM's offline
+    plumbing for this has shifted across releases and been buggy on some builds
+    (the whole point of the smoke), so we try the documented 0.23 shape first and
+    fall back, logging exactly which path took. If the budget is requested but no
+    wiring works, we RAISE — a silent no-op (caches that look bounded but aren't)
+    is the dangerous failure we must avoid.
+    """
+    from vllm import LLM, SamplingParams
+
+    base_llm = dict(
+        model=args.model_id,
+        gpu_memory_utilization=args.vllm_gpu_mem,
+        max_model_len=args.vllm_max_model_len,
+        max_num_seqs=args.vllm_max_num_seqs,
+        limit_mm_per_prompt={"image": 1},
+        dtype=args.dtype,
+        enforce_eager=False,
+        trust_remote_code=True,
+    )
+    base_sampling = dict(
+        temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
+        max_tokens=args.max_new_tokens, seed=args.seed,
+    )
+
+    if args.thinking_budget <= 0:
+        logger.info("Loading vLLM %s (gpu_mem=%.2f, max_len=%d) — NO thinking budget",
+                    args.model_id, args.vllm_gpu_mem, args.vllm_max_model_len)
+        return LLM(**base_llm), SamplingParams(**base_sampling), False
+
+    logger.info("Loading vLLM %s with thinking_budget=%d (parser=%s) ...",
+                args.model_id, args.thinking_budget, args.reasoning_parser)
+
+    # --- wire the reasoning parser onto the LLM (3 known API shapes) ---
+    llm = None
+    last_err: Exception | None = None
+    try:  # vLLM 0.23 documented: reasoning_parser + ReasoningConfig
+        from vllm.config import ReasoningConfig
+        llm = LLM(**base_llm, reasoning_parser=args.reasoning_parser,
+                  reasoning_config=ReasoningConfig(
+                      reasoning_start_str="<think>",
+                      reasoning_end_str=args.reasoning_end_str))
+        logger.info("reasoning wiring: LLM(reasoning_parser=, reasoning_config=ReasoningConfig)")
+    except Exception as e:  # noqa: BLE001
+        last_err = e
+        logger.warning("reasoning_config path failed (%s); trying reasoning_parser only", e)
+        try:
+            llm = LLM(**base_llm, reasoning_parser=args.reasoning_parser)
+            logger.info("reasoning wiring: LLM(reasoning_parser=) only")
+        except Exception as e2:  # noqa: BLE001
+            last_err = e2
+            logger.warning("reasoning_parser kwarg failed (%s); trying enable_reasoning", e2)
+            try:  # older builds
+                llm = LLM(**base_llm, enable_reasoning=True,
+                          reasoning_parser=args.reasoning_parser)
+                logger.info("reasoning wiring: LLM(enable_reasoning=True, reasoning_parser=)")
+            except Exception as e3:  # noqa: BLE001
+                last_err = e3
+    if llm is None:
+        raise RuntimeError(
+            f"--thinking-budget set but no LLM reasoning wiring worked (last: {last_err}). "
+            "Inspect `python -c 'import vllm,inspect; print(inspect.signature(vllm.LLM))'` "
+            "in this build and update build_llm_and_sampling.")
+
+    # --- thinking_token_budget on SamplingParams ---
+    try:
+        sampling = SamplingParams(**base_sampling, thinking_token_budget=args.thinking_budget)
+        logger.info("SamplingParams(thinking_token_budget=%d) accepted", args.thinking_budget)
+    except TypeError as e:
+        raise RuntimeError(
+            f"SamplingParams rejected thinking_token_budget in this vLLM build ({e}). "
+            "Budget would be a silent no-op — aborting. Check the 0.23 API / PR #43402.")
+    return llm, sampling, True
 
 
 def build_prompt_inputs(m: Any, image: Any, prompt_text: str, variant: PromptVariant):
@@ -169,7 +267,12 @@ def reencode_to_record(m: Any, full_ids: Any, prompt_len: int, gen_len: int,
         full_ids.cpu(), prompt_len, image_id=m.image_id, video_id=m.video_id,
         special_ids=m.special_ids,
     )
-    hidden, regions = pool_features(hidden, regions, args.pool, args.max_think_tokens)
+    stage_mask = None
+    if getattr(args, "two_stage", False):
+        hidden, regions, stage_mask = select_two_stage(
+            hidden, regions, args.prefill_tokens, args.postgen_tokens)
+    else:
+        hidden, regions = pool_features(hidden, regions, args.pool, args.max_think_tokens)
 
     # Answer region = tokens after the last </think> (the committed plan); absent
     # => truncated mid-reasoning. Mirrors extract_vlm_features.extract_one.
@@ -193,6 +296,11 @@ def reencode_to_record(m: Any, full_ids: Any, prompt_len: int, gen_len: int,
         "answer_closed": answer_closed,  # False => hit max_new_tokens still reasoning
         "prompt": prompt_text,
     }
+    if stage_mask is not None:
+        record["stage_mask"] = stage_mask  # [T] int8; bit0=prefill view, bit1=postgen view
+        record["two_stage"] = True
+        record["prefill_tokens"] = args.prefill_tokens
+        record["postgen_tokens"] = args.postgen_tokens
     if args.save_think_text:
         tok = m.processor.tokenizer
         record["think_text"] = tok.decode(ids[prompt_len:cut], skip_special_tokens=True)
@@ -205,7 +313,6 @@ def main() -> None:
     from pathlib import Path
 
     import torch
-    from vllm import LLM, SamplingParams
 
     args = parse_args()
     args.parquet = Path(args.parquet) if args.parquet else None
@@ -226,22 +333,7 @@ def main() -> None:
         return
 
     # vLLM FIRST (it profiles free GPU memory at startup), then the HF model.
-    logger.info("Loading vLLM %s (gpu_mem=%.2f, max_len=%d) ...",
-                args.model_id, args.vllm_gpu_mem, args.vllm_max_model_len)
-    llm = LLM(
-        model=args.model_id,
-        gpu_memory_utilization=args.vllm_gpu_mem,
-        max_model_len=args.vllm_max_model_len,
-        max_num_seqs=args.vllm_max_num_seqs,
-        limit_mm_per_prompt={"image": 1},
-        dtype=args.dtype,
-        enforce_eager=False,
-        trust_remote_code=True,
-    )
-    sampling = SamplingParams(
-        temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
-        max_tokens=args.max_new_tokens, seed=args.seed,
-    )
+    llm, sampling, budget_on = build_llm_and_sampling(args)
     m = load_models(args, cfg)  # HF re-encode model + processor + resolved tap layers
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -254,6 +346,8 @@ def main() -> None:
                 args.shard_index, args.num_shards, len(rows), len(todo), args.batch_size)
 
     done = failed = 0
+    n_closed = 0       # generations that emitted </think> (have a committed plan)
+    n_len_trunc = 0    # generations that hit max_tokens (finish_reason == "length")
     logged = False
     t0 = time.time()
     for start in range(0, len(todo), args.batch_size):
@@ -277,12 +371,14 @@ def main() -> None:
         for (row, pid, plen, vis, _), out in zip(prepared, outputs):
             video_rel = str(row[VBVR_VIDEO])
             try:
-                gen_ids = list(out.outputs[0].token_ids)
+                comp = out.outputs[0]
+                gen_ids = list(comp.token_ids)
+                finish_reason = getattr(comp, "finish_reason", None)
                 if not logged:
                     logger.info(
                         "token counts: HF prompt=%d (cache image view), vLLM prompt=%d "
-                        "(its own image proc), gen=%d", plen, len(out.prompt_token_ids or []),
-                        len(gen_ids))
+                        "(its own image proc), gen=%d, finish=%s", plen,
+                        len(out.prompt_token_ids or []), len(gen_ids), finish_reason)
                     logged = True
                 full_ids = torch.tensor(pid + gen_ids, dtype=torch.long, device=m.model.device)
                 with torch.inference_mode():
@@ -290,23 +386,40 @@ def main() -> None:
                         m, full_ids, plen, len(gen_ids), vis, args, str(row[VBVR_PROMPT]))
                 record["config"] = cfg.to_dict()
                 record["video"] = video_rel
+                record["finish_reason"] = finish_reason  # "stop"=natural EOS, "length"=truncated
+                record["thinking_budget"] = args.thinking_budget
                 out_path = cache_path_for(args.out, video_rel)
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = out_path.with_suffix(".pt.tmp")
                 torch.save(record, tmp)
                 tmp.rename(out_path)
                 done += 1
+                if record.get("answer_closed"):
+                    n_closed += 1
+                if finish_reason == "length":
+                    n_len_trunc += 1
             except Exception as exc:  # noqa: BLE001 - one bad clip must not kill the shard
                 failed += 1
                 logger.warning("extract FAILED %s (%s)", video_rel, exc)
 
         rate = done / max(1e-9, time.time() - t0)
-        logger.info("[%d/%d] done=%d fail=%d (%.3f clips/s, %.0f/hr)",
-                    min(start + args.batch_size, len(todo)), len(todo),
-                    done, failed, rate, rate * 3600)
+        # closed% = emitted </think> (committed plan); len-trunc% = hit max_tokens.
+        logger.info("[%d/%d] done=%d fail=%d | closed=%d/%d (%.0f%%) len-trunc=%d (%.0f%%) "
+                    "| %.3f clips/s (%.0f/hr)",
+                    min(start + args.batch_size, len(todo)), len(todo), done, failed,
+                    n_closed, done, 100.0 * n_closed / max(1, done),
+                    n_len_trunc, 100.0 * n_len_trunc / max(1, done), rate, rate * 3600)
 
+    elapsed = time.time() - t0
+    rate = done / max(1e-9, elapsed)
     logger.info("DONE shard %d/%d: extracted=%d failed=%d -> %s",
                 args.shard_index, args.num_shards, done, failed, args.out)
+    logger.info("SUMMARY budget=%d max_new=%d | closed(</think>)=%d/%d (%.1f%%) | "
+                "len-truncated=%d/%d (%.1f%%) | %.3f clips/s | 100k ETA≈%.1f h (this shard's rate)",
+                args.thinking_budget, args.max_new_tokens,
+                n_closed, done, 100.0 * n_closed / max(1, done),
+                n_len_trunc, done, 100.0 * n_len_trunc / max(1, done),
+                rate, (99958 / max(1e-9, rate)) / 3600.0)
 
 
 if __name__ == "__main__":

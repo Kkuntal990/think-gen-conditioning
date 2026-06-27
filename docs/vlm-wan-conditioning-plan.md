@@ -1,6 +1,7 @@
 # Experiment plan — VLM-conditioned WAN for video reasoning (ThinkJEPA → think-gen)
 
-**Status: design / planning (2026-06-16).** This is the first *novel* experiment
+**Status: design (2026-06-16); IMPLEMENTED through feature extraction (2026-06-27).**
+This is the first *novel* experiment
 on top of the measured Wan2.2-TI2V-5B VBVR baseline (Phases 0–5). It adapts
 **ThinkJEPA (arXiv:2603.22281)** — a VLM "thinker" conditioning a latent world
 model — by **replacing the JEPA predictor with the WAN video-generation DiT** as
@@ -8,6 +9,17 @@ the reasoning substrate, so the reasoning is realized in **rule-checkable pixels
 (VBVR-Bench) instead of a latent forecast. Source research for every claim below:
 the four agent briefs summarized in this doc + [`vbvr-and-thinkjepa.md`](vbvr-and-thinkjepa.md),
 [`wan-stack-research.md`](wan-stack-research.md), [`video-reasoning-benchmarks.md`](video-reasoning-benchmarks.md).
+
+> **Implementation update (2026-06-27)** — built end-to-end through the data stage
+> (run log: [`../experiments.md`](../experiments.md)). Three deliberate deviations
+> from the plan below: (1) the frozen VLM is **Qwen3-VL-8B-Thinking** (d_vlm 4096),
+> not 4B — a stronger reasoner; (2) the tap is **`multi_with_final`** (the final
+> layer IS included, per owner request) rather than `multi_no_final`; (3) features
+> are cached as a **two-stage v2 layout** — a prefill view (image+instruction+first-16
+> think) and a post-gen window (last-768 think), tagged by a `stage_mask`, with
+> `</think>` forced at a 512 thinking-budget via vLLM. The connector adds a learned
+> stage embedding to read v2. Everything else (frozen VLM + trained connector, gated
+> decoupled cross-attn, multi-layer features, SFT→RL) matches the plan.
 
 ---
 

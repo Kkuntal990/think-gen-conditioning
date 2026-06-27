@@ -90,16 +90,6 @@ spec:
           mountPath: /outputs
         - name: dev-shm
           mountPath: /dev/shm
-      tolerations:
-      - key: nautilus.io/hardware
-        operator: Equal
-        value: large-gpu
-      - effect: PreferNoSchedule
-        key: nvidia.com/gpu
-        operator: Exists
-      - key: nautilus.io/issue
-        operator: Exists
-        effect: NoSchedule
       volumes:
       - name: outputs
         persistentVolumeClaim:

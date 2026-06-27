@@ -77,5 +77,49 @@ def test_large_vlm_activations_do_not_nan() -> None:
 
 def test_default_dims_match_qwen3vl_to_wan() -> None:
     conn = VLMWanConnector()
-    assert conn.d_vlm == 2560 and conn.d_dit == 3072 and conn.n_tap_layers == 8
-    assert conn.proj_w.shape == (8, 2560, 3072)
+    assert conn.d_vlm == 4096 and conn.d_dit == 3072 and conn.n_tap_layers == 8
+    assert conn.proj_w.shape == (8, 4096, 3072)  # Qwen3-VL-8B (d_vlm 4096) → TI2V-5B
+
+
+# --------------------------------------------------------------------------- #
+# v2 two-stage cache: stage_mask cue
+# --------------------------------------------------------------------------- #
+def _stage(b: int, t: int):
+    # valid stored bitmask values: 1 (prefill-only), 2 (post-gen-only), 3 (shared ctx)
+    return torch.randint(1, 4, (b, t))
+
+
+def test_stage_mask_accepted_and_shape_unchanged() -> None:
+    conn = VLMWanConnector(**TINY)
+    hidden, region = _make(b=2, t=7)
+    out = conn(hidden, region, stage_mask=_stage(2, 7))
+    assert out.shape == (2, TINY["num_latents"], TINY["d_dit"])
+
+
+def test_stage_mask_changes_output_and_distinguishes_views() -> None:
+    conn = VLMWanConnector(**TINY).eval()
+    hidden, region = _make(b=1, t=9)
+    sm_ctx = torch.full((1, 9), 3)  # all shared-context
+    sm_pre = torch.full((1, 9), 1)  # all prefill-only
+    with torch.no_grad():
+        o_none = conn(hidden, region)
+        o_ctx = conn(hidden, region, stage_mask=sm_ctx)
+        o_pre = conn(hidden, region, stage_mask=sm_pre)
+    assert not torch.allclose(o_none, o_ctx)  # adding the stage cue matters
+    assert not torch.allclose(o_ctx, o_pre)  # prefill vs context are distinguished
+
+
+def test_v1_backward_compat_no_stage_mask() -> None:
+    # Without stage_mask the connector must behave exactly as a v1 reader.
+    conn = VLMWanConnector(**TINY).eval()
+    hidden, region = _make(b=1, t=8)
+    with torch.no_grad():
+        assert torch.allclose(conn(hidden, region), conn(hidden, region, stage_mask=None))
+
+
+def test_gradients_flow_to_stage_emb() -> None:
+    conn = VLMWanConnector(**TINY)
+    hidden, region = _make(b=2, t=6)
+    conn(hidden, region, stage_mask=_stage(2, 6)).pow(2).mean().backward()
+    g = conn.stage_emb.weight.grad
+    assert g is not None and torch.isfinite(g).all()

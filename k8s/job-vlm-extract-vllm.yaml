@@ -2,9 +2,8 @@
 # Rendered + applied by scripts/data/launch_vlm_extract_vllm.sh (do NOT kubectl
 # apply directly: the @@TOKEN@@ placeholders must be substituted first).
 #
-# Faster replacement for job-vlm-extract.yaml: ONE vLLM proc/pod (continuous
-# batching saturates the A100) instead of 5 batch-1 HF procs. Runs
-# extract_vlm_features_vllm.py — vLLM generates the reasoning trace, HF re-encodes
+# ONE vLLM proc/pod saturates the A100 with continuous batching (vs batch-1 HF).
+# Runs extract_vlm_features_vllm.py — vLLM generates the reasoning trace, HF re-encodes
 # for the cached hidden states (identical .pt format → resume-safe over the HF
 # caches). @@NUM_PODS@@ pods = @@NUM_PODS@@ shards. Reads source from the PVC
 # (/outputs/think-gen-vlmcond-src) and the training set from @@METADATA@@.
@@ -58,6 +57,10 @@ spec:
           # vLLM (pulls its own torch) + transformers w/ Qwen3-VL + decode deps.
           pip install "vllm==0.23.0" "transformers>=4.57.1" "qwen-vl-utils>=0.0.14" \
             accelerate "imageio[ffmpeg]" pandas pyarrow pillow 2>&1 | tail -4
+          # Stagger cold-starts: 8 pods scanning the HF model dir at once floods the
+          # cephfs MDS (metadata) and wedges mounts. Space the model-load phase out.
+          echo "stagger: sleeping $((POD * 30))s before model-load (anti MDS thundering-herd)"
+          sleep $((POD * 30))
           # Pre-warm the HF cache once (vLLM + HF both read it; warm => fast load).
           python -c "import huggingface_hub as h; h.snapshot_download('@@MODEL_ID@@')" 2>&1 | tail -1
           mkdir -p "@@OUT@@"
@@ -65,10 +68,11 @@ spec:
           PYTHONPATH=$SRC/src python $SRC/scripts/data/extract_vlm_features_vllm.py \
             --metadata-csv "@@METADATA@@" --base-path /outputs/vbvr --out "@@OUT@@" \
             --model-id "@@MODEL_ID@@" \
-            --prompt-variant planning --tap-policy multi_no_final --tap-count 8 \
+            --prompt-variant planning --tap-policy @@TAP_POLICY@@ --tap-count 8 \
             --pool none --max-think-tokens 768 --max-new-tokens @@MAX_NEW_TOKENS@@ --dtype bfloat16 \
+            --thinking-budget @@THINKING_BUDGET@@ --reasoning-parser qwen3 \
             --temperature 0.6 --top-p 0.95 --top-k 20 \
-            --device cuda --require-video-exists --limit @@LIMIT@@ \
+            --device cuda --limit @@LIMIT@@ \
             --batch-size @@BATCH@@ --vllm-gpu-mem @@VLLM_GPU_MEM@@ \
             --vllm-max-model-len @@MAX_MODEL_LEN@@ --vllm-max-num-seqs @@BATCH@@ @@EXTRA_ARGS@@ \
             --num-shards ${NUM_SHARDS} --shard-index ${POD} \
@@ -81,8 +85,11 @@ spec:
               name: hf-token
               key: token
               optional: true
+        # HF cache on NODE-LOCAL disk (not cephfs): the model-load dir-scan is the
+        # cephfs-MDS wedge point — keeping it off cephfs avoids the hang. Each pod
+        # downloads the ~17GB model from HF once (network) into the local emptyDir.
         - name: HF_HOME
-          value: "/outputs/cache/hf"
+          value: "/local-hf"
         - name: VLLM_WORKER_MULTIPROC_METHOD
           value: "spawn"
         - name: PYTHONUNBUFFERED
@@ -92,32 +99,25 @@ spec:
             nvidia.com/@@GPU@@: "1"
             memory: "64Gi"
             cpu: "12"
+            ephemeral-storage: "60Gi"
           requests:
             nvidia.com/@@GPU@@: "1"
             memory: "64Gi"
             cpu: "12"
+            ephemeral-storage: "40Gi"
         volumeMounts:
         - name: outputs
           mountPath: /outputs
+        - name: local-hf
+          mountPath: /local-hf
         - name: dev-shm
           mountPath: /dev/shm
-      tolerations:
-      - key: nautilus.io/reservation   # reserved A100 nodes (matches main jobs)
-        operator: Exists
-        effect: NoSchedule
-      - key: nautilus.io/hardware
-        operator: Equal
-        value: large-gpu
-      - effect: PreferNoSchedule
-        key: nvidia.com/gpu
-        operator: Exists
-      - key: nautilus.io/issue
-        operator: Exists
-        effect: NoSchedule
       volumes:
       - name: outputs
         persistentVolumeClaim:
           claimName: think-gen-outputs-pvc
+      - name: local-hf            # node-local disk for the HF model cache (off cephfs)
+        emptyDir: {}
       - name: dev-shm
         emptyDir:
           medium: Memory

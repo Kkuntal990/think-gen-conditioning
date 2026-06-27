@@ -18,7 +18,7 @@ Success = the flow-matching loss drops AND the zero-init gates move off zero
     PYTHONPATH=/workspace/think-gen/src python scripts/train/overfit_vlm_cond.py \
         --ds-dir /workspace/DiffSynth-Studio \
         --base-path /outputs/vbvr \
-        --cache-dir vlm_cache/smoke-qwen3vl4b-planning \
+        --cache-dir vlm_cache/smoke-qwen3vl8b-planning \
         --model-dir /outputs/models/Wan2.2-TI2V-5B \
         --steps 100 --height 384 --width 384 --num-frames 41
 """
@@ -41,7 +41,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ds-dir", required=True, help="DiffSynth-Studio clone (for train.py).")
     p.add_argument("--base-path", default="/outputs/vbvr", help="VBVR root (paths resolve here).")
-    p.add_argument("--cache-dir", default="vlm_cache/smoke-qwen3vl4b-planning",
+    p.add_argument("--cache-dir", default="vlm_cache/smoke-qwen3vl8b-planning",
                    help="VLM cache dir, relative to --base-path.")
     p.add_argument("--model-dir", default="/outputs/models/Wan2.2-TI2V-5B")
     p.add_argument("--work", default="/workspace/overfit", help="Scratch dir for the metadata csv.")
@@ -136,7 +136,10 @@ def main() -> None:
 
     def load_feat(rel: str):  # keep only the tensors the connector needs
         t = torch.load(os.path.join(args.base_path, rel), map_location="cpu", weights_only=False)
-        return {"hidden": t["hidden"], "token_region": t["token_region"]}
+        feat = {"hidden": t["hidden"], "token_region": t["token_region"]}
+        if t.get("stage_mask") is not None:  # v2 two-stage cache (omit None for v1)
+            feat["stage_mask"] = t["stage_mask"]
+        return feat
 
     from diffsynth.core import UnifiedDataset
 

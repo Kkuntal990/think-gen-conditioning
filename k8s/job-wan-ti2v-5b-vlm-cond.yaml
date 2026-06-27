@@ -14,7 +14,7 @@
 #   * drops --remove_prefix_in_ckpt so the checkpoint keeps full key names
 #     (connector at pipe.vlm_conditioner.*, branches at cross_attn.{orig,k_vlm,…}).
 #
-# The 5.6 TB caches stay on cephfs (/outputs/vbvr) and are read there per step
+# The ~12.7 TB v2 two-stage caches stay on cephfs (/outputs/vbvr) and are read there per step
 # (VLM_CACHE_BASE); only the videos are staged to node-local NVMe. think-gen
 # source is read from the PVC stage (/outputs/think-gen-vlmcond-src).
 apiVersion: batch/v1
@@ -141,7 +141,7 @@ spec:
         - name: VLM_METADATA_PATH
           value: "@@VLM_METADATA_PATH@@"
         - name: VLM_CACHE_ROOT
-          value: "/outputs/vbvr/vlm_cache/qwen3vl4b-planning"
+          value: "/outputs/vbvr/vlm_cache/qwen3vl8b-planning-100k"
         - name: VLM_CACHE_BASE
           value: "/outputs/vbvr"
         - name: META_LIMIT
@@ -214,19 +214,6 @@ spec:
           mountPath: /localdata
         - name: dev-shm
           mountPath: /dev/shm
-      tolerations:
-      - key: nautilus.io/reservation
-        operator: Exists
-        effect: NoSchedule
-      - key: nautilus.io/hardware
-        operator: Equal
-        value: large-gpu
-      - effect: PreferNoSchedule
-        key: nvidia.com/gpu
-        operator: Exists
-      - key: nautilus.io/issue
-        operator: Exists
-        effect: NoSchedule
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:

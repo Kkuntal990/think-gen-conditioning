@@ -8,7 +8,7 @@
 # Usage:
 #   scripts/train/launch_vlm_overfit.sh [opts]
 #     --cache-dir D   VLM cache dir rel. to /outputs/vbvr
-#                     (default vlm_cache/smoke-qwen3vl4b-planning)
+#                     (default vlm_cache/smoke-qwen3vl8b-planning)
 #     --steps N       overfit steps (default 100)
 #     --reuse         skip apply; reuse a running pod (re-stage + re-run)
 #     --run-only      skip apply+stage; just re-run the harness
@@ -16,7 +16,7 @@ set -euo pipefail
 
 NS="svcl-self-improve"
 POD="vlm-overfit"
-CACHE_DIR="vlm_cache/smoke-qwen3vl4b-planning"
+CACHE_DIR="vlm_cache/smoke-qwen3vl8b-planning"
 STEPS="100"
 DO_APPLY=1
 DO_STAGE=1

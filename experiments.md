@@ -18,6 +18,17 @@ YAML, commit). Keep it concise; note only config diffs from the prior run.
 - **Result:** worked / failed + root cause
 -->
 
+## 2026-06-27 — VLM→WAN conditioning: 100k feature extraction (8B, vLLM, v2 two-stage) + connector reader
+
+- **Goal:** extract frozen reasoning features for the whole 100k VBVR train set to condition TI2V-5B (Approach B), then make the connector/dataset/eval read them.
+- **Config:** **Qwen3-VL-8B-Thinking** (d_vlm 4096, 36 layers). vLLM continuous-batching generation + HF `output_hidden_states` re-encode (byte-identical tap). `</think>` forced at **thinking-budget 512** (vLLM `ReasoningConfig`), `max_new_tokens 3072`. Tap **`multi_with_final`** → `[0,5,10,15,21,26,31,36]` (8 layers, final included). **v2 two-stage cache** per clip from ONE causal forward: prefill view (image+instr+first-16 think) + post-gen view (last-768 think), shared context stored once, tagged by an int8 `stage_mask` (bit0 prefill / bit1 postgen / 3 both). **8 shards × 1 A100**, no tolerations (nodeAffinity only), resume-safe by cache existence.
+- **Artifacts:** caches `/outputs/vbvr/vlm_cache/qwen3vl8b-planning-100k/` (`hidden [8,T,4096]` bf16 + `stage_mask`); `scripts/data/extract_vlm_features_vllm.py` + `scripts/data/launch_vlm_extract_vllm.sh` (defaults now reproduce this run); `src/think_gen/{conditioning,connector,wan_patch}.py`; `k8s/job-vlm-extract-vllm.yaml`.
+- **Metrics:** ~99,901 / 99,958 clips cached (~57 hard failures), **100% `</think>` closure**, **~12.3% answer-truncation** (`finish_reason=length`), ~12.3 h wall on 8×A100, ~120–127 MB/clip → ~12.7 TB.
+- **Connector v2 reader:** added a learned **stage embedding** (alongside layer + region embeddings) so the Perceiver weights prefill vs post-gen views (research-backed prefill-dominant); `stage_mask` threaded loader → `model_fn` → `set_features` → connector, and into `prime_inference_features` for eval. Backward-compatible with v1 (stage_mask optional). **46 tests pass.**
+- **Deep research (CoT hidden-state info loss):** for the truncated ~12%, info loss is small/largely redundant with the byte-identical prefill view — re-extraction at a higher cap is a low-priority *optional* improvement, not a necessity (prefill carries 60–76% of the success signal; answer info emerges early + distributed; continued reasoning can overwrite a correct intermediate).
+- **Cleanup:** removed the superseded 4B HF-extraction path (`launch_vlm_extract*.sh`, `job-vlm-extract.yaml`, `pod-vlm-extract-smoke.yaml`); standardized every default on 8B; fixed the conditioned-SFT job + `build_vlm_metadata.py` that still pointed at the deleted 4B cache.
+- **Result:** ✅ extraction complete; connector/eval read v2. **Next:** conditioned SFT vs the matched no-VLM baseline, then VBVR-Bench.
+
 ## 2026-06-20 — Phase 5 COMPLETE: base vs full-FT vs LoRA VBVR-Bench `mean_score` (the baseline result)
 
 - **The measured baseline (milestone hit).** Wan2.2-TI2V-5B on the balanced 100k VBVR, native-res leaderboard protocol, 500 samples (ID 250 / OOD 250):

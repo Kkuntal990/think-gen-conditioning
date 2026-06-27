@@ -60,6 +60,14 @@ def test_multi_no_final_excludes_final_and_spans_ends() -> None:
     assert max(layers) == 27  # never the final output index (28)
 
 
+def test_multi_with_final_includes_final_and_spans_ends() -> None:
+    layers = resolve_tap_layers(36, TapPolicy.MULTI_WITH_FINAL, count=8)
+    assert len(layers) == 8
+    assert layers[0] == 0
+    assert max(layers) == 36  # the final output index IS included (100k-run requirement)
+    assert resolve_tap_layers(36, TapPolicy.MULTI_WITH_FINAL, count=1) == [36]
+
+
 def test_third_to_last_and_final_singletons() -> None:
     assert resolve_tap_layers(28, TapPolicy.THIRD_TO_LAST) == [26]
     assert resolve_tap_layers(28, TapPolicy.FINAL) == [28]

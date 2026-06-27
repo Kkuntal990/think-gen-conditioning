@@ -171,6 +171,22 @@ def test_patch_pipeline_runs_connector_via_model_fn() -> None:
     assert pipe.dit.blocks[0].cross_attn.vlm_tokens is not None
 
 
+def test_model_fn_threads_stage_mask() -> None:
+    # v2 caches add `stage_mask`; model_fn must pass it to the connector so the
+    # conditioning tokens reflect the prefill/post-gen views. v1 (no mask) still runs.
+    pipe = _PipeStub(DIM, num_blocks=3, num_heads=HEADS)
+    patch_wan_pipeline(pipe, _connector(), inject_layers=[0, 1])
+    base = dict(hidden=torch.randn(3, 8, 16), token_region=torch.randint(0, 4, (8,)))
+    x, context = torch.randn(1, 6, DIM), torch.randn(1, 5, DIM)
+    out_v1 = pipe.model_fn(dit=pipe.dit, x=x, context=context, vlm_feature=dict(base))
+    tok_v1 = pipe.dit.blocks[0].cross_attn.vlm_tokens.clone()
+    feat_v2 = dict(base, stage_mask=torch.randint(1, 4, (8,)))
+    out_v2 = pipe.model_fn(dit=pipe.dit, x=x, context=context, vlm_feature=feat_v2)
+    tok_v2 = pipe.dit.blocks[0].cross_attn.vlm_tokens
+    assert out_v1.shape == out_v2.shape == (1, 6, DIM)
+    assert not torch.allclose(tok_v1, tok_v2)  # stage cue changed the conditioning tokens
+
+
 def test_width_mismatch_raises() -> None:
     pipe = _PipeStub(DIM, num_blocks=2, num_heads=HEADS)
     bad = VLMWanConnector(d_vlm=16, n_tap_layers=3, d_dit=DIM + 4, num_heads=HEADS)

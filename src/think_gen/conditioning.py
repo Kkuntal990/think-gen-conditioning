@@ -2,7 +2,7 @@
 
 This module is the single source of truth for the *VLM side* of the experiment:
 
-* the **planning prompt** we feed the frozen VLM (Qwen3-VL-4B-Thinking) given a
+* the **planning prompt** we feed the frozen VLM (Qwen3-VL-8B-Thinking) given a
   VBVR ``first_frame`` + ``prompt``, with ablation variants;
 * the **tap-layer policy** — which decoder layers' hidden states we cache — kept
   as a policy resolved against the model's real ``num_hidden_layers`` at runtime
@@ -144,6 +144,7 @@ class TapPolicy(str, Enum):
     """How to choose which hidden-state layers to cache."""
 
     MULTI_NO_FINAL = "multi_no_final"  # default: N evenly spaced over [0, L-1]
+    MULTI_WITH_FINAL = "multi_with_final"  # N evenly spaced over [0, L] INCL. final L
     THINKJEPA = "thinkjepa"  # N evenly spaced over [0, L-1] incl. ends (their recipe)
     THIRD_TO_LAST = "third_to_last"  # single layer L-2 (LI-DiT / HunyuanVideo)
     FINAL = "final"  # single layer L (ablation lower bound)
@@ -193,6 +194,16 @@ def resolve_tap_layers(
             return [hi]
         idx = {round(i * hi / (count - 1)) for i in range(count)}
         return sorted(idx)
+    if policy is TapPolicy.MULTI_WITH_FINAL:
+        # Same even spacing but over the FULL range [0, L] so the final layer L is
+        # always included (requested for the 100k run: keep the final layer too,
+        # alongside the mid-depth taps). count=1 -> just the final layer.
+        if count <= 0:
+            raise ValueError(f"count must be positive, got {count}")
+        if count == 1:
+            return [layer]
+        idx = {round(i * layer / (count - 1)) for i in range(count)}
+        return sorted(idx)
     raise ValueError(f"Unknown tap policy: {policy}")  # pragma: no cover
 
 
@@ -215,9 +226,9 @@ class TokenRegion(int, Enum):
     THINK = 3  # the generated reasoning trace
 
 
-# Qwen3-VL special-token ids (verified from the HF config/tokenizer for
-# ``Qwen/Qwen3-VL-4B-Thinking``). The extractor prefers reading these from the
-# loaded ``model.config`` / tokenizer; these are the documented fallbacks.
+# Qwen3-VL special-token ids (verified from the HF config/tokenizer for the
+# Qwen3-VL-Thinking series — 4B and 8B share these ids). The extractor prefers
+# reading these from the loaded ``model.config`` / tokenizer; these are fallbacks.
 QWEN3VL_IMAGE_TOKEN_ID = 151655
 QWEN3VL_VIDEO_TOKEN_ID = 151656
 QWEN3VL_VISION_START_ID = 151652
@@ -227,7 +238,9 @@ QWEN3VL_THINK_CLOSE_ID = 151668
 
 
 # Bump when the on-disk layout below changes incompatibly.
-CACHE_SCHEMA_VERSION = 1
+# v2: two-stage caches add a `stage_mask` [T] int8 (bit0=prefill view, bit1=postgen
+#     view) alongside `hidden`+`token_region`; readers must branch on `two_stage`.
+CACHE_SCHEMA_VERSION = 2
 
 
 def cache_path_for(cache_root: Path, video_rel: str) -> Path:
@@ -256,7 +269,7 @@ class TapConfig:
     connector can assert it was trained against a matching extraction.
 
     Attributes:
-        model_id: HF id of the frozen VLM (e.g. ``Qwen/Qwen3-VL-4B-Thinking``).
+        model_id: HF id of the frozen VLM (e.g. ``Qwen/Qwen3-VL-8B-Thinking``).
         prompt_variant: which instruction wrapper produced the activations.
         policy: tap-layer selection rule.
         layer_count: ``count`` for the multi-layer policies.
@@ -268,7 +281,7 @@ class TapConfig:
         tap_layers: resolved indices, filled in once the model is loaded.
     """
 
-    model_id: str = "Qwen/Qwen3-VL-4B-Thinking"
+    model_id: str = "Qwen/Qwen3-VL-8B-Thinking"
     prompt_variant: PromptVariant = PromptVariant.PLANNING
     policy: TapPolicy = TapPolicy.MULTI_NO_FINAL
     layer_count: int = 8

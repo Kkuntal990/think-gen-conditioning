@@ -10,14 +10,15 @@ Pipeline (design doc §5.4, with the conditioning-literature priors):
 
     per-layer Linear(d_vlm → d_dit)          # calibrate each tapped depth separately
       + layer-embedding + region-embedding   # depth & modality cues (ThinkJEPA two-stream)
+      + stage-embedding (v2 two-stage cache) # prefill vs post-gen view cue (prefill-dominant)
       → RMSNorm rescue (Sana: var≈1)         # tame LLM-activation variance → no NaN loss
       → Perceiver resampler (N learned latents, cross+self attention)
       → [B, N, d_dit]
 
 It is shared across all injected DiT blocks (IP-Adapter pattern: compute the
 ``N`` tokens once; each block keeps its own small k/v projection + zero-init
-gate). Defaults match Qwen3-VL-4B-Thinking (d_vlm 2560, 8 tapped layers) → WAN
-TI2V-5B (d_dit 3072).
+gate). Defaults match Qwen3-VL-8B-Thinking (d_vlm 4096, 8 tapped layers) → WAN
+TI2V-5B (d_dit 3072). The real d_vlm/n_tap are inferred from the cache at train time.
 """
 
 from __future__ import annotations
@@ -61,7 +62,7 @@ class VLMWanConnector(nn.Module):
     """Frozen-VLM multi-layer features → ``N`` DiT-space conditioning tokens.
 
     Args:
-        d_vlm: VLM hidden size (Qwen3-VL-4B = 2560).
+        d_vlm: VLM hidden size (Qwen3-VL-8B = 4096).
         n_tap_layers: number of tapped layers ``L`` (= ``len(TapConfig.tap_layers)``).
         d_dit: WAN DiT hidden size (TI2V-5B = 3072).
         num_latents: output token budget ``N`` (ablate 64/128/256).
@@ -69,11 +70,15 @@ class VLMWanConnector(nn.Module):
         num_heads: attention heads (must divide ``d_dit``).
         ffn_mult: FFN expansion in each resampler block.
         num_regions: distinct :class:`TokenRegion` codes (image/instruction/think/other).
+        num_stages: distinct ``stage_mask`` values (v2 two-stage cache). The mask is
+            a bitmask 0..3 — bit0 prefill view, bit1 post-gen view, 3 = shared
+            context — so 4 covers every value; index 0 is unused (no column is
+            tagged 0). Ignored when ``stage_mask`` is absent (v1 caches).
     """
 
     def __init__(
         self,
-        d_vlm: int = 2560,
+        d_vlm: int = 4096,
         n_tap_layers: int = 8,
         d_dit: int = 3072,
         num_latents: int = 128,
@@ -81,6 +86,7 @@ class VLMWanConnector(nn.Module):
         num_heads: int = 8,
         ffn_mult: int = 4,
         num_regions: int = len(TokenRegion),
+        num_stages: int = 4,
     ) -> None:
         super().__init__()
         if d_dit % num_heads != 0:
@@ -101,6 +107,15 @@ class VLMWanConnector(nn.Module):
         self.region_emb = nn.Embedding(num_regions, d_dit)
         nn.init.normal_(self.region_emb.weight, std=0.02)
 
+        # Two-stage cue (v2 cache): which conditioning view each column belongs to —
+        # prefill (bit0), post-gen (bit1), or context shared by both (=3). Gives the
+        # resampler an explicit signal to learn the research-backed prefill-dominant
+        # weighting and to treat a mid-thought post-gen window differently from a
+        # concluded one. Indexed by the raw stage_mask value (0..3); added only when
+        # a stage_mask is supplied, so v1 caches are unaffected.
+        self.stage_emb = nn.Embedding(num_stages, d_dit)
+        nn.init.normal_(self.stage_emb.weight, std=0.02)
+
         # Sana rescue: RMSNorm to unit variance tames the large decoder-LLM
         # activations that otherwise overflow the cross-attention softmax.
         self.in_norm = nn.RMSNorm(d_dit)
@@ -115,6 +130,7 @@ class VLMWanConnector(nn.Module):
         self,
         hidden: torch.Tensor,
         token_region: torch.Tensor,
+        stage_mask: torch.Tensor | None = None,
         token_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Map cached VLM features to conditioning tokens.
@@ -122,8 +138,14 @@ class VLMWanConnector(nn.Module):
         Args:
             hidden: ``[B, L, T, d_vlm]`` tapped hidden states (L == ``n_tap_layers``).
             token_region: ``[B, T]`` integer :class:`TokenRegion` codes per position.
+            stage_mask: optional ``[B, T]`` int two-stage bitmask (v2 cache): bit0
+                prefill view, bit1 post-gen view, 3 = shared context. When given, a
+                learned stage embedding is added so the resampler can weight the
+                prefill vs post-gen views (the union of both is stored, so no column
+                is dropped). ``None`` for v1 caches → no stage cue added.
             token_mask: optional ``[B, T]`` bool, ``True`` = valid (for padded
-                batches). With DiffSynth's per-GPU batch of 1 this is unneeded.
+                batches, or to ablate a view — e.g. hide post-gen-only columns).
+                With DiffSynth's per-GPU batch of 1 this is otherwise unneeded.
 
         Returns:
             ``[B, num_latents, d_dit]`` conditioning tokens.
@@ -135,6 +157,8 @@ class VLMWanConnector(nn.Module):
         x = torch.einsum("bltv,lvd->bltd", hidden, self.proj_w) + self.proj_b[None, :, None, :]
         x = x + self.layer_emb[None, :, None, :]
         x = x + self.region_emb(token_region.long())[:, None, :, :]  # [B,1,T,d] broadcast over L
+        if stage_mask is not None:
+            x = x + self.stage_emb(stage_mask.long())[:, None, :, :]  # [B,1,T,d] broadcast over L
         x = self.in_norm(x)
 
         context = x.reshape(b, layers * t, self.d_dit)

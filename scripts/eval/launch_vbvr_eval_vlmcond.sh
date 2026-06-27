@@ -20,7 +20,7 @@
 #     --limit N          Cap samples (0 = all 500; small N for an eval smoke).
 #     --gt-base PATH     Bench root (default /outputs/vbvr-bench).
 #     --model-dir PATH   HF-prefetched base weights (default /outputs/models/Wan2.2-TI2V-5B).
-#     --vlm-model-id ID  Frozen VLM (default Qwen/Qwen3-VL-4B-Thinking).
+#     --vlm-model-id ID  Frozen VLM (default Qwen/Qwen3-VL-8B-Thinking).
 #     --max-wait SECONDS Scorer's wait for gen (default 43200 = 12h).
 #     --gen-only         Apply only the gen Job. --score-only: only the score Job.
 #     --no-stage         Skip re-staging source. --dry-run: render + validate only.
@@ -31,7 +31,7 @@ RUN_NAME="" CKPT="" GPU="rtxa6000"
 NUM_SHARDS="8" MAX_PIXELS="0" LIMIT="0"
 GT_BASE="/outputs/vbvr-bench"
 MODEL_DIR="/outputs/models/Wan2.2-TI2V-5B"
-VLM_MODEL_ID="Qwen/Qwen3-VL-4B-Thinking"
+VLM_MODEL_ID="Qwen/Qwen3-VL-8B-Thinking"
 MAX_WAIT_SECONDS="43200"
 MODE="all" STAGE=1 DRY_RUN=""
 STAGER="vlmcond-stager"

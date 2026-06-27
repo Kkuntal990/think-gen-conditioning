@@ -137,7 +137,14 @@ def main() -> None:
     # animate_face_video/input_audio columns, so the stock entries are moot.
     def load_vlm_feature(rel: str) -> dict:
         rec = torch.load(os.path.join(vlm_base, rel), map_location="cpu", weights_only=False)
-        return {"hidden": rec["hidden"], "token_region": rec["token_region"]}
+        feat = {"hidden": rec["hidden"], "token_region": rec["token_region"]}
+        # v2 two-stage cache: pass the stage bitmask through to the connector. Only
+        # include it when present — a None would break DiffSynth's tensor-to-device
+        # pass over the feature dict; v1 caches simply omit it (connector adds no
+        # stage cue then).
+        if rec.get("stage_mask") is not None:
+            feat["stage_mask"] = rec["stage_mask"]
+        return feat
 
     dataset = ds_train.UnifiedDataset(
         base_path=args.dataset_base_path,
@@ -194,6 +201,11 @@ def main() -> None:
         map_location="cpu", weights_only=False,
     )
     n_tap, _, d_vlm = sample["hidden"].shape
+    two_stage = sample.get("stage_mask") is not None
+    logger.info(
+        "VLM cache: hidden=%s n_tap=%d d_vlm=%d two_stage(v2 stage_mask)=%s",
+        tuple(sample["hidden"].shape), n_tap, d_vlm, two_stage,
+    )
     connector = VLMWanConnector(
         d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=pipe.dit.dim, num_latents=args.vlm_num_latents
     ).to(dev, dt)

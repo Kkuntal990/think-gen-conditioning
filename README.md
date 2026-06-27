@@ -7,9 +7,18 @@ with WAN. Trained/evaluated on the **VBVR dataset**
 ([Video-Reason/VBVR-Dataset](https://huggingface.co/datasets/Video-Reason/VBVR-Dataset),
 arXiv:2602.20159).
 
-> **Status (2026-06-20): baseline measured — Phases 0–5 done.** Using
-> [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio), we fine-tuned
-> **Wan2.2-TI2V-5B** on the balanced 100k VBVR (1 epoch) and scored native-res
+> **Status (2026-06-27): VLM→WAN conditioning underway (Approach B).** Extracted
+> frozen **Qwen3-VL-8B-Thinking** reasoning features for the full **100k** VBVR
+> training set — a **two-stage v2 cache** per clip (prefill view: image+instruction
+> +first-16 think; post-gen view: last-768 think; 8-layer tap *including* the final
+> layer; `</think>` forced at a 512 thinking-budget via vLLM). The connector + WAN
+> patch now read the v2 cache (stage-aware, prefill-dominant). **Next:** conditioned
+> SFT vs the matched no-VLM baseline below, then VBVR-Bench. See
+> [`experiments.md`](experiments.md) and
+> [`docs/vlm-wan-conditioning-plan.md`](docs/vlm-wan-conditioning-plan.md).
+>
+> **Baseline (2026-06-20), Phases 0–5** — [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio)
+> fine-tuned **Wan2.2-TI2V-5B** on the balanced 100k VBVR (1 epoch); native-res
 > VBVR-Bench `mean_score` (500 samples):
 >
 > | Model (100k) | Overall | In-Domain | Out-of-Domain |
@@ -20,8 +29,7 @@ arXiv:2602.20159).
 >
 > Fine-tuning ~doubles the base (+90–93%), and **rank-32 LoRA matches full FT** (161 MB
 > adapter vs 9.3 GB weights). At the matched 100k budget our 5B reaches **~91% of the
-> A14B-LoRA** (paper Table 4 @100k = 0.623) with ~3× fewer active params. **Next:** the
-> VLM→WAN conditioning thesis. See [`experiments.md`](experiments.md) and
+> A14B-LoRA** (paper Table 4 @100k = 0.623) with ~3× fewer active params. See
 > [`docs/baseline-plan.md`](docs/baseline-plan.md).
 
 ## Why DiffSynth-Studio (not ms-swift / verl)
@@ -36,8 +44,8 @@ FP8, layer-by-layer offload, sequence parallelism). Full findings + citations:
 
 | Path | Contents |
 |------|----------|
-| `src/think_gen/` | Library: VBVR→DiffSynth data conversion, eval/metrics |
-| `scripts/` | CLI entry points (data prep, eval) |
+| `src/think_gen/` | Library: VBVR→DiffSynth data conversion, VLM-conditioning (prompt/tap config, connector, WAN patch), eval/metrics |
+| `scripts/` | CLI entry points (data prep, VLM feature extraction, train, eval) |
 | `k8s/` | PVC, helper pod, and training Job manifests (namespace `svcl-self-improve`) |
 | `docs/` | Design + research notes |
 | `experiments.md` | Run log |

@@ -314,24 +314,6 @@ spec:
           mountPath: /localdata
         - name: dev-shm
           mountPath: /dev/shm
-      tolerations:
-      # Re-added (owner decision 2026-06-17): the no-reservation rule left no
-      # schedulable non-reserved 4×A100 node (csu-tide ×15 + others are reserved),
-      # so this 4-GPU training job tolerates reserved nodes. Scoped to THIS job;
-      # smoke/eval/helper stay reservation-free. Preemption is handled by
-      # backoffLimit 6 + auto-resume.
-      - key: nautilus.io/reservation
-        operator: Exists
-        effect: NoSchedule
-      - key: nautilus.io/hardware
-        operator: Equal
-        value: large-gpu
-      - effect: PreferNoSchedule
-        key: nvidia.com/gpu
-        operator: Exists
-      - key: nautilus.io/issue
-        operator: Exists
-        effect: NoSchedule
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:

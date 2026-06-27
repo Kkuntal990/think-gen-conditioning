@@ -11,9 +11,11 @@ and directly comparable to the baseline 0.5636) but adds the conditioning path:
                → prime_inference_features → pipe(...) → save
 
 Train/eval feature parity: we reuse the extractor's ``load_models`` / ``extract_one``
-with the SAME defaults the extraction used (planning prompt, multi_no_final tap,
-8 layers, 256 think tokens), and read the connector dims (n_tap, d_vlm,
-num_latents) + injected block indices FROM the checkpoint so they can't drift.
+with the SAME defaults the 100k extraction used (Qwen3-VL-8B-Thinking, planning
+prompt, multi_with_final tap incl. final layer, 8 layers, two-stage prefill@16 +
+postgen@768 → stage_mask), and read the connector dims (n_tap, d_vlm, num_latents)
++ injected block indices FROM the checkpoint so they can't drift. (Open refinement:
+eval uses HF free-gen; training forced </think> at a 512 thinking-budget via vLLM.)
 
 Output layout + scoring are identical to the baseline:
     <out>/<split_folder>/<task>/<idx:05d>.mp4
@@ -70,13 +72,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--shard", type=int, default=0)
     p.add_argument("--limit", type=int, default=0, help="Cap total samples (0 = all).")
     # --- VLM extraction (MUST match training; defaults = the extraction defaults) ---
-    p.add_argument("--vlm-model-id", default="Qwen/Qwen3-VL-4B-Thinking")
+    p.add_argument("--vlm-model-id", default="Qwen/Qwen3-VL-8B-Thinking")
     p.add_argument("--vlm-dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
     p.add_argument("--prompt-variant", default="planning")
-    p.add_argument("--tap-policy", default="multi_no_final")
+    p.add_argument("--tap-policy", default="multi_with_final")
     p.add_argument("--tap-count", type=int, default=8)
-    p.add_argument("--max-think-tokens", type=int, default=256)
-    p.add_argument("--max-new-tokens", type=int, default=1024)
+    p.add_argument("--max-think-tokens", type=int, default=256)  # only used with --single-stage
+    p.add_argument("--max-new-tokens", type=int, default=3072)
+    # v2 two-stage cache (match training): prefill stub + post-gen window + stage_mask.
+    p.add_argument("--single-stage", dest="two_stage", action="store_false",
+                   help="Disable v2 two-stage extraction (legacy single-tensor features).")
+    p.set_defaults(two_stage=True)
+    p.add_argument("--prefill-tokens", type=int, default=16)
+    p.add_argument("--postgen-tokens", type=int, default=768)
     p.add_argument("--temperature", type=float, default=0.6)
     p.add_argument("--top-p", type=float, default=0.95)
     p.add_argument("--top-k", type=int, default=20)
@@ -95,6 +103,9 @@ def _vlm_args(args: argparse.Namespace) -> argparse.Namespace:
         top_k=args.top_k,
         pool="none",                       # keep per-token states (training used none)
         max_think_tokens=args.max_think_tokens,
+        two_stage=args.two_stage,          # v2: emit prefill + post-gen views + stage_mask
+        prefill_tokens=args.prefill_tokens,
+        postgen_tokens=args.postgen_tokens,
         save_think_text=False,
     )
 
@@ -208,7 +219,9 @@ def main() -> None:
                 gen_image = raw_image
             num_frames = args.num_frames or gt_num_frames(sdir / "ground_truth.mp4")
             with torch.inference_mode():
-                prime_inference_features(pipe, rec["hidden"], rec["token_region"])
+                prime_inference_features(
+                    pipe, rec["hidden"], rec["token_region"], rec.get("stage_mask")
+                )
                 video = pipe(
                     prompt=prompt,
                     negative_prompt=args.negative_prompt,
