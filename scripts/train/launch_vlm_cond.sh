@@ -85,7 +85,7 @@ case "$MODE" in
   full)
     JOB_NAME="wan-ti2v-5b-vlm-cond-${TAG}"
     : "${GPUS:=4}"; : "${FRAMES:=209}"; : "${LIMIT:=0}"; : "${SAVE_STEPS:=4000}"
-    VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm.csv"
+    VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm_${TAG}.csv"
     OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-${TAG}"
     PRIORITY=""   # priority 0 (less preemptible), matched to baseline; <=8 A100 cap
     ;;
