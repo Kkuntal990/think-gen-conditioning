@@ -32,6 +32,7 @@ NUM_SHARDS="8" MAX_PIXELS="0" LIMIT="0"
 GT_BASE="/outputs/vbvr-bench"
 MODEL_DIR="/outputs/models/Wan2.2-TI2V-5B"
 VLM_MODEL_ID="Qwen/Qwen3-VL-8B-Thinking"
+VLM_CACHE_ROOT=""   # if set, eval reads pre-extracted features from here (no VLM loaded)
 MAX_WAIT_SECONDS="43200"
 MODE="all" STAGE=1 DRY_RUN=""
 STAGER="think-gen-jupyter"   # persistent helper pod (mounts /outputs); vlmcond-stager is gone
@@ -47,6 +48,7 @@ while [ $# -gt 0 ]; do
     --gt-base) GT_BASE="$2"; shift 2 ;;
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
     --vlm-model-id) VLM_MODEL_ID="$2"; shift 2 ;;
+    --vlm-cache-root) VLM_CACHE_ROOT="$2"; shift 2 ;;   # pre-extracted features dir (parity, no VLM at eval)
     --max-wait) MAX_WAIT_SECONDS="$2"; shift 2 ;;
     --gen-only) MODE="gen"; shift ;;
     --score-only) MODE="score"; shift ;;
@@ -83,6 +85,7 @@ fi
 render_gen() {
   sed -e "s|@@RUN_NAME@@|$RUN_NAME|g" -e "s|@@NUM_SHARDS@@|$NUM_SHARDS|g" \
       -e "s|@@CKPT@@|$CKPT|g" -e "s|@@VLM_MODEL_ID@@|$VLM_MODEL_ID|g" \
+      -e "s|@@VLM_CACHE_ROOT@@|$VLM_CACHE_ROOT|g" \
       -e "s|@@MAX_PIXELS@@|$MAX_PIXELS|g" -e "s|@@LIMIT@@|$LIMIT|g" \
       -e "s|@@GT_BASE@@|$GT_BASE|g" -e "s|@@MODEL_DIR@@|$MODEL_DIR|g" \
       -e "s|@@GPU@@|$GPU|g" -e "s|@@PRIORITY@@|$PRIORITY|g" \

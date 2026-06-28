@@ -53,13 +53,18 @@ spec:
           pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -2
           pip install "transformers>=4.57.0" accelerate modelscope huggingface_hub \
             imageio imageio-ffmpeg librosa safetensors 2>&1 | tail -3
-          # Pre-warm the VLM once so shards on the same node don't race the download.
-          python -c "import huggingface_hub as h; h.snapshot_download('@@VLM_MODEL_ID@@')" 2>&1 | tail -1
+          # Pre-warm the VLM once so shards on the same node don't race the download
+          # (skipped in cache mode — no VLM is loaded when reading pre-extracted features).
+          if [ -z "@@VLM_CACHE_ROOT@@" ]; then
+            python -c "import huggingface_hub as h; h.snapshot_download('@@VLM_MODEL_ID@@')" 2>&1 | tail -1
+          else
+            echo "cache mode (@@VLM_CACHE_ROOT@@): skipping VLM prefetch"
+          fi
           mkdir -p "$OUT"
           echo "=== generate (conditioned) shard ${JOB_COMPLETION_INDEX}: ckpt='@@CKPT@@' max_pixels=@@MAX_PIXELS@@ ==="
           python "${SRC}/scripts/eval/run_vbvr_bench_vlmcond.py" \
             --gt-base "@@GT_BASE@@" --out "$OUT" --model-dir "@@MODEL_DIR@@" \
-            --ckpt "@@CKPT@@" --vlm-model-id "@@VLM_MODEL_ID@@" \
+            --ckpt "@@CKPT@@" --vlm-model-id "@@VLM_MODEL_ID@@" --vlm-cache-root "@@VLM_CACHE_ROOT@@" \
             --height 0 --width 0 --num-frames 0 --max-pixels @@MAX_PIXELS@@ --fps 16 --offload \
             --num-shards @@NUM_SHARDS@@ --shard ${JOB_COMPLETION_INDEX} --limit @@LIMIT@@ \
             2>&1 | tee "$OUT/gen.shard${JOB_COMPLETION_INDEX}.log"

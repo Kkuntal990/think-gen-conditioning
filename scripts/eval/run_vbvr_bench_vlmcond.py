@@ -59,6 +59,10 @@ def parse_args() -> argparse.Namespace:
                         "(LoRA or full-FT; DiT-side blocks.* + pipe.vlm_conditioner.connector.*).")
     p.add_argument("--lora-alpha", type=float, default=1.0,
                    help="LoRA merge strength for a LoRA ckpt (1.0 = as trained; ignored for full-FT).")
+    p.add_argument("--vlm-cache-root", default="",
+                   help="If set, READ pre-extracted VLM features (.pt) from this dir (keyed by clip "
+                        "video path via cache_path_for) instead of running the VLM here — exact parity "
+                        "with the training extraction, and NO VLM is loaded at eval.")
     p.add_argument("--height", type=int, default=0, help="DEVIATION: force gen height (0 = raw).")
     p.add_argument("--width", type=int, default=0, help="DEVIATION: force gen width (0 = raw).")
     p.add_argument("--num-frames", type=int, default=0,
@@ -198,7 +202,7 @@ def main() -> None:
 
     from extract_vlm_features import extract_one, load_models
     from run_vbvr_bench import build_pipeline, capped_size, gt_num_frames, list_samples
-    from think_gen.conditioning import PromptVariant, TapConfig, TapPolicy
+    from think_gen.conditioning import PromptVariant, TapConfig, TapPolicy, cache_path_for
     from think_gen.wan_patch import prime_inference_features
 
     args = parse_args()
@@ -212,7 +216,11 @@ def main() -> None:
     logger.info("shard %d/%d: %d of %d samples; ckpt=%s; offload=%s",
                 args.shard, args.num_shards, len(shard), len(samples), args.ckpt, args.offload)
 
-    # Frozen VLM (resolves tap layers on load) + base pipe + conditioning weights.
+    # Conditioning features: either PRE-EXTRACTED (--vlm-cache-root; same vLLM v2
+    # pipeline as training → exact parity + no per-clip VLM at eval) or extracted
+    # on-the-fly with the frozen VLM (HF). Cache mode skips loading the VLM entirely.
+    use_cache = bool(args.vlm_cache_root)
+    cache_root = Path(args.vlm_cache_root) if use_cache else None
     cfg = TapConfig(
         model_id=args.vlm_model_id,
         prompt_variant=PromptVariant(args.prompt_variant),
@@ -221,7 +229,11 @@ def main() -> None:
         max_think_tokens=args.max_think_tokens,
         dtype=args.vlm_dtype,
     )
-    vlm = load_models(_vlm_args(args), cfg)
+    if use_cache:
+        logger.info("VLM features: reading pre-extracted cache at %s (no VLM loaded)", cache_root)
+        vlm = None
+    else:
+        vlm = load_models(_vlm_args(args), cfg)
     pipe = build_pipeline(args.model_dir, dit_path="", offload=args.offload)
     load_conditioned(pipe, args.ckpt, device="cuda", dtype=torch.bfloat16, lora_alpha=args.lora_alpha)
 
@@ -235,9 +247,15 @@ def main() -> None:
         try:
             prompt = (sdir / "prompt.txt").read_text().strip()
             raw_image = Image.open(sdir / "first_frame.png").convert("RGB")
-            # VLM features from the RAW first frame (matches training extraction).
-            with torch.inference_mode():
-                rec = extract_one(vlm, raw_image, prompt, cfg.prompt_variant, _vlm_args(args))
+            # Conditioning features: pre-extracted cache (parity with training) or on-the-fly VLM.
+            if use_cache:
+                cpath = cache_path_for(cache_root, f"{folder}/{task}/{idx}/ground_truth.mp4")
+                if not cpath.exists():
+                    raise FileNotFoundError(f"no cached VLM feature at {cpath}")
+                rec = torch.load(cpath, map_location="cpu", weights_only=False)
+            else:
+                with torch.inference_mode():
+                    rec = extract_one(vlm, raw_image, prompt, cfg.prompt_variant, _vlm_args(args))
             # Generation image: raw (authors' exact path) or a deviation resize.
             if args.width and args.height:
                 gen_image = ImageOps.fit(raw_image, (args.width, args.height), centering=(0.5, 0.5))

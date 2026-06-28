@@ -28,6 +28,7 @@ PODS_OVERRIDE="" OUT_OVERRIDE="" STRATIFY=0
 THINKING_BUDGET="512" JOB_NAME_OVERRIDE=""
 TAP_POLICY="multi_with_final" TWO_STAGE=1 PREFILL_TOKENS="16" POSTGEN_TOKENS="768"
 METADATA="/outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv"
+BASE_PATH="/outputs/vbvr"
 REAL_OUT="/outputs/vbvr/vlm_cache/qwen3vl8b-planning-100k"
 MODEL_ID="Qwen/Qwen3-VL-8B-Thinking"
 STAGE=1 DRY="" STAGE_POD=""
@@ -54,6 +55,7 @@ while [ $# -gt 0 ]; do
     --out) OUT_OVERRIDE="$2"; shift 2 ;;             # custom cache dir (diagnostics)
     --stratify) STRATIFY=1; shift ;;                 # even spread across families
     --metadata) METADATA="$2"; shift 2 ;;
+    --base-path) BASE_PATH="$2"; shift 2 ;;     # clip-root (e.g. /outputs/vbvr-bench for eval features)
     --stage-pod) STAGE_POD="$2"; shift 2 ;;
     --no-stage) STAGE=0; shift ;;
     --dry-run) DRY="--dry-run=client"; shift ;;
@@ -109,7 +111,7 @@ echo "=== vllm-extract job=$JOB_NAME mode=$MODE pods=$NUM_PODS batch=$BATCH mode
 echo "    max_new=$MAX_NEW_TOKENS max_len=$MAX_MODEL_LEN thinking_budget=$THINKING_BUDGET out=$OUT ==="
 sed -e "s|@@JOB_NAME@@|$JOB_NAME|g" -e "s|@@NUM_PODS@@|$NUM_PODS|g" \
     -e "s|@@GPU@@|$GPU|g" -e "s|@@PRIORITY@@|$PRIORITY|g" \
-    -e "s|@@METADATA@@|$METADATA|g" -e "s|@@OUT@@|$OUT|g" \
+    -e "s|@@METADATA@@|$METADATA|g" -e "s|@@OUT@@|$OUT|g" -e "s|@@BASE_PATH@@|$BASE_PATH|g" \
     -e "s|@@MODEL_ID@@|$MODEL_ID|g" -e "s|@@LIMIT@@|$LIMIT|g" \
     -e "s|@@BATCH@@|$BATCH|g" -e "s|@@VLLM_GPU_MEM@@|$VLLM_GPU_MEM|g" \
     -e "s|@@MAX_NEW_TOKENS@@|$MAX_NEW_TOKENS|g" -e "s|@@MAX_MODEL_LEN@@|$MAX_MODEL_LEN|g" \

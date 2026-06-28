@@ -66,7 +66,7 @@ spec:
           mkdir -p "@@OUT@@"
           echo "=== generate shard ${POD}: out=@@OUT@@ batch=@@BATCH@@ gpu_mem=@@VLLM_GPU_MEM@@ ==="
           PYTHONPATH=$SRC/src python $SRC/scripts/data/extract_vlm_features_vllm.py \
-            --metadata-csv "@@METADATA@@" --base-path /outputs/vbvr --out "@@OUT@@" \
+            --metadata-csv "@@METADATA@@" --base-path @@BASE_PATH@@ --out "@@OUT@@" \
             --model-id "@@MODEL_ID@@" \
             --prompt-variant planning --tap-policy @@TAP_POLICY@@ --tap-count 8 \
             --pool none --max-think-tokens 768 --max-new-tokens @@MAX_NEW_TOKENS@@ --dtype bfloat16 \
