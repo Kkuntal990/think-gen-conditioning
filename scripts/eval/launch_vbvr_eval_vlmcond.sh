@@ -34,7 +34,7 @@ MODEL_DIR="/outputs/models/Wan2.2-TI2V-5B"
 VLM_MODEL_ID="Qwen/Qwen3-VL-8B-Thinking"
 MAX_WAIT_SECONDS="43200"
 MODE="all" STAGE=1 DRY_RUN=""
-STAGER="vlmcond-stager"
+STAGER="think-gen-jupyter"   # persistent helper pod (mounts /outputs); vlmcond-stager is gone
 
 while [ $# -gt 0 ]; do
   case "$1" in

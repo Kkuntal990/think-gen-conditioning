@@ -55,8 +55,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model-dir", default="/outputs/models/Wan2.2-TI2V-5B",
                    help="HF-prefetched TI2V-5B weights (base DiT shards, T5, VAE, tokenizer).")
     p.add_argument("--ckpt", required=True,
-                   help="Conditioned checkpoint (.safetensors) from train_vlm_cond.py: "
-                        "full keys (pipe.dit.* + pipe.vlm_conditioner.connector.*).")
+                   help="Conditioned checkpoint (.safetensors) from train_vlm_cond.py "
+                        "(LoRA or full-FT; DiT-side blocks.* + pipe.vlm_conditioner.connector.*).")
+    p.add_argument("--lora-alpha", type=float, default=1.0,
+                   help="LoRA merge strength for a LoRA ckpt (1.0 = as trained; ignored for full-FT).")
     p.add_argument("--height", type=int, default=0, help="DEVIATION: force gen height (0 = raw).")
     p.add_argument("--width", type=int, default=0, help="DEVIATION: force gen width (0 = raw).")
     p.add_argument("--num-frames", type=int, default=0,
@@ -110,13 +112,24 @@ def _vlm_args(args: argparse.Namespace) -> argparse.Namespace:
     )
 
 
-def load_conditioned(pipe, ckpt_path: str, device: str, dtype) -> None:
-    """Rebuild the conditioned model: patch the base pipe, then load trained weights.
+def load_conditioned(pipe, ckpt_path: str, device: str, dtype, lora_alpha: float = 1.0) -> None:
+    """Rebuild the conditioned model for inference — supports LoRA and full-FT ckpts.
 
-    Reads the connector dims (n_tap, d_vlm, d_dit, num_latents) and the injected
-    block indices straight from the checkpoint so they always match training.
+    The checkpoint stores DiT-side params RELATIVE to ``pipe.dit`` (the save strips the
+    ``pipe.dit.`` prefix) — e.g. ``blocks.N.cross_attn.{orig.k.lora_A...,k_vlm,gate}`` —
+    and the connector under ``pipe.vlm_conditioner.*``. Connector dims + injected
+    blocks are read from the ckpt so they can't drift from training.
+
+    LoRA ckpts (``--vlm_train_mode lora``): the adapter keys reference the POST-patch
+    module names (``cross_attn.orig.*``), so we patch first, then fuse the adapter
+    sub-dict via DiffSynth ``pipe.load_lora`` (the exact mechanism the baseline LoRA
+    eval uses), then load the gated branches. Full-FT ckpts: the whole trainable DiT
+    loads directly. ``lora_alpha`` is the inference merge strength (1.0 = as trained).
     """
-    from safetensors.torch import load_file
+    import os
+    import tempfile
+
+    from safetensors.torch import load_file, save_file
 
     from think_gen.connector import VLMWanConnector
     from think_gen.wan_patch import patch_wan_pipeline
@@ -127,35 +140,51 @@ def load_conditioned(pipe, ckpt_path: str, device: str, dtype) -> None:
         raise SystemExit(f"{ckpt_path}: missing {pw_key} (not a conditioned checkpoint?)")
     n_tap, d_vlm, d_dit = sd[pw_key].shape
     num_latents = sd["pipe.vlm_conditioner.connector.latents"].shape[0]
-    inject = sorted({
-        int(k.split(".")[3]) for k in sd
-        if k.startswith("pipe.dit.blocks.") and ".cross_attn.k_vlm." in k
-    })
+
+    # DiT-side keys (LoRA adapters + gated branches) are stored as "blocks.N..."
+    # (relative to pipe.dit); connector keys keep the "pipe.vlm_conditioner." prefix.
+    dit_sd = {k: v for k, v in sd.items() if not k.startswith("pipe.vlm_conditioner.")}
+    cond_sd = {k[len("pipe.vlm_conditioner."):]: v
+               for k, v in sd.items() if k.startswith("pipe.vlm_conditioner.")}
+    is_lora = any(".lora_A." in k or ".lora_B." in k for k in dit_sd)
+    inject = sorted({int(k.split(".")[1]) for k in dit_sd
+                     if k.startswith("blocks.") and ".cross_attn.k_vlm." in k})
+    if not inject:
+        raise SystemExit(f"{ckpt_path}: no gated-branch (cross_attn.k_vlm) keys found")
 
     connector = VLMWanConnector(
         d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=d_dit, num_latents=num_latents
     ).to(device, dtype)
-    patch_wan_pipeline(pipe, connector, inject_layers=inject)
+    patch_wan_pipeline(pipe, connector, inject_layers=inject)  # cross_attn -> orig + branches
     for i in pipe.vlm_inject_layers:  # branch params start on CPU/fp32
         pipe.dit.blocks[i].cross_attn.to(device, dtype)
 
-    dit_sd = {k[len("pipe.dit."):]: v for k, v in sd.items() if k.startswith("pipe.dit.")}
-    cond_sd = {
-        k[len("pipe.vlm_conditioner."):]: v
-        for k, v in sd.items() if k.startswith("pipe.vlm_conditioner.")
-    }
-    # bridge mode: the frozen base-DiT keys are absent from dit_sd and show up as
-    # "missing" — expected (they stay at base). full mode: dit_sd has the whole DiT.
-    md = pipe.dit.load_state_dict(dit_sd, strict=False)
+    if is_lora:
+        # Fuse the LoRA adapters onto the post-patch DiT (keys reference cross_attn.orig.*
+        # and self_attn.* — both exist now). Same fuse path as the baseline LoRA eval.
+        lora_sd = {k: v for k, v in dit_sd.items() if ".lora_A." in k or ".lora_B." in k}
+        with tempfile.TemporaryDirectory() as td:
+            lp = os.path.join(td, "adapter.safetensors")
+            save_file(lora_sd, lp)
+            pipe.load_lora(pipe.dit, lp, alpha=lora_alpha)
+        rest = {k: v for k, v in dit_sd.items() if ".lora_A." not in k and ".lora_B." not in k}
+    else:
+        rest = dit_sd  # full-FT: the entire trainable DiT
+
+    md = pipe.dit.load_state_dict(rest, strict=False)  # gated branches (+ full DiT if full-FT)
     mc = pipe.vlm_conditioner.load_state_dict(cond_sd, strict=False)
     if mc.missing_keys:
         raise SystemExit(f"connector keys missing from ckpt: {mc.missing_keys[:5]} ...")
+    # the gated branches MUST have landed — else the gate stays zero-init and the model
+    # silently degrades to base behavior.
+    bad = [k for k in md.unexpected_keys if "cross_attn.k_vlm" in k or k.endswith("cross_attn.gate")]
+    if bad:
+        raise SystemExit(f"gated-branch keys not applied (unexpected): {bad[:5]} ...")
     logger.info(
-        "conditioned ckpt loaded: inject=%s n_tap=%d d_vlm=%d d_dit=%d N=%d | "
-        "dit loaded=%d (missing=%d unexpected=%d) connector unexpected=%d",
-        inject, n_tap, d_vlm, d_dit, num_latents,
-        len(dit_sd) - len(md.unexpected_keys), len(md.missing_keys), len(md.unexpected_keys),
-        len(mc.unexpected_keys),
+        "conditioned ckpt loaded: lora=%s alpha=%.2f inject=%s n_tap=%d d_vlm=%d d_dit=%d N=%d | "
+        "dit-side loaded=%d (unexpected=%d) connector unexpected=%d",
+        is_lora, lora_alpha, inject, n_tap, d_vlm, d_dit, num_latents,
+        len(rest) - len(md.unexpected_keys), len(md.unexpected_keys), len(mc.unexpected_keys),
     )
 
 
@@ -194,7 +223,7 @@ def main() -> None:
     )
     vlm = load_models(_vlm_args(args), cfg)
     pipe = build_pipeline(args.model_dir, dit_path="", offload=args.offload)
-    load_conditioned(pipe, args.ckpt, device="cuda", dtype=torch.bfloat16)
+    load_conditioned(pipe, args.ckpt, device="cuda", dtype=torch.bfloat16, lora_alpha=args.lora_alpha)
 
     done = failed = 0
     for folder, task, idx in shard:
