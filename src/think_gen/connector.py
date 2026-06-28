@@ -172,3 +172,43 @@ class VLMWanConnector(nn.Module):
         for block in self.blocks:
             latents = block(latents, context, key_padding_mask)
         return self.out_norm(latents)
+
+
+def select_stage_view(
+    hidden: torch.Tensor,
+    token_region: torch.Tensor,
+    stage_mask: torch.Tensor | None,
+    view: str = "both",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Slice an (un-batched) v2 cache to a single stage view — the conditioning ablation.
+
+    Operates on the stored tensors (``hidden`` ``[L, T, d]``, ``token_region`` ``[T]``,
+    ``stage_mask`` ``[T]``) before the batch dim is added, so the connector simply sees
+    a shorter ``T``.
+
+    Args:
+        hidden: tapped hidden states ``[L, T, d]``.
+        token_region: per-column region codes ``[T]``.
+        stage_mask: v2 bitmask ``[T]`` (bit0 prefill, bit1 post-gen, 3 shared context);
+            ``None`` for a v1 cache.
+        view: ``"both"`` keeps every stored column (prefill ∪ post-gen); ``"prefill"``
+            keeps only the prefill view (``stage_mask & 1`` = image+instruction+first-K
+            think — ThinkJEPA-style, dropping the last-M post-gen window).
+
+    Returns:
+        ``(hidden, token_region, stage_mask)`` sliced to the requested view. ``"both"``
+        (or a missing ``stage_mask``) returns the inputs unchanged.
+
+    Raises:
+        ValueError: on an unknown ``view``.
+    """
+    if view == "both" or stage_mask is None:
+        return hidden, token_region, stage_mask
+    if view != "prefill":
+        raise ValueError(f"unknown view {view!r} (expected 'both' or 'prefill')")
+    keep = (stage_mask.to(torch.int64) & 1) > 0  # prefill view = image+instr+first-K think
+    return (
+        hidden[:, keep, :].contiguous(),
+        token_region[keep].contiguous(),
+        stage_mask[keep].contiguous(),
+    )

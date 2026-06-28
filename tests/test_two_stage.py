@@ -76,3 +76,44 @@ def test_two_stage_output_feeds_connector_end_to_end():
         out = conn(hk.unsqueeze(0), rk.unsqueeze(0), stage_mask=sm.unsqueeze(0))
     assert out.shape == (1, 5, 12)
     assert torch.isfinite(out).all()
+
+
+# --------------------------------------------------------------------------- #
+# select_stage_view — the prefill-only ablation (drops the post-gen window)
+# --------------------------------------------------------------------------- #
+def test_select_stage_view_prefill_drops_postgen_window():
+    from think_gen.connector import select_stage_view
+
+    h, r = _build(64, 12, 2000)
+    hk, rk, sm = select_two_stage(h, r, prefill_tokens=16, postgen_tokens=768)
+    ctx = 64 + 12
+    hb, _, _ = select_stage_view(hk, rk, sm, view="both")  # both = unchanged
+    assert hb.shape == hk.shape
+    hp, rp, sp = select_stage_view(hk, rk, sm, view="prefill")
+    assert hp.shape == (8, ctx + 16, 4)                  # ctx + first-16 think only
+    assert bool(((sp.int() & 1) > 0).all())              # every kept col is in the prefill view
+    assert int((rp == int(R.THINK)).sum()) == 16         # post-gen window dropped
+    assert int((rp == int(R.IMAGE)).sum()) == 64         # context retained
+
+
+def test_select_stage_view_v1_passthrough_and_invalid():
+    from think_gen.connector import select_stage_view
+
+    h, r = _build(8, 4, 10)
+    hk, rk, _ = select_two_stage(h, r, prefill_tokens=16, postgen_tokens=768)
+    h2, _, sm2 = select_stage_view(hk, rk, None, view="prefill")  # v1 (no mask) → unchanged
+    assert sm2 is None and h2.shape == hk.shape
+    with pytest.raises(ValueError):
+        select_stage_view(hk, rk, rk, view="bogus")
+
+
+def test_select_stage_view_prefill_feeds_connector():
+    from think_gen.connector import VLMWanConnector, select_stage_view
+
+    h, r = _build(64, 12, 2000)
+    hk, rk, sm = select_two_stage(h, r, prefill_tokens=16, postgen_tokens=768)
+    hp, rp, sp = select_stage_view(hk, rk, sm, view="prefill")
+    conn = VLMWanConnector(d_vlm=4, n_tap_layers=8, d_dit=12, num_latents=5, num_heads=2).eval()
+    with torch.no_grad():
+        out = conn(hp.unsqueeze(0), rp.unsqueeze(0), stage_mask=sp.unsqueeze(0))
+    assert out.shape == (1, 5, 12) and torch.isfinite(out).all()

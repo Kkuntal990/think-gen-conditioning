@@ -124,6 +124,7 @@ spec:
             --save_steps ${SAVE_STEPS} \
             ${TRAINABLE_ARGS} \
             --vlm_train_mode ${VLM_TRAIN_MODE} \
+            --vlm_views ${VLM_VIEWS} \
             --vlm_num_latents ${VLM_NUM_LATENTS} \
             --find_unused_parameters \
             --enable_wandb_log --wandb_project "${WANDB_PROJECT}" \
@@ -148,6 +149,8 @@ spec:
           value: "@@META_LIMIT@@"
         - name: VLM_TRAIN_MODE
           value: "@@VLM_TRAIN_MODE@@"
+        - name: VLM_VIEWS
+          value: "@@VLM_VIEWS@@"
         # Trainable surface: "--trainable_models dit" (full/bridge) OR the LoRA flags
         # "--lora_base_model dit --lora_target_modules ... --lora_rank N" (lora mode).
         - name: TRAINABLE_ARGS

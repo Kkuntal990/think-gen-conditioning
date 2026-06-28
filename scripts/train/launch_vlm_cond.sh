@@ -19,6 +19,8 @@
 #   scripts/train/launch_vlm_cond.sh --mode full  [opts]
 #     --train-mode full|bridge|lora  trainable surface (default full; lora = rank-32
 #                                DiT adapter @ lr 1e-4 + connector + branches)
+#     --views both|prefill       conditioning view (default both = prefill+postgen;
+#                                prefill = ThinkJEPA-style, drops the post-gen window)
 #     --gpus N                   override A100 count
 #     --num-latents N            connector output tokens (default 128)
 #     --frames N                 num_frames cap override
@@ -31,6 +33,7 @@ set -euo pipefail
 NS="svcl-self-improve"
 MODE="full"
 TRAIN_MODE="full"
+VIEWS="both"
 GPUS="" NUM_LATENTS="128" FRAMES="" LIMIT="" SAVE_STEPS=""
 STAGE=1
 DRY=""
@@ -42,6 +45,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
     --train-mode) TRAIN_MODE="$2"; shift 2 ;;
+    --views) VIEWS="$2"; shift 2 ;;
     --gpus) GPUS="$2"; shift 2 ;;
     --num-latents) NUM_LATENTS="$2"; shift 2 ;;
     --frames) FRAMES="$2"; shift 2 ;;
@@ -61,6 +65,13 @@ case "$TRAIN_MODE" in
   bridge) TRAINABLE_ARGS="--trainable_models dit"; LR="1e-5"; TAG="bridge" ;;
   lora)   TRAINABLE_ARGS="--lora_base_model dit --lora_target_modules ${LORA_TARGET_MODULES} --lora_rank ${LORA_RANK}"; LR="1e-4"; TAG="lora" ;;
   *) echo "ERROR: --train-mode must be full|bridge|lora" >&2; exit 2 ;;
+esac
+# Conditioning view (ablation). prefill = drop the post-gen window (ThinkJEPA-style);
+# tag it so a prefill run gets distinct job/output names from the both-views run.
+case "$VIEWS" in
+  both)    ;;
+  prefill) TAG="${TAG}-prefill" ;;
+  *) echo "ERROR: --views must be both|prefill" >&2; exit 2 ;;
 esac
 
 case "$MODE" in
@@ -92,7 +103,7 @@ if [ "$STAGE" = 1 ]; then
   echo "staged."
 fi
 
-echo "=== apply $JOB_NAME: mode=$MODE train-mode=$TRAIN_MODE lr=$LR gpus=$GPUS frames=$FRAMES limit=$LIMIT N=$NUM_LATENTS save_steps=$SAVE_STEPS ==="
+echo "=== apply $JOB_NAME: mode=$MODE train-mode=$TRAIN_MODE views=$VIEWS lr=$LR gpus=$GPUS frames=$FRAMES limit=$LIMIT N=$NUM_LATENTS save_steps=$SAVE_STEPS ==="
 sed -e "s|@@JOB_NAME@@|$JOB_NAME|g" \
     -e "s|@@PRIORITY@@|$PRIORITY|g" \
     -e "s|@@NUM_GPUS@@|$GPUS|g" \
@@ -100,6 +111,7 @@ sed -e "s|@@JOB_NAME@@|$JOB_NAME|g" \
     -e "s|@@META_LIMIT@@|$LIMIT|g" \
     -e "s|@@SAVE_STEPS@@|$SAVE_STEPS|g" \
     -e "s|@@VLM_TRAIN_MODE@@|$TRAIN_MODE|g" \
+    -e "s|@@VLM_VIEWS@@|$VIEWS|g" \
     -e "s|@@VLM_NUM_LATENTS@@|$NUM_LATENTS|g" \
     -e "s|@@VLM_METADATA_PATH@@|$VLM_METADATA_PATH|g" \
     -e "s|@@OUTPUT_PATH@@|$OUTPUT_PATH|g" \

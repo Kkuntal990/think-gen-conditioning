@@ -82,22 +82,30 @@ def _read_first_vlm_feature(metadata_path: str) -> str:
     return row["vlm_feature"]
 
 
-def _load_vlm_feature(rel: str, vlm_base: str) -> dict:
+def _load_vlm_feature(rel: str, vlm_base: str, view: str = "both") -> dict:
     """Load one cached ``.pt`` for DiffSynth's ``special_operator_map``.
 
-    MUST be a module-level function (bound to ``vlm_base`` via ``functools.partial``),
-    not a local closure: the clean-resume patch runs the DataLoader with
-    ``multiprocessing_context="spawn"``, which pickles the operator to ship it to
-    workers — a local closure raises ``Can't pickle local object``. Passes the v2
-    ``stage_mask`` through when present (a ``None`` would break DiffSynth's
-    tensor-to-device pass over the feature dict; v1 caches omit it).
+    MUST be a module-level function (bound to ``vlm_base``/``view`` via
+    ``functools.partial``), not a local closure: the clean-resume patch runs the
+    DataLoader with ``multiprocessing_context="spawn"``, which pickles the operator to
+    ship it to workers — a local closure raises ``Can't pickle local object``.
+
+    ``view`` is the conditioning ablation: ``"both"`` keeps the full v2 cache (prefill
+    + post-gen); ``"prefill"`` slices to the prefill view only (image+instruction+
+    first-K think — drops the post-gen window). Passes the v2 ``stage_mask`` through
+    when present (a ``None`` would break DiffSynth's tensor-to-device pass over the
+    feature dict; v1 caches omit it).
     """
     import torch
 
+    from think_gen.connector import select_stage_view
+
     rec = torch.load(os.path.join(vlm_base, rel), map_location="cpu", weights_only=False)
-    feat = {"hidden": rec["hidden"], "token_region": rec["token_region"]}
-    if rec.get("stage_mask") is not None:
-        feat["stage_mask"] = rec["stage_mask"]
+    hidden, regions, stage_mask = select_stage_view(
+        rec["hidden"], rec["token_region"], rec.get("stage_mask"), view=view)
+    feat = {"hidden": hidden, "token_region": regions}
+    if stage_mask is not None:
+        feat["stage_mask"] = stage_mask
     return feat
 
 
@@ -141,6 +149,12 @@ def main() -> None:
              "lora = LoRA adapters on the DiT (via --lora_*) + connector + branches "
              "(matched to the LoRA baseline).",
     )
+    parser.add_argument(
+        "--vlm_views", choices=["both", "prefill"], default="both",
+        help="Conditioning ablation. both = prefill + post-gen window (full v2 cache); "
+             "prefill = image+instruction+first-K think only (ThinkJEPA-style; drops "
+             "the post-gen last-M window).",
+    )
     args = parser.parse_args()
     if args.task not in ("sft", "sft:train"):
         raise SystemExit(f"VLM-cond wrapper supports task=sft, got {args.task!r}")
@@ -179,7 +193,9 @@ def main() -> None:
             time_division_factor=4 if not args.framewise_decoding else 1,
             time_division_remainder=1 if not args.framewise_decoding else 0,
         ),
-        special_operator_map={"vlm_feature": functools.partial(_load_vlm_feature, vlm_base=vlm_base)},
+        special_operator_map={
+            "vlm_feature": functools.partial(_load_vlm_feature, vlm_base=vlm_base, view=args.vlm_views)
+        },
     )
 
     # --- Model: identical WanTrainingModule construction ---
@@ -276,9 +292,9 @@ def main() -> None:
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     if accelerator.is_main_process:
         logger.info(
-            "VLM-cond ready: mode=%s inject=%s d_vlm=%d n_tap=%d N=%d dit.dim=%d blocks=%d | "
-            "trainable=%.1fM",
-            args.vlm_train_mode, inject, d_vlm, n_tap, args.vlm_num_latents,
+            "VLM-cond ready: mode=%s views=%s inject=%s d_vlm=%d n_tap=%d N=%d dit.dim=%d "
+            "blocks=%d | trainable=%.1fM",
+            args.vlm_train_mode, args.vlm_views, inject, d_vlm, n_tap, args.vlm_num_latents,
             pipe.dit.dim, len(pipe.dit.blocks), n_train / 1e6,
         )
 

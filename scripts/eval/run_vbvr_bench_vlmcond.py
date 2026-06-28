@@ -91,6 +91,9 @@ def parse_args() -> argparse.Namespace:
     p.set_defaults(two_stage=True)
     p.add_argument("--prefill-tokens", type=int, default=16)
     p.add_argument("--postgen-tokens", type=int, default=768)
+    p.add_argument("--vlm-views", choices=["both", "prefill"], default="both",
+                   help="MUST match the trained model: both = full v2 cache; "
+                        "prefill = prefill view only (drops the post-gen window).")
     p.add_argument("--temperature", type=float, default=0.6)
     p.add_argument("--top-p", type=float, default=0.95)
     p.add_argument("--top-k", type=int, default=20)
@@ -203,6 +206,7 @@ def main() -> None:
     from extract_vlm_features import extract_one, load_models
     from run_vbvr_bench import build_pipeline, capped_size, gt_num_frames, list_samples
     from think_gen.conditioning import PromptVariant, TapConfig, TapPolicy, cache_path_for
+    from think_gen.connector import select_stage_view
     from think_gen.wan_patch import prime_inference_features
 
     args = parse_args()
@@ -265,10 +269,11 @@ def main() -> None:
             else:
                 gen_image = raw_image
             num_frames = args.num_frames or gt_num_frames(sdir / "ground_truth.mp4")
+            # Match the trained model's view (both = full v2 cache; prefill = prefill-only).
+            h, r, sm = select_stage_view(
+                rec["hidden"], rec["token_region"], rec.get("stage_mask"), view=args.vlm_views)
             with torch.inference_mode():
-                prime_inference_features(
-                    pipe, rec["hidden"], rec["token_region"], rec.get("stage_mask")
-                )
+                prime_inference_features(pipe, h, r, sm)
                 video = pipe(
                     prompt=prompt,
                     negative_prompt=args.negative_prompt,
