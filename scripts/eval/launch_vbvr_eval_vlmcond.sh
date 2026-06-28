@@ -29,6 +29,7 @@ set -euo pipefail
 NS="svcl-self-improve"
 RUN_NAME="" CKPT="" GPU="rtxa6000"
 NUM_SHARDS="8" MAX_PIXELS="0" LIMIT="0"
+NAME_SUFFIX="" SHARD_OFFSET="0" TOTAL_SHARDS=""   # multi-pool: per-job pods=--shards, global=--total-shards
 GT_BASE="/outputs/vbvr-bench"
 MODEL_DIR="/outputs/models/Wan2.2-TI2V-5B"
 VLM_MODEL_ID="Qwen/Qwen3-VL-8B-Thinking"
@@ -43,6 +44,9 @@ while [ $# -gt 0 ]; do
     --ckpt) CKPT="$2"; shift 2 ;;
     --gpu) GPU="$2"; shift 2 ;;
     --shards) NUM_SHARDS="$2"; shift 2 ;;
+    --name-suffix) NAME_SUFFIX="$2"; shift 2 ;;     # distinct k8s job name within one run (multi-pool split)
+    --shard-offset) SHARD_OFFSET="$2"; shift 2 ;;   # this job's shards = JOB_COMPLETION_INDEX + offset
+    --total-shards) TOTAL_SHARDS="$2"; shift 2 ;;   # global shard count (default = --shards)
     --max-pixels) MAX_PIXELS="$2"; shift 2 ;;
     --limit) LIMIT="$2"; shift 2 ;;
     --gt-base) GT_BASE="$2"; shift 2 ;;
@@ -70,6 +74,7 @@ case "$GPU" in
   *) echo "ERROR: --gpu must be rtxa6000 or a100" >&2; exit 2 ;;
 esac
 
+: "${TOTAL_SHARDS:=$NUM_SHARDS}"   # default global shard count = this job's pod count
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 K8S_DIR="$ROOT/k8s"
 SRC_DEST="/outputs/think-gen-vlmcond-src"
@@ -86,13 +91,14 @@ render_gen() {
   sed -e "s|@@RUN_NAME@@|$RUN_NAME|g" -e "s|@@NUM_SHARDS@@|$NUM_SHARDS|g" \
       -e "s|@@CKPT@@|$CKPT|g" -e "s|@@VLM_MODEL_ID@@|$VLM_MODEL_ID|g" \
       -e "s|@@VLM_CACHE_ROOT@@|$VLM_CACHE_ROOT|g" \
+      -e "s|@@NAME_SUFFIX@@|$NAME_SUFFIX|g" -e "s|@@SHARD_OFFSET@@|$SHARD_OFFSET|g" -e "s|@@TOTAL_SHARDS@@|$TOTAL_SHARDS|g" \
       -e "s|@@MAX_PIXELS@@|$MAX_PIXELS|g" -e "s|@@LIMIT@@|$LIMIT|g" \
       -e "s|@@GT_BASE@@|$GT_BASE|g" -e "s|@@MODEL_DIR@@|$MODEL_DIR|g" \
       -e "s|@@GPU@@|$GPU|g" -e "s|@@PRIORITY@@|$PRIORITY|g" \
       "$K8S_DIR/job-vbvr-eval-gen-vlmcond.yaml"
 }
 render_score() {
-  sed -e "s|@@RUN_NAME@@|$RUN_NAME|g" -e "s|@@NUM_SHARDS@@|$NUM_SHARDS|g" \
+  sed -e "s|@@RUN_NAME@@|$RUN_NAME|g" -e "s|@@NUM_SHARDS@@|$TOTAL_SHARDS|g" \
       -e "s|@@MAX_WAIT_SECONDS@@|$MAX_WAIT_SECONDS|g" -e "s|@@GT_BASE@@|$GT_BASE|g" \
       "$K8S_DIR/job-vbvr-eval-score.yaml"
 }

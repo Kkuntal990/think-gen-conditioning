@@ -14,7 +14,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: vbvr-gen-vlmcond-@@RUN_NAME@@
+  name: vbvr-gen-vlmcond-@@RUN_NAME@@@@NAME_SUFFIX@@
   namespace: svcl-self-improve
   labels:
     app: think-gen
@@ -45,7 +45,8 @@ spec:
           SRC=/outputs/think-gen-vlmcond-src
           export PYTHONPATH="${SRC}/src"
           OUT="/outputs/eval/@@RUN_NAME@@"
-          echo "=== vlmcond shard ${JOB_COMPLETION_INDEX}/@@NUM_SHARDS@@ on $(hostname); out=$OUT ==="
+          SHARD=$(( ${JOB_COMPLETION_INDEX} + @@SHARD_OFFSET@@ ))   # global shard idx (offset for multi-pool runs)
+          echo "=== vlmcond shard ${SHARD}/@@TOTAL_SHARDS@@ on $(hostname); out=$OUT ==="
           nvidia-smi -L || true
           apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
           pip install -U pip 2>&1 | tail -1
@@ -61,15 +62,15 @@ spec:
             echo "cache mode (@@VLM_CACHE_ROOT@@): skipping VLM prefetch"
           fi
           mkdir -p "$OUT"
-          echo "=== generate (conditioned) shard ${JOB_COMPLETION_INDEX}: ckpt='@@CKPT@@' max_pixels=@@MAX_PIXELS@@ ==="
+          echo "=== generate (conditioned) shard ${SHARD}: ckpt='@@CKPT@@' max_pixels=@@MAX_PIXELS@@ ==="
           python "${SRC}/scripts/eval/run_vbvr_bench_vlmcond.py" \
             --gt-base "@@GT_BASE@@" --out "$OUT" --model-dir "@@MODEL_DIR@@" \
             --ckpt "@@CKPT@@" --vlm-model-id "@@VLM_MODEL_ID@@" --vlm-cache-root "@@VLM_CACHE_ROOT@@" \
             --height 0 --width 0 --num-frames 0 --max-pixels @@MAX_PIXELS@@ --fps 16 --offload \
-            --num-shards @@NUM_SHARDS@@ --shard ${JOB_COMPLETION_INDEX} --limit @@LIMIT@@ \
-            2>&1 | tee "$OUT/gen.shard${JOB_COMPLETION_INDEX}.log"
-          touch "$OUT/.done.shard${JOB_COMPLETION_INDEX}"
-          echo "=== shard ${JOB_COMPLETION_INDEX} DONE (marker written) ==="
+            --num-shards @@TOTAL_SHARDS@@ --shard ${SHARD} --limit @@LIMIT@@ \
+            2>&1 | tee "$OUT/gen.shard${SHARD}.log"
+          touch "$OUT/.done.shard${SHARD}"
+          echo "=== shard ${SHARD} DONE (marker written) ==="
         env:
         - name: HF_TOKEN
           valueFrom:
