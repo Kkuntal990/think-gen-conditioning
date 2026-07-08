@@ -1,0 +1,297 @@
+# RCA: why the VLM-conditioned LoRA run regressed (0.5508 vs 0.5704) — and what actually fixes it
+
+*2026-07-08. Evidence: code audit of this branch, four literature sweeps (~25 primary
+sources fetched), and cluster forensics on the real caches + trained checkpoint
+(`/outputs/analysis/*.json`, scripts in `scripts/analysis/`). Supersedes the 2026-06-29
+Tier-0 readout ("gates never opened") with a materially different causal story.*
+
+## TL;DR
+
+The VLM **is** sending valid tokens (task identifiable at 90–100% from the cached
+features), and WAN **can** receive them (the decoupled cross-attn interface is
+magnitude-viable). The run failed because of a **compound failure**:
+
+1. **Gradient starvation (plumbing):** the scalar zero-init gate blocks every upstream
+   gradient (`∂L/∂θ_upstream ∝ gate = 0`); the gate's own gradient is a noise-scale
+   correlation. No literature case exists of this construction opening on a frozen
+   backbone.
+2. **Signal redundancy (physics):** text + first frame already determine the target
+   video on VBVR, so even the tiny leaked gradient carried *negative* pressure — the
+   branch's output is pure noise w.r.t. the loss, and the cheapest loss reduction is
+   to **silence it**.
+3. **Active muting (the new finding):** the trained connector is ~100× MORE collapsed
+   than random init (per-clip output variation 23% → 0.21% of token norm). Training
+   didn't fail to open the pathway — it actively closed it. Adam's update normalization
+   turns even 1e-3-scale gradients into full-size steps in whatever direction is
+   *consistent*, and the only consistent direction for a redundant noise branch is
+   "emit a constant".
+4. The −3.4% vs the LoRA baseline is the jointly-trained adapter (different
+   optimization trajectory with 600M dead params + `find_unused_parameters`) plus a
+   **constant 1–23%-of-attn_text bias vector** injected into 10 blocks (measured by
+   the dose probe — larger than the Tier-0 estimate; a real distractor) — not
+   evidence about VLM conditioning either way. **The core hypothesis was never
+   tested.**
+
+Consequence: fixing the gate init alone is **insufficient**. An opened gate attached to
+a redundant signal gets re-muted through `k_vlm`/`v_vlm` instead. The fix must combine
+(a) an unblocked gradient path, (b) informational pressure to use the VLM branch, and
+(c) feature preprocessing that exposes the signal.
+
+---
+
+## 1. What the diagnostics established
+
+### 1.1 The VLM features are valid and highly discriminative
+
+`scripts/analysis/vlm_cache_stats.py` on 120 bench caches (24 tasks × 5 samples,
+chance 4.2%), leave-one-out 5-NN on mean-pooled, **mean-centered** per-layer features:
+
+| Region | best-layer kNN task accuracy |
+|---|---|
+| instruction tokens | **100%** |
+| all regions pooled | 92.5% |
+| image tokens | 90.8% |
+| think (reasoning trace) | 90.8% |
+
+So the caches carry near-perfect task identity — including the generated reasoning
+region alone. **"Is our VLM sending valid tokens?" → yes.**
+
+But the signal is buried:
+
+- **Anisotropy** (expected for decoder LLMs — Ethayarajh'19; Godey'24): raw between-clip
+  cosine 0.66–0.996, rising with depth; after mean-centering it drops to ~0.
+- **Massive activations** (Sun et al. 2024; confirmed for Qwen-family in
+  arXiv:2603.05498, and now in our own caches): top feature dim is **200–550× the
+  median dim** in mid layers, with cross-clip coefficient of variation as low as
+  0.007 — i.e. a huge **constant** vector rides on every token. Token |max| hits ~694
+  at tap layer 30 vs RMS 8.3.
+- Any dot-product op over the raw features (our `Linear(4096→3072)`, attention logits,
+  cosine) is dominated by that constant direction. This is why everything downstream
+  "looks collapsed" while the information is fully intact in a low-magnitude subspace.
+
+### 1.2 The connector: not architecturally collapsed — actively muted by training
+
+`scripts/analysis/connector_forensics.py`, same 24 bench caches, random-init vs
+trained (`step-24000`):
+
+| Connector output | Random init | Trained |
+|---|---|---|
+| per-clip variation / token norm | **23.0%** | **0.21%** |
+| between-clip cosine (raw) | 0.944 | 1.0000 |
+| between-clip cosine (centered) | −0.043 | −0.042 |
+| within-clip token diversity (cos across the 128 tokens) | 0.993 | 1.0000 |
+| ‖out(real) − out(zero-context)‖ | 70.6 (> token norm 55.4) | — |
+
+Random init is input-sensitive; the trained connector is a constant emitter. Param
+norms barely moved (proj_w 155→151; latents 12.5→12.25) — a small, targeted
+reorganization whose sole effect was killing input-dependence. Mechanism: with
+`gate ≈ 1e-3`, upstream gradients are tiny but *directionally consistent* ("reduce the
+variance you inject"), and Adam rescales tiny-consistent gradients to full lr-sized
+steps. 24k steps of that = a muted branch.
+
+Two secondary architecture facts from the same probe:
+
+- The 128 latent tokens are near-identical even at init (within-clip cos 0.993):
+  128 queries × softmax over ~15k near-identical context tokens ≈ 128 copies of the
+  context mean. Effective token budget ≈ 1, not 128 (attention-dilution; matches
+  DETR/"uniform attention at init" literature, arXiv:2010.04159).
+- The std-0.02 layer/region/stage embeddings are numerically invisible next to the
+  projected content (‖proj‖ ≈ 125 vs ‖emb‖ ≈ 1.1) — the design intent ("depth &
+  modality cues") never functioned.
+
+### 1.3 Gates: random walk, never opened (confirms Tier-0)
+
+`step-24000` gates: `mean|g| = 5.4e-4, max = 1.24e-3`, mixed signs across the 10
+blocks — the signature of a parameter receiving only noise gradient.
+
+### 1.4 Dose + gradient probes on the real pipeline
+
+`scripts/analysis/pipe_probe.py` (real TI2V-5B, real clip + cache, A6000):
+
+**DOSE (trained step-24000, real denoising forward, blocks 0–9):**
+
+| Metric | Value | Meaning |
+|---|---|---|
+| ‖attn_vlm‖ (pre-gate) | 1848–2272 | vs ‖attn_text‖ 5.7–28.8 over the same queries |
+| forced gate=1 ratio | **76–364×** | the branch is ~2 orders of magnitude off-scale — gate=1 init would explode; the calibrated "on" dose is ~0.005–0.01 (exactly SANA's 0.01 scale) |
+| trained dose ratio (g·‖attn_vlm‖/‖attn_text‖) | 0.007–0.23 (mean ≈ 0.09) | the "inert" branch was actually injecting a **1–23% constant bias** into 10 blocks — a real distractor, plausibly part of the ID drop |
+| attention entropy over the 128 VLM tokens | **4.852 = ln(128) exactly** | perfectly uniform — the DiT reads the 128 near-identical tokens as ONE averaged constant token |
+| umT5 text-ctx token norm vs VLM token norm | ≈55 vs ≈35 | K-side magnitudes compatible; the mismatch is on the V/output side |
+
+**GRAD (fresh init, DiT frozen, real training forward+backward, 2 seeds):**
+
+| gate init | grad gate | grad k_vlm | grad v_vlm | grad proj_w | grad resampler |
+|---|---|---|---|---|---|
+| 0.0 | 0.102 | **0.0** | **0.0** | **0.0** | **0.0** |
+| 0.1 | 0.108 | 0.0026 | 0.863 | 0.586 | 2.043 |
+| 0.5 | 0.074 | 0.0020 | 1.469 | 0.998 | 3.465 |
+
+The chicken-and-egg is exact, not approximate: at gate=0 every upstream parameter
+receives literally zero gradient on the real pipeline. At 0.1 the bridge trains.
+(k_vlm's grad stays small because attention over identical tokens is key-independent
+— key gradients only appear once the tokens differentiate.) Per-step loss varied
+0.037–0.059 across seeds at fixed weights — the flow-matching per-step variance that
+produced the false-positive overfit "validation".
+
+### 1.5 The June-24 "validation" was a false positive
+
+The overfit smoke ("loss first5 0.0347 → last5 0.0058, 83% drop") ran with the DiT
+frozen and gate≈0 — at that operating point *almost nothing trainable had gradient*.
+Flow-matching loss at batch 1 varies enormously with the sampled timestep/noise; the
+"drop" was sampling variance, not learning. The |gate| movement (1e-4→2e-3 over 100
+steps) was the same Adam random walk seen at 24k steps. **Lesson: an overfit gate for
+this experiment must compare against a no-VLM control and pin timesteps.**
+
+### 1.6 What the −3.4% actually was
+
+- The eval loader (`load_conditioned`) is correct (rebuilds patched structure, fuses
+  LoRA via `pipe.load_lora`, hard-fails on missing branch keys) → the score measured
+  the real trained model.
+- With the VLM path inert, the model ≈ baseline DiT + a *different* LoRA adapter
+  (trained jointly with 600M dead params, different data order/seed) + a constant
+  ~0.1% bias in 10 blocks. The ID-concentrated drop is consistent with a slightly
+  worse adapter, and says nothing about conditioning.
+
+---
+
+## 2. Literature: why this failure was predictable, and what works
+
+Four sweeps (gating dynamics; LLM-features-as-conditioning; redundant-conditioning;
+learned-query collapse). Key convergent findings, with the strongest sources:
+
+**(a) Scalar zero-init gates only open when the branch is load-bearing.**
+Flamingo's tanh gates (arXiv:2204.14198, App. C.4) grow quickly — but its LM literally
+cannot predict interleaved text without the image. ControlNet's zero-*conv* is
+different in kind: per-weight gradients `∂L/∂W = δ·xᵀ ≠ 0` at `W=0` (and upstream is a
+pretrained encoder copy). ELLA found AdaLN **beats** AdaLN-Zero for connectors.
+ControlNeXt (arXiv:2408.06070) explicitly moved away from zero-init accumulation
+("prolonged warm-up"). LayerScale/CaiT (arXiv:2103.17239): per-channel diagonal
+scaling beats a scalar by >1pt and small-nonzero beats exact zero. **No published case
+of our exact construction (scalar zero gate, frozen backbone, redundant signal)
+succeeding.**
+
+**(b) The proven pattern at exactly our junction is IP-Adapter** (arXiv:2308.06721):
+`Z = Attn(Q,K,V) + Attn(Q,K',V')` — **no gate, weight fixed at 1**, K'/V'
+**warm-started from the text K/V**, entire backbone frozen so the new branch is the
+only trainable path. Identity-at-init, when needed, is achieved by **zero-initializing
+an output projection per-weight** (Fixup/AdapterTune/ControlNet-style), which passes
+thousands of gradient channels from step 1.
+
+**(c) Redundant conditioning is ignored — by default.** Modality-laziness /
+greedy-learner results (arXiv:2202.05306, 2305.01233); diffusion-specific: I2V models
+shortcut through the clean condition image (arXiv:2406.15735). No positive precedent
+of a duplicate-information stream helping without special training. The standard
+fixes: **drop the redundant condition during training** — ControlNet replaces **50% of
+text prompts with empty strings** for exactly this reason; InstructPix2Pix drops each
+condition independently (5%/5%/5%) and uses two-scale CFG at inference.
+
+**(d) LLM/VLM hidden states need a rescue recipe** (SANA, HunyuanVideo, LI-DiT,
+UniFusion, Playground v3, ELLA, ThinkJEPA): RMSNorm **on the raw features before any
+projection** + small nonzero learnable scale (SANA: 0.01 — NaN losses without);
+mid-layer taps, never the raw final layer (intermediate beats final by up to 16%,
+arXiv:2502.02013; UniFusion's learned weights rank penultimate layers lowest); a
+**bidirectional refiner** over the causal features (LI-DiT's token refiner; UniFusion)
+to fix measured positional bias; crop chat-template tokens (HunyuanVideo `crop_start`).
+
+**(e) Learned-query poolers under-use input without competition or aux pressure.**
+BLIP-2 needed stage-1 alignment losses; Q-Former queries end up "coupled, with
+abundant overlapped information" (Slot-VLM); DETR-family fixes are positional/anchor
+priors; Flamingo uses 64 latents × depth 6; IP-Adapter needs only 4–16 tokens.
+
+**(f) Aux alignment losses inject information the denoising loss won't.**
+REPA (arXiv:2410.06940): cosine alignment of DiT states (at ~30% depth, λ=0.5) to an
+external encoder. **Caveat for us: VideoREPA (arXiv:2505.23656) shows naive REPA
+degrades a pretrained video DiT** — use their Token Relation Distillation (L1 between
+pairwise token-similarity matrices) instead; +24% physical-commonsense on
+CogVideoX-5B finetuning.
+
+**(g) ThinkJEPA never faced our problem — structurally.** Its V-JEPA predictor has
+**no text prompt**: the VLM branch is the *only* semantic conditioning (replace, not
+add), injected as FiLM modulation of every block (dense gradient from step 1). Its
+ablation also warns: **either stream alone (encoding-only or AR-only) scored worse
+than no VLM guidance** — directly relevant to our prefill-only ablation plan.
+
+---
+
+## 3. Answers to the three headline questions
+
+**Was the RCA "gate didn't open" right?** Partially. The gate *is* the proximate
+plumbing failure (upstream grads ∝ g = 0), but the deeper cause is redundancy: the
+loss never wanted the branch, and what little gradient leaked through actively muted
+the connector. Fixing only the gate would most likely reproduce the result with the
+muting relocated into `k_vlm`/`v_vlm`.
+
+**Is the VLM sending valid tokens?** Yes — 90–100% task-identifiable (kNN) from every
+region of the cache, including the think trace. But the signal is ~0.2–2% of feature
+magnitude, hidden under Qwen massive activations (top dim 200–550× median, constant
+across clips) and anisotropy. Without per-dim centering/normalization *before*
+projection, downstream modules see mostly a constant.
+
+**Can WAN receive valid signals?** Yes, mechanically: the decoupled cross-attn
+interface is the IP-Adapter topology, `q`/`o` shared with a trained text path,
+magnitudes reconcilable via `norm_k_vlm`. What WAN lacked was (i) any gradient
+pressure to read the tokens and (ii) tokens worth reading (constant emitter + 128
+near-identical latents ⇒ effective conditioning ≈ 1 constant token). The dose probe
+quantifies the interface's viability directly (§1.4).
+
+---
+
+## 4. The fix, grounded
+
+### Architecture (v2 conditioning stack)
+
+1. **Feature preprocessing (SANA/LLM2CLIP-grounded):** per-layer RMSNorm on raw VLM
+   states **before** the 4096→3072 projection, plus a per-dim mean subtraction using a
+   running/calibration mean (kills the massive-activation constant; our kNN shows the
+   signal survives centering perfectly). Keep the learnable per-dim RMSNorm scale.
+2. **Kill the scalar zero gate.** Branch weight fixed at 1; identity-at-init via
+   **zero-init of the branch value/output projection per-weight** (`v_vlm` zero, or a
+   new `out_vlm` zero-Linear), giving dense gradient from step 1 (ControlNet/Fixup
+   math). Warm-start `k_vlm` from the block's text `k` (IP-Adapter). **Calibrate the
+   branch magnitude**: the dose probe measured attn_vlm 76–364× attn_text, so the
+   branch output needs its own norm (RMSNorm on attn_vlm) or a per-channel LayerScale
+   initialized ≈0.01 (SANA's value; NOT 1.0, NOT a zero scalar).
+3. **Connector:** keep the Perceiver resampler but (a) drop latents to 32–64
+   (Flamingo 64, IP-Adapter 16 — our 128-identical-tokens buys nothing), (b) add a
+   2-block **bidirectional refiner** over the (normalized) VLM tokens before
+   resampling (LI-DiT/UniFusion), (c) crop chat-template/`OTHER` tokens, (d) tap
+   layers {4,…,32}, dropping 0 and 35 (intermediate-layer evidence).
+4. **Trainable surface phase 1: bridge-only** (connector + branches; DiT/LoRA frozen)
+   — the IP-Adapter/BLIP-2/ELLA condition under which the new path is the *only* way
+   to reduce loss.
+
+### Training (anti-redundancy)
+
+5. **Text dropout 50%** during phase 1 (ControlNet's exact recipe), VLM-feature
+   dropout 10% (enables null-plan CFG + utilization measurement), both 5%
+   (InstructPix2Pix). On text-dropped samples the semantics can only route through
+   the VLM branch.
+6. **Phase 2:** unfreeze LoRA jointly, keep text dropout ~15%, branches warm.
+7. **Optional but high-value: TRD aux loss** (VideoREPA form, λ=0.5, ~40% DiT depth):
+   L1 between token-similarity structures of DiT states and VLM plan tokens — a
+   gradient channel that exists even where denoising MSE is flat.
+8. **Inference: two-scale CFG** (InstructPix2Pix equation) over text and plan;
+   `‖v(c_T, plan) − v(c_T, ∅)‖` becomes the live train-time utilization metric.
+
+### Instrumentation (never fly blind again)
+
+9. Log per-block: gate/LayerScale magnitudes, ‖attn_vlm‖/‖attn_text‖, connector
+   output per-clip deviation (the 23%→0.2% collapse would have been visible in the
+   first 1k steps), and grad-norm ratio connector/LoRA.
+10. Every N k steps: 20-clip mini-eval generating with plan vs null-plan
+    (conditional-utilization, arXiv:2202.05306).
+
+### Experiment roadmap (ordered)
+
+| # | Experiment | GPUs | Success gate |
+|---|---|---|---|
+| E0 | Fixed-timestep overfit sanity (v2 stack, 2 clips, vs no-VLM control) | 1×A6000 | loss(VLM) < loss(control) at matched steps; branch dose grows |
+| E1 | Bridge-only + text-dropout 50%, 100k, LoRA frozen at baseline adapter | 4×A100 | utilization metric > 0 by 10–15k steps (ControlNet "sudden convergence" window) |
+| E2 | + joint LoRA phase 2 | 4×A100 | VBVR mean_score vs 0.5704 |
+| E3 | + TRD aux loss ablation | 4×A100 | mean_score delta |
+| E4 | Replace-text variant (VLM features as sole semantic conditioning, ELLA-style) | 4×A100 | the structurally clean headline claim |
+| — | **Do NOT resume the prefill-only run** as-is: same dead architecture, and ThinkJEPA's ablation says single-stream guidance can be *worse* than none | | |
+
+Cost note: E1+E2 ≈ one repeat of the original run. E0 is hours. The v2 stack changes
+are ~2–3 days of code (connector preprocessing, branch rewrite, dropout plumbing,
+instrumentation).

@@ -18,6 +18,42 @@ YAML, commit). Keep it concise; note only config diffs from the prior run.
 - **Result:** worked / failed + root cause
 -->
 
+## 2026-07-08 — VLM-cond RCA: why the LoRA run regressed (deep analysis, no training)
+
+- **Goal:** root-cause the 0.5508-vs-0.5704 regression beyond the Tier-0 "gates never
+  opened" readout: is the VLM sending valid tokens, can WAN receive them, what fixes
+  are literature-grounded.
+- **Method:** code audit + 4 literature sweeps (~25 primary sources) + cluster
+  forensics on the real caches/checkpoint (`scripts/analysis/{vlm_cache_stats,
+  connector_forensics,pipe_probe}.py`, results `/outputs/analysis/*.json`, A6000
+  helper pod).
+- **Findings (full doc: `docs/vlm-conditioning-rca.md`):**
+  1. **VLM tokens are valid**: 5-NN task-ID 90–100% (24 tasks × 5, chance 4.2%) from
+     mean-centered pooled features — every region incl. think. Signal buried under Qwen
+     massive activations (top dim 200–550× median, cross-clip CV ~0.01) + anisotropy
+     (raw cos up to 0.996).
+  2. **Trained connector is ~100× MORE collapsed than random init** (per-clip output
+     variation 23% → 0.21%): training actively muted the branch (Adam turns the tiny
+     gate-leaked but consistent "reduce injected noise" gradient into full-size steps).
+  3. **Gradient starvation exact**: at gate=0, upstream grads are literally 0.0 on the
+     real pipeline; at 0.1 the bridge trains (grad probe).
+  4. **Magnitude mismatch**: attn_vlm is 76–364× attn_text pre-gate → trained gates
+     injected a 1–23% constant-bias distractor; gate=1 init would explode; correct
+     scale ≈0.01 (SANA). Attention over the 128 latents is uniform to 3 decimals
+     (=ln 128) — effective conditioning was ONE constant token.
+  5. June-24 overfit "validation" was a false positive (per-step flow-matching loss
+     variance 0.037–0.059 at fixed weights; DiT frozen + gate 0 ⇒ nothing could learn).
+- **Verdict:** compound failure — zero-init scalar gate (plumbing) × signal redundancy
+  (text+first-frame suffice ⇒ no positive pressure) × missing feature rescue
+  (norm-before-projection). Fix needs all three: IP-Adapter-style branch (no scalar
+  gate, zero-init out-proj, k warm-start, ~0.01 scale), text-dropout 50% phase-1
+  bridge-only training, RMSNorm+centering before projection, mid-layer taps,
+  bidirectional refiner, utilization instrumentation. Roadmap E0–E4 in the doc.
+  **Prefill-only run should NOT be resumed as-is** (same dead architecture;
+  ThinkJEPA ablation: single-stream guidance can be worse than none).
+- **Artifacts:** `docs/vlm-conditioning-rca.md`, `scripts/analysis/*`,
+  `/outputs/analysis/*.json`, this branch.
+
 ## 2026-06-27 — VLM→WAN conditioning: 100k feature extraction (8B, vLLM, v2 two-stage) + connector reader
 
 - **Goal:** extract frozen reasoning features for the whole 100k VBVR train set to condition TI2V-5B (Approach B), then make the connector/dataset/eval read them.
