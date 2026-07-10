@@ -24,6 +24,8 @@
 #     --frames N                 num_frames cap override
 #     --limit N                  metadata clip cap (0 = all)
 #     --save-steps N             checkpoint cadence override
+#     --text-dropout P           ControlNet text-dropout prob (S1 triage arm:
+#                                0 = arm A, 0.5 = arm B); folded into the run tag
 #     --no-stage                 skip re-staging source to the PVC
 #     --dry-run                  render + client-validate only
 set -euo pipefail
@@ -38,6 +40,7 @@ DRY=""
 STAGER="think-gen-jupyter"   # persistent helper pod (mounts /outputs); the old vlmcond-stager is gone
 LORA_RANK="32"
 LORA_TARGET_MODULES="q,k,v,o,ffn.0,ffn.2"
+TEXT_DROPOUT="0"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,6 +54,7 @@ while [ $# -gt 0 ]; do
     --zero-stage) ZERO_STAGE="$2"; shift 2 ;;
     --metrics-every) METRICS_EVERY="$2"; shift 2 ;;
     --metrics-util-every) METRICS_UTIL_EVERY="$2"; shift 2 ;;
+    --text-dropout) TEXT_DROPOUT="$2"; shift 2 ;;
     --no-stage) STAGE=0; shift ;;
     --dry-run) DRY="--dry-run=client"; shift ;;
     -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
@@ -67,6 +71,12 @@ case "$TRAIN_MODE" in
   *) echo "ERROR: --train-mode must be full|bridge|lora" >&2; exit 2 ;;
 esac
 
+# S1 triage: fold the text-dropout prob into the tag so arm A (td0) and arm B
+# (td50) get distinct job names, output dirs, and metadata CSVs (no collision /
+# no concurrent-write race when both arms run at once). 0 -> td0, 0.5 -> td50.
+TDTAG=$(awk -v p="$TEXT_DROPOUT" 'BEGIN{printf "td%d", p*100}')
+TAG="${TAG}-${TDTAG}"
+
 case "$MODE" in
   smoke)
     JOB_NAME="wan-ti2v-5b-vlm-cond-${TAG}-smoke"
@@ -78,7 +88,7 @@ case "$MODE" in
   full)
     JOB_NAME="wan-ti2v-5b-vlm-cond-${TAG}"
     : "${GPUS:=4}"; : "${FRAMES:=209}"; : "${LIMIT:=0}"; : "${SAVE_STEPS:=4000}"
-    VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm.csv"
+    VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm_${TAG}.csv"
     OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-${TAG}"
     PRIORITY=""   # priority 0 (less preemptible), matched to baseline; <=8 A100 cap
     ;;
@@ -96,7 +106,7 @@ if [ "$STAGE" = 1 ]; then
   echo "staged."
 fi
 
-echo "=== apply $JOB_NAME: mode=$MODE train-mode=$TRAIN_MODE lr=$LR gpus=$GPUS frames=$FRAMES limit=$LIMIT N=$NUM_LATENTS save_steps=$SAVE_STEPS ==="
+echo "=== apply $JOB_NAME: mode=$MODE train-mode=$TRAIN_MODE lr=$LR gpus=$GPUS frames=$FRAMES limit=$LIMIT N=$NUM_LATENTS save_steps=$SAVE_STEPS text_dropout=$TEXT_DROPOUT ==="
 sed -e "s|@@JOB_NAME@@|$JOB_NAME|g" \
     -e "s|@@PRIORITY@@|$PRIORITY|g" \
     -e "s|@@NUM_GPUS@@|$GPUS|g" \
@@ -108,6 +118,7 @@ sed -e "s|@@JOB_NAME@@|$JOB_NAME|g" \
     -e "s|@@ZERO_STAGE@@|$ZERO_STAGE|g" \
     -e "s|@@METRICS_EVERY@@|$METRICS_EVERY|g" \
     -e "s|@@METRICS_UTIL_EVERY@@|$METRICS_UTIL_EVERY|g" \
+    -e "s|@@TEXT_DROPOUT@@|$TEXT_DROPOUT|g" \
     -e "s|@@VLM_METADATA_PATH@@|$VLM_METADATA_PATH|g" \
     -e "s|@@OUTPUT_PATH@@|$OUTPUT_PATH|g" \
     -e "s|@@TRAINABLE_ARGS@@|$TRAINABLE_ARGS|g" \
