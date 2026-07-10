@@ -52,25 +52,49 @@ def parse_args() -> argparse.Namespace:
     # --- generation (mirror run_vbvr_bench.py) ---
     p.add_argument("--gt-base", required=True, help="VBVR-Bench root (the GT).")
     p.add_argument("--out", required=True, help="Output root for generated mp4s.")
-    p.add_argument("--model-dir", default="/outputs/models/Wan2.2-TI2V-5B",
-                   help="HF-prefetched TI2V-5B weights (base DiT shards, T5, VAE, tokenizer).")
-    p.add_argument("--ckpt", required=True,
-                   help="Conditioned checkpoint (.safetensors) from train_vlm_cond.py "
-                        "(LoRA or full-FT; DiT-side blocks.* + pipe.vlm_conditioner.connector.*).")
-    p.add_argument("--lora-alpha", type=float, default=1.0,
-                   help="LoRA merge strength for a LoRA ckpt (1.0 = as trained; ignored for full-FT).")
-    p.add_argument("--vlm-cache-root", default="",
-                   help="If set, READ pre-extracted VLM features (.pt) from this dir (keyed by clip "
-                        "video path via cache_path_for) instead of running the VLM here — exact parity "
-                        "with the training extraction, and NO VLM is loaded at eval.")
+    p.add_argument(
+        "--model-dir",
+        default="/outputs/models/Wan2.2-TI2V-5B",
+        help="HF-prefetched TI2V-5B weights (base DiT shards, T5, VAE, tokenizer).",
+    )
+    p.add_argument(
+        "--ckpt",
+        required=True,
+        help="Conditioned checkpoint (.safetensors) from train_vlm_cond.py "
+        "(LoRA or full-FT; DiT-side blocks.* + pipe.vlm_conditioner.connector.*).",
+    )
+    p.add_argument(
+        "--lora-alpha",
+        type=float,
+        default=1.0,
+        help="LoRA merge strength for a LoRA ckpt (1.0 = as trained; ignored for full-FT).",
+    )
+    p.add_argument(
+        "--vlm-cache-root",
+        default="",
+        help="If set, READ pre-extracted VLM features (.pt) from this dir (keyed by clip "
+        "video path via cache_path_for) instead of running the VLM here — exact parity "
+        "with the training extraction, and NO VLM is loaded at eval.",
+    )
     p.add_argument("--height", type=int, default=0, help="DEVIATION: force gen height (0 = raw).")
     p.add_argument("--width", type=int, default=0, help="DEVIATION: force gen width (0 = raw).")
-    p.add_argument("--num-frames", type=int, default=0,
-                   help="DEVIATION: force frame count (0 = GT clip's raw count, like authors).")
-    p.add_argument("--max-pixels", type=int, default=0,
-                   help="DEVIATION: cap native gen resolution (OOM escape; prefer --offload).")
-    p.add_argument("--offload", action="store_true",
-                   help="DiffSynth model CPU-offload so VLM + native-res gen fit a smaller GPU.")
+    p.add_argument(
+        "--num-frames",
+        type=int,
+        default=0,
+        help="DEVIATION: force frame count (0 = GT clip's raw count, like authors).",
+    )
+    p.add_argument(
+        "--max-pixels",
+        type=int,
+        default=0,
+        help="DEVIATION: cap native gen resolution (OOM escape; prefer --offload).",
+    )
+    p.add_argument(
+        "--offload",
+        action="store_true",
+        help="DiffSynth model CPU-offload so VLM + native-res gen fit a smaller GPU.",
+    )
     p.add_argument("--fps", type=int, default=16)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--negative-prompt", default=NEGATIVE_PROMPT)
@@ -86,8 +110,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-think-tokens", type=int, default=256)  # only used with --single-stage
     p.add_argument("--max-new-tokens", type=int, default=3072)
     # v2 two-stage cache (match training): prefill stub + post-gen window + stage_mask.
-    p.add_argument("--single-stage", dest="two_stage", action="store_false",
-                   help="Disable v2 two-stage extraction (legacy single-tensor features).")
+    p.add_argument(
+        "--single-stage",
+        dest="two_stage",
+        action="store_false",
+        help="Disable v2 two-stage extraction (legacy single-tensor features).",
+    )
     p.set_defaults(two_stage=True)
     p.add_argument("--prefill-tokens", type=int, default=16)
     p.add_argument("--postgen-tokens", type=int, default=768)
@@ -107,9 +135,9 @@ def _vlm_args(args: argparse.Namespace) -> argparse.Namespace:
         temperature=args.temperature,
         top_p=args.top_p,
         top_k=args.top_k,
-        pool="none",                       # keep per-token states (training used none)
+        pool="none",  # keep per-token states (training used none)
         max_think_tokens=args.max_think_tokens,
-        two_stage=args.two_stage,          # v2: emit prefill + post-gen views + stage_mask
+        two_stage=args.two_stage,  # v2: emit prefill + post-gen views + stage_mask
         prefill_tokens=args.prefill_tokens,
         postgen_tokens=args.postgen_tokens,
         save_think_text=False,
@@ -148,11 +176,19 @@ def load_conditioned(pipe, ckpt_path: str, device: str, dtype, lora_alpha: float
     # DiT-side keys (LoRA adapters + gated branches) are stored as "blocks.N..."
     # (relative to pipe.dit); connector keys keep the "pipe.vlm_conditioner." prefix.
     dit_sd = {k: v for k, v in sd.items() if not k.startswith("pipe.vlm_conditioner.")}
-    cond_sd = {k[len("pipe.vlm_conditioner."):]: v
-               for k, v in sd.items() if k.startswith("pipe.vlm_conditioner.")}
+    cond_sd = {
+        k[len("pipe.vlm_conditioner.") :]: v
+        for k, v in sd.items()
+        if k.startswith("pipe.vlm_conditioner.")
+    }
     is_lora = any(".lora_A." in k or ".lora_B." in k for k in dit_sd)
-    inject = sorted({int(k.split(".")[1]) for k in dit_sd
-                     if k.startswith("blocks.") and ".cross_attn.k_vlm." in k})
+    inject = sorted(
+        {
+            int(k.split(".")[1])
+            for k in dit_sd
+            if k.startswith("blocks.") and ".cross_attn.k_vlm." in k
+        }
+    )
     if not inject:
         raise SystemExit(f"{ckpt_path}: no gated-branch (cross_attn.k_vlm) keys found")
 
@@ -181,14 +217,24 @@ def load_conditioned(pipe, ckpt_path: str, device: str, dtype, lora_alpha: float
         raise SystemExit(f"connector keys missing from ckpt: {mc.missing_keys[:5]} ...")
     # the gated branches MUST have landed — else the gate stays zero-init and the model
     # silently degrades to base behavior.
-    bad = [k for k in md.unexpected_keys if "cross_attn.k_vlm" in k or k.endswith("cross_attn.gate")]
+    bad = [
+        k for k in md.unexpected_keys if "cross_attn.k_vlm" in k or k.endswith("cross_attn.gate")
+    ]
     if bad:
         raise SystemExit(f"gated-branch keys not applied (unexpected): {bad[:5]} ...")
     logger.info(
         "conditioned ckpt loaded: lora=%s alpha=%.2f inject=%s n_tap=%d d_vlm=%d d_dit=%d N=%d | "
         "dit-side loaded=%d (unexpected=%d) connector unexpected=%d",
-        is_lora, lora_alpha, inject, n_tap, d_vlm, d_dit, num_latents,
-        len(rest) - len(md.unexpected_keys), len(md.unexpected_keys), len(mc.unexpected_keys),
+        is_lora,
+        lora_alpha,
+        inject,
+        n_tap,
+        d_vlm,
+        d_dit,
+        num_latents,
+        len(rest) - len(md.unexpected_keys),
+        len(md.unexpected_keys),
+        len(mc.unexpected_keys),
     )
 
 
@@ -198,10 +244,10 @@ def main() -> None:
 
     import torch
     from diffsynth.utils.data import save_video
-    from PIL import Image, ImageOps
-
     from extract_vlm_features import extract_one, load_models
+    from PIL import Image, ImageOps
     from run_vbvr_bench import build_pipeline, capped_size, gt_num_frames, list_samples
+
     from think_gen.conditioning import PromptVariant, TapConfig, TapPolicy, cache_path_for
     from think_gen.wan_patch import prime_inference_features
 
@@ -213,8 +259,15 @@ def main() -> None:
     if args.limit:
         samples = samples[: args.limit]
     shard = [s for i, s in enumerate(samples) if i % args.num_shards == args.shard]
-    logger.info("shard %d/%d: %d of %d samples; ckpt=%s; offload=%s",
-                args.shard, args.num_shards, len(shard), len(samples), args.ckpt, args.offload)
+    logger.info(
+        "shard %d/%d: %d of %d samples; ckpt=%s; offload=%s",
+        args.shard,
+        args.num_shards,
+        len(shard),
+        len(samples),
+        args.ckpt,
+        args.offload,
+    )
 
     # Conditioning features: either PRE-EXTRACTED (--vlm-cache-root; same vLLM v2
     # pipeline as training → exact parity + no per-clip VLM at eval) or extracted
@@ -235,7 +288,9 @@ def main() -> None:
     else:
         vlm = load_models(_vlm_args(args), cfg)
     pipe = build_pipeline(args.model_dir, dit_path="", offload=args.offload)
-    load_conditioned(pipe, args.ckpt, device="cuda", dtype=torch.bfloat16, lora_alpha=args.lora_alpha)
+    load_conditioned(
+        pipe, args.ckpt, device="cuda", dtype=torch.bfloat16, lora_alpha=args.lora_alpha
+    )
 
     done = failed = 0
     for folder, task, idx in shard:

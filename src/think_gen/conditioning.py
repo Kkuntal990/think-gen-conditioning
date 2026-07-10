@@ -63,8 +63,7 @@ PLANNING_USER = (
 # Ablation B: ThinkJEPA-style grounded *description* (no forward planning) —
 # tests whether forward planning beats plain scene grounding.
 DESCRIPTION_SYSTEM = (
-    "You are a careful visual analyst. Describe the scene in the image and the "
-    "task it poses."
+    "You are a careful visual analyst. Describe the scene in the image and the task it poses."
 )
 DESCRIPTION_USER = "Task: {prompt}\nDescribe the scene and what the task requires."
 

@@ -95,9 +95,13 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cache-root", required=True)
     p.add_argument("--limit", type=int, default=120)
-    p.add_argument("--per-label", type=int, default=0,
-                   help=">0: pick exactly this many clips per label (labels with fewer "
-                        "are skipped) so leave-one-out kNN is interpretable.")
+    p.add_argument(
+        "--per-label",
+        type=int,
+        default=0,
+        help=">0: pick exactly this many clips per label (labels with fewer "
+        "are skipped) so leave-one-out kNN is interpretable.",
+    )
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out", default="")
     args = p.parse_args()
@@ -181,8 +185,13 @@ def main() -> None:
         logger.info(
             "[%s] N=%d labels=%d chance=%.3f | best-layer kNN=%.3f | "
             "cos raw %.3f..%.3f centered %.3f..%.3f",
-            rname, len(lbls), len(set(lbls)), chance, best,
-            min(pl["cos_raw"] for pl in per_layer), max(pl["cos_raw"] for pl in per_layer),
+            rname,
+            len(lbls),
+            len(set(lbls)),
+            chance,
+            best,
+            min(pl["cos_raw"] for pl in per_layer),
+            max(pl["cos_raw"] for pl in per_layer),
             min(pl["cos_centered"] for pl in per_layer),
             max(pl["cos_centered"] for pl in per_layer),
         )

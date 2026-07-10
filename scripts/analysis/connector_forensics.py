@@ -121,8 +121,11 @@ def main() -> None:
     report: dict = {}
 
     torch.manual_seed(0)
-    conn = VLMWanConnector(d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=3072,
-                           num_latents=args.num_latents).to(args.device).eval()
+    conn = (
+        VLMWanConnector(d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=3072, num_latents=args.num_latents)
+        .to(args.device)
+        .eval()
+    )
 
     # --- 1/2: random init behavior ---
     out_rand = run_connector(conn, recs, args.device)
@@ -139,26 +142,29 @@ def main() -> None:
         out_zero = run_connector(conn, [zrec], args.device)[0]
     delta_zero = float((out_rand[0] - out_zero).norm(dim=-1).mean())
     report["random_init"]["delta_vs_zero_context"] = round(delta_zero, 3)
-    logger.info("[RANDOM INIT] ||out(real) - out(zero-context)|| = %.3f "
-                "(vs token norm %.2f)", delta_zero, report["random_init"]["token_norm"])
+    logger.info(
+        "[RANDOM INIT] ||out(real) - out(zero-context)|| = %.3f (vs token norm %.2f)",
+        delta_zero,
+        report["random_init"]["token_norm"],
+    )
 
     # --- 3/4: trained checkpoint ---
     if args.ckpt:
         from safetensors.torch import load_file
 
         sd = load_file(args.ckpt)
-        gates = sorted(
-            (k, float(v)) for k, v in sd.items() if k.endswith(".cross_attn.gate")
-        )
+        gates = sorted((k, float(v)) for k, v in sd.items() if k.endswith(".cross_attn.gate"))
         report["gates"] = {k: round(v, 6) for k, v in gates}
         gabs = [abs(v) for _, v in gates]
-        logger.info("[TRAINED] gates mean|g|=%.2e max|g|=%.2e values=%s",
-                    sum(gabs) / len(gabs), max(gabs),
-                    [round(v, 5) for _, v in gates])
+        logger.info(
+            "[TRAINED] gates mean|g|=%.2e max|g|=%.2e values=%s",
+            sum(gabs) / len(gabs),
+            max(gabs),
+            [round(v, 5) for _, v in gates],
+        )
 
         conn_sd = {
-            k[len(CONNECTOR_PREFIX):]: v for k, v in sd.items()
-            if k.startswith(CONNECTOR_PREFIX)
+            k[len(CONNECTOR_PREFIX) :]: v for k, v in sd.items() if k.startswith(CONNECTOR_PREFIX)
         }
         missing, unexpected = conn.load_state_dict(conn_sd, strict=False)
         logger.info("connector load: missing=%s unexpected=%s", missing, unexpected)
@@ -169,8 +175,9 @@ def main() -> None:
 
         # how far did training move the connector? compare param norms vs a fresh init
         torch.manual_seed(0)
-        fresh = VLMWanConnector(d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=3072,
-                                num_latents=args.num_latents)
+        fresh = VLMWanConnector(
+            d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=3072, num_latents=args.num_latents
+        )
         drift = {}
         fresh_sd = fresh.state_dict()
         for k in ("proj_w", "latents", "layer_emb"):
@@ -185,8 +192,7 @@ def main() -> None:
         # k_vlm/v_vlm: trained vs default-init statistics
         kv = {}
         for name in ("k_vlm", "v_vlm"):
-            ws = [v.float() for k, v in sd.items()
-                  if f".cross_attn.{name}.weight" in k]
+            ws = [v.float() for k, v in sd.items() if f".cross_attn.{name}.weight" in k]
             if ws:
                 kv[name] = {
                     "mean_norm": round(float(torch.stack([w.norm() for w in ws]).mean()), 2),

@@ -71,8 +71,9 @@ def main() -> None:
         by_task[task].append(path)
     tasks = [t for t in sorted(by_task) if len(by_task[t]) >= args.per_task][: args.tasks]
     picked = [(t, pp) for t in tasks for pp in by_task[t][: args.per_task]]
-    logger.info("picked %d clips over %d tasks (chance=%.3f)",
-                len(picked), len(tasks), 1 / len(tasks))
+    logger.info(
+        "picked %d clips over %d tasks (chance=%.3f)", len(picked), len(tasks), 1 / len(tasks)
+    )
 
     hiddens, labels = [], []
     for t, path in picked:
@@ -92,7 +93,7 @@ def main() -> None:
         """One clip's pooled context per layer [L,3072] as the resampler sees it."""
         if variant == "A_current":
             x = torch.einsum("ltv,lvd->ltd", h, proj)
-            x = rmsnorm(x)                       # RMSNorm(3072) AFTER projection
+            x = rmsnorm(x)  # RMSNorm(3072) AFTER projection
         elif variant == "B_rms_first":
             x = torch.einsum("ltv,lvd->ltd", rmsnorm(h), proj)
         elif variant == "C_centered":
@@ -101,10 +102,13 @@ def main() -> None:
             x = torch.einsum("ltv,lvd->ltd", rmsnorm(h - mean[:, None, :]), proj)
         else:
             raise ValueError(variant)
-        return x.mean(dim=1)                     # pool tokens -> [L,3072]
+        return x.mean(dim=1)  # pool tokens -> [L,3072]
 
-    report: dict = {"n_clips": len(picked), "n_tasks": len(tasks),
-                    "chance": round(1 / len(tasks), 3)}
+    report: dict = {
+        "n_clips": len(picked),
+        "n_tasks": len(tasks),
+        "chance": round(1 / len(tasks), 3),
+    }
     for variant in ("A_current", "B_rms_first", "C_centered", "D_center_rms"):
         feats = torch.stack([context(h, variant) for h in hiddens])  # [N,L,3072]
         cos_layers = [pairwise_cos_mean(feats[:, layer]) for layer in range(n_tap)]

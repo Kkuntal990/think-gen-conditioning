@@ -80,42 +80,84 @@ def parse_args() -> argparse.Namespace:
     # DiffSynth metadata.csv (video,prompt) — the latter gives feature caches for
     # EXACTLY the training clips, so conditioned SFT matches the no-VLM baseline.
     p.add_argument("--parquet", type=Path, default=None, help="VBVR metadata.parquet.")
-    p.add_argument("--metadata-csv", type=Path, default=None,
-                   help="DiffSynth metadata.csv (video,prompt); alternative to --parquet.")
+    p.add_argument(
+        "--metadata-csv",
+        type=Path,
+        default=None,
+        help="DiffSynth metadata.csv (video,prompt); alternative to --parquet.",
+    )
     p.add_argument("--base-path", type=Path, required=True, help="Root *_path fields resolve to.")
     p.add_argument("--out", type=Path, required=True, help="Cache output root.")
     p.add_argument("--generators", type=str, default="", help="Comma-separated generators (all).")
     p.add_argument("--limit", type=int, default=0, help="Max total clips (0 = all).")
     p.add_argument("--per-generator-limit", type=int, default=0, help="Max clips per generator.")
     p.add_argument("--require-video-exists", action="store_true", help="Skip rows w/o video file.")
-    p.add_argument("--stratify", action="store_true",
-                   help="With --limit: sample evenly across generators (round-robin) so the "
-                        "set spans all task families/difficulties (for diagnostics).")
+    p.add_argument(
+        "--stratify",
+        action="store_true",
+        help="With --limit: sample evenly across generators (round-robin) so the "
+        "set spans all task families/difficulties (for diagnostics).",
+    )
     p.add_argument("--shard-index", type=int, default=0, help="This shard's index (0-based).")
     p.add_argument("--num-shards", type=int, default=1, help="Total shards (round-robin split).")
     p.add_argument("--overwrite", action="store_true", help="Re-extract even if cache exists.")
     # model / prompt / tap (see think_gen.conditioning)
     p.add_argument("--model-id", type=str, default="Qwen/Qwen3-VL-8B-Thinking", help="Frozen VLM.")
-    p.add_argument("--prompt-variant", type=str, default="planning",
-                   choices=[v.value for v in PromptVariant], help="Instruction wrapper.")
-    p.add_argument("--tap-policy", type=str, default="multi_no_final",
-                   choices=[v.value for v in TapPolicy], help="Which layers to cache.")
+    p.add_argument(
+        "--prompt-variant",
+        type=str,
+        default="planning",
+        choices=[v.value for v in PromptVariant],
+        help="Instruction wrapper.",
+    )
+    p.add_argument(
+        "--tap-policy",
+        type=str,
+        default="multi_no_final",
+        choices=[v.value for v in TapPolicy],
+        help="Which layers to cache.",
+    )
     p.add_argument("--tap-count", type=int, default=8, help="Layers for multi-layer policies.")
-    p.add_argument("--pool", type=str, default="none", choices=["none", "region_mean"],
-                   help="'none' keeps per-token states; 'region_mean' one vec/region/layer.")
-    p.add_argument("--max-think-tokens", type=int, default=768,
-                   help="Cap cached reasoning tokens (keeps the tail; 0 = no cap). pool=none only. "
-                        "768 captures 100%% of observed 8B answers (max 705 tok).")
-    p.add_argument("--dtype", type=str, default="bfloat16", choices=list(_DTYPES),
-                   help="Storage + compute dtype.")
+    p.add_argument(
+        "--pool",
+        type=str,
+        default="none",
+        choices=["none", "region_mean"],
+        help="'none' keeps per-token states; 'region_mean' one vec/region/layer.",
+    )
+    p.add_argument(
+        "--max-think-tokens",
+        type=int,
+        default=768,
+        help="Cap cached reasoning tokens (keeps the tail; 0 = no cap). pool=none only. "
+        "768 captures 100%% of observed 8B answers (max 705 tok).",
+    )
+    p.add_argument(
+        "--dtype",
+        type=str,
+        default="bfloat16",
+        choices=list(_DTYPES),
+        help="Storage + compute dtype.",
+    )
     # two-stage cache (prefill stub + post-gen window) — see select_two_stage
-    p.add_argument("--two-stage", action="store_true",
-                   help="Cache TWO stages from one forward: prefill (img+instr+first-K think) "
-                        "and post-gen (img+instr+last-M think), via a stage_mask. pool=none only.")
-    p.add_argument("--prefill-tokens", type=int, default=16,
-                   help="Two-stage: first-K think tokens kept for the prefill stage.")
-    p.add_argument("--postgen-tokens", type=int, default=768,
-                   help="Two-stage: last-M think tokens kept for the post-gen stage.")
+    p.add_argument(
+        "--two-stage",
+        action="store_true",
+        help="Cache TWO stages from one forward: prefill (img+instr+first-K think) "
+        "and post-gen (img+instr+last-M think), via a stage_mask. pool=none only.",
+    )
+    p.add_argument(
+        "--prefill-tokens",
+        type=int,
+        default=16,
+        help="Two-stage: first-K think tokens kept for the prefill stage.",
+    )
+    p.add_argument(
+        "--postgen-tokens",
+        type=int,
+        default=768,
+        help="Two-stage: last-M think tokens kept for the post-gen stage.",
+    )
     # generation
     p.add_argument("--max-new-tokens", type=int, default=1024, help="Max think-trace tokens.")
     p.add_argument("--temperature", type=float, default=0.6, help="Qwen3 Thinking recommends 0.6.")
@@ -123,8 +165,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--top-k", type=int, default=20)
     p.add_argument("--seed", type=int, default=0, help="Sampling seed (per-run reproducibility).")
     p.add_argument("--device", type=str, default="cuda", help="Device for the VLM.")
-    p.add_argument("--save-think-text", action="store_true",
-                   help="Also store the decoded reasoning text in each cache (for inspection).")
+    p.add_argument(
+        "--save-think-text",
+        action="store_true",
+        help="Also store the decoded reasoning text in each cache (for inspection).",
+    )
     return p.parse_args()
 
 
@@ -132,7 +177,10 @@ def parse_args() -> argparse.Namespace:
 # data selection
 # --------------------------------------------------------------------------- #
 def _stratified_sample(
-    pool: list[dict[str, Any]], limit: int, seed: int, base_path: Path,
+    pool: list[dict[str, Any]],
+    limit: int,
+    seed: int,
+    base_path: Path,
     require_exists: bool,
 ) -> list[dict[str, Any]]:
     """Round-robin one clip per generator per pass until ``limit`` is reached.
@@ -190,12 +238,14 @@ def select_rows(args: argparse.Namespace) -> list[dict[str, Any]]:
             # VBVR clips store first_frame.png beside ground_truth.mp4 — read it
             # directly (fast) instead of decoding video frame 0.
             first_frame = str(Path(str(video)).parent / "first_frame.png") if video else None
-            samples.append({
-                VBVR_VIDEO: video,
-                VBVR_PROMPT: r.get("prompt"),
-                VBVR_FIRST_FRAME: first_frame,
-                VBVR_GENERATOR: str(video or "").split("/")[0],
-            })
+            samples.append(
+                {
+                    VBVR_VIDEO: video,
+                    VBVR_PROMPT: r.get("prompt"),
+                    VBVR_FIRST_FRAME: first_frame,
+                    VBVR_GENERATOR: str(video or "").split("/")[0],
+                }
+            )
         logger.info("Loaded %d rows from %s", len(samples), args.metadata_csv)
     else:
         frame = pd.read_parquet(args.parquet)
@@ -222,10 +272,15 @@ def select_rows(args: argparse.Namespace) -> list[dict[str, Any]]:
             pool.append(sample)
             per_gen[gen] = per_gen.get(gen, 0) + 1
         rows = _stratified_sample(
-            pool, args.limit, args.seed, args.base_path, args.require_video_exists)
+            pool, args.limit, args.seed, args.base_path, args.require_video_exists
+        )
         mix = Counter(str(r.get(VBVR_GENERATOR, "")) for r in rows)
-        logger.info("stratified sample: %d clips across %d families: %s",
-                    len(rows), len(mix), dict(sorted(mix.items())))
+        logger.info(
+            "stratified sample: %d clips across %d families: %s",
+            len(rows),
+            len(mix),
+            dict(sorted(mix.items())),
+        )
     else:
         rows = []
         per_gen = {}
@@ -236,19 +291,31 @@ def select_rows(args: argparse.Namespace) -> list[dict[str, Any]]:
             gen = str(sample.get(VBVR_GENERATOR, ""))
             if args.per_generator_limit and per_gen.get(gen, 0) >= args.per_generator_limit:
                 continue
-            if args.require_video_exists and not (args.base_path / str(sample[VBVR_VIDEO])).is_file():
+            if (
+                args.require_video_exists
+                and not (args.base_path / str(sample[VBVR_VIDEO])).is_file()
+            ):
                 skipped_missing += 1
                 continue
             rows.append(sample)
             per_gen[gen] = per_gen.get(gen, 0) + 1
             if args.limit and len(rows) >= args.limit:
                 break
-        logger.info("Selected %d clips, %d generators (%d skipped: no video)",
-                    len(rows), len(per_gen), skipped_missing)
+        logger.info(
+            "Selected %d clips, %d generators (%d skipped: no video)",
+            len(rows),
+            len(per_gen),
+            skipped_missing,
+        )
 
     shard = rows[args.shard_index :: args.num_shards] if args.num_shards > 1 else rows
-    logger.info("shard %d/%d -> %d clips (of %d selected)",
-                args.shard_index, args.num_shards, len(shard), len(rows))
+    logger.info(
+        "shard %d/%d -> %d clips (of %d selected)",
+        args.shard_index,
+        args.num_shards,
+        len(shard),
+        len(rows),
+    )
     return shard
 
 
@@ -364,21 +431,20 @@ def select_two_stage(
     think_pos = (regions == int(TokenRegion.THINK)).nonzero(as_tuple=True)[0]
     g = int(think_pos.numel())
     prefill_sel = think_pos[: max(0, prefill_tokens)] if prefill_tokens > 0 else think_pos[:0]
-    postgen_sel = (think_pos[-postgen_tokens:] if (postgen_tokens > 0 and g > postgen_tokens)
-                   else think_pos)
+    postgen_sel = (
+        think_pos[-postgen_tokens:] if (postgen_tokens > 0 and g > postgen_tokens) else think_pos
+    )
 
     keep = is_ctx.clone()
     keep[prefill_sel] = True
     keep[postgen_sel] = True
 
     stage = torch.zeros(seq, dtype=torch.int8)
-    stage[is_ctx] = 3              # image + instruction: shared by both stages
-    stage[prefill_sel] = stage[prefill_sel] | 1   # bit0 = prefill view
-    stage[postgen_sel] = stage[postgen_sel] | 2   # bit1 = post-gen view
+    stage[is_ctx] = 3  # image + instruction: shared by both stages
+    stage[prefill_sel] = stage[prefill_sel] | 1  # bit0 = prefill view
+    stage[postgen_sel] = stage[postgen_sel] | 2  # bit1 = post-gen view
 
-    return (hidden[:, keep, :].contiguous(),
-            regions[keep].contiguous(),
-            stage[keep].contiguous())
+    return (hidden[:, keep, :].contiguous(), regions[keep].contiguous(), stage[keep].contiguous())
 
 
 # --------------------------------------------------------------------------- #
@@ -423,8 +489,9 @@ def load_models(args: argparse.Namespace, cfg: TapConfig) -> _Models:
     close = tok.convert_tokens_to_ids("</think>")
     think_close_id = int(close) if isinstance(close, int) and close >= 0 else QWEN3VL_THINK_CLOSE_ID
     special_ids = torch.tensor(sorted(set(tok.all_special_ids)), dtype=torch.long)
-    return _Models(model, processor, cfg.tap_layers, image_id, video_id,
-                   think_close_id, special_ids, dtype)
+    return _Models(
+        model, processor, cfg.tap_layers, image_id, video_id, think_close_id, special_ids, dtype
+    )
 
 
 def extract_one(
@@ -473,13 +540,17 @@ def extract_one(
     hs = out.hidden_states  # tuple len num_layers+1, each [1, seq, d]
     hidden = torch.stack([hs[i][0] for i in m.tap_layers], dim=0).to(m.torch_dtype).cpu()
     regions = compute_token_regions(
-        full_ids.cpu(), prompt_len, image_id=m.image_id, video_id=m.video_id,
+        full_ids.cpu(),
+        prompt_len,
+        image_id=m.image_id,
+        video_id=m.video_id,
         special_ids=m.special_ids,
     )
     stage_mask = None
     if getattr(args, "two_stage", False):
         hidden, regions, stage_mask = select_two_stage(
-            hidden, regions, args.prefill_tokens, args.postgen_tokens)
+            hidden, regions, args.prefill_tokens, args.postgen_tokens
+        )
     else:
         hidden, regions = pool_features(hidden, regions, args.pool, args.max_think_tokens)
 
@@ -512,8 +583,9 @@ def extract_one(
         record["prefill_tokens"] = args.prefill_tokens
         record["postgen_tokens"] = args.postgen_tokens
     if args.save_think_text:
-        record["think_text"] = m.processor.tokenizer.decode(ids[prompt_len:cut],
-                                                            skip_special_tokens=True)
+        record["think_text"] = m.processor.tokenizer.decode(
+            ids[prompt_len:cut], skip_special_tokens=True
+        )
         record["answer_text"] = m.processor.tokenizer.decode(ids[cut:], skip_special_tokens=True)
     return record
 
@@ -573,11 +645,25 @@ def main() -> None:
             logger.exception("FAILED %s: %s", video_rel, exc)
         if (i + 1) % 25 == 0:
             rate = done / max(1e-9, time.time() - t0)
-            logger.info("[%d/%d] done=%d skip=%d fail=%d (%.2f clips/s)",
-                        i + 1, len(rows), done, skipped, failed, rate)
+            logger.info(
+                "[%d/%d] done=%d skip=%d fail=%d (%.2f clips/s)",
+                i + 1,
+                len(rows),
+                done,
+                skipped,
+                failed,
+                rate,
+            )
 
-    logger.info("DONE shard %d/%d: extracted=%d skipped=%d failed=%d -> %s",
-                args.shard_index, args.num_shards, done, skipped, failed, args.out)
+    logger.info(
+        "DONE shard %d/%d: extracted=%d skipped=%d failed=%d -> %s",
+        args.shard_index,
+        args.num_shards,
+        done,
+        skipped,
+        failed,
+        args.out,
+    )
 
 
 if __name__ == "__main__":

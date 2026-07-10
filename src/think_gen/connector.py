@@ -49,9 +49,10 @@ class _ResamplerBlock(nn.Module):
     ) -> torch.Tensor:
         q = self.norm_lat(latents)
         kv = self.norm_ctx(context)
-        latents = latents + self.cross_attn(
-            q, kv, kv, key_padding_mask=key_padding_mask, need_weights=False
-        )[0]
+        latents = (
+            latents
+            + self.cross_attn(q, kv, kv, key_padding_mask=key_padding_mask, need_weights=False)[0]
+        )
         s = self.norm_self(latents)
         latents = latents + self.self_attn(s, s, s, need_weights=False)[0]
         latents = latents + self.ff(self.norm_ff(latents))

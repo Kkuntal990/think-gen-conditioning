@@ -4,6 +4,7 @@ Validates that ONE causal forward yields a prefill view (img+instr+first-K think
 and a post-gen view (img+instr+last-M think) sharing the image columns, tagged by a
 stage bitmask — without duplicating the storage-dominant image region.
 """
+
 from __future__ import annotations
 
 import os
@@ -16,13 +17,18 @@ torch = pytest.importorskip("torch")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts", "data"))
 
-from think_gen.conditioning import TokenRegion as R  # noqa: E402
 from extract_vlm_features import select_two_stage  # noqa: E402
+
+from think_gen.conditioning import TokenRegion as R  # noqa: E402
 
 
 def _build(n_img: int, n_instr: int, n_think: int, n_other: int = 2):
-    regs = ([int(R.OTHER)] * n_other + [int(R.IMAGE)] * n_img
-            + [int(R.INSTRUCTION)] * n_instr + [int(R.THINK)] * n_think)
+    regs = (
+        [int(R.OTHER)] * n_other
+        + [int(R.IMAGE)] * n_img
+        + [int(R.INSTRUCTION)] * n_instr
+        + [int(R.THINK)] * n_think
+    )
     regions = torch.tensor(regs, dtype=torch.int8)
     seq, lyr, d = len(regs), 8, 4
     hidden = torch.arange(lyr * seq * d, dtype=torch.float32).reshape(lyr, seq, d)
@@ -38,11 +44,11 @@ def test_disjoint_long_think_keeps_union_and_drops_gap_and_other():
     h, r = _build(1024, 137, 2000)
     hk, rk, sm = select_two_stage(h, r, prefill_tokens=16, postgen_tokens=768)
     ctx = 1024 + 137
-    assert hk.shape == (8, ctx + 784, 4)           # ctx + (16 + 768) union, no gap kept
+    assert hk.shape == (8, ctx + 784, 4)  # ctx + (16 + 768) union, no gap kept
     pre, post = _views(sm)
-    assert pre == ctx + 16 and post == ctx + 768   # the two views
+    assert pre == ctx + 16 and post == ctx + 768  # the two views
     assert int((rk == int(R.THINK)).sum()) == 784  # disjoint slices
-    assert int((rk == int(R.OTHER)).sum()) == 0    # scaffolding dropped
+    assert int((rk == int(R.OTHER)).sum()) == 0  # scaffolding dropped
     assert int((rk == int(R.IMAGE)).sum()) == 1024  # image stored ONCE
 
 
@@ -50,7 +56,7 @@ def test_short_think_overlaps_so_first_tokens_are_in_both_views():
     h, r = _build(1024, 137, 100)
     hk, rk, sm = select_two_stage(h, r, prefill_tokens=16, postgen_tokens=768)
     ctx = 1024 + 137
-    assert hk.shape[1] == ctx + 100                # last-768 covers all 100 think tokens
+    assert hk.shape[1] == ctx + 100  # last-768 covers all 100 think tokens
     pre, post = _views(sm)
     assert pre == ctx + 16 and post == ctx + 100
     # context (3) + the 16 prefill think tokens are also in the postgen view -> stage 3

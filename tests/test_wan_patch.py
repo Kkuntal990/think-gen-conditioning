@@ -164,8 +164,9 @@ def test_patch_pipeline_runs_connector_via_model_fn() -> None:
     patch_wan_pipeline(pipe, _connector(), inject_layers=[0, 1])
     assert pipe.vlm_inject_layers == [0, 1]
     feat = {"hidden": torch.randn(3, 8, 16), "token_region": torch.randint(0, 4, (8,))}
-    out = pipe.model_fn(dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM),
-                        vlm_feature=feat)
+    out = pipe.model_fn(
+        dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM), vlm_feature=feat
+    )
     assert out.shape == (1, 6, DIM)
     # stash persists after the call (set-and-overwrite; cleared only by next call)
     assert pipe.dit.blocks[0].cross_attn.vlm_tokens is not None
@@ -199,8 +200,9 @@ def test_conditioning_gradients_flow() -> None:
     patch_wan_pipeline(pipe, _connector(), inject_layers=[0])
     set_vlm_conditioning_trainable(pipe)
     feat = {"hidden": torch.randn(3, 8, 16), "token_region": torch.randint(0, 4, (8,))}
-    out = pipe.model_fn(dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM),
-                        vlm_feature=feat)
+    out = pipe.model_fn(
+        dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM), vlm_feature=feat
+    )
     out.pow(2).mean().backward()
     assert pipe.dit.blocks[0].cross_attn.gate.grad is not None
     assert pipe.vlm_conditioner.connector.proj_w.grad is not None

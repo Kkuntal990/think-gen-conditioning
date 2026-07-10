@@ -40,13 +40,23 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base_metadata", default="/outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv")
     p.add_argument("--cache_root", default="/outputs/vbvr/vlm_cache/qwen3vl8b-planning-100k")
-    p.add_argument("--vlm_base", default="/outputs/vbvr",
-                   help="vlm_feature is written relative to this (where caches live).")
+    p.add_argument(
+        "--vlm_base",
+        default="/outputs/vbvr",
+        help="vlm_feature is written relative to this (where caches live).",
+    )
     p.add_argument("--out", default="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm.csv")
-    p.add_argument("--limit", type=int, default=0,
-                   help="Cap kept rows (0 = all). Use a small N for a smoke run.")
-    p.add_argument("--allow_missing", action="store_true",
-                   help="Keep rows even if the cache is absent (NOT recommended; for dry runs).")
+    p.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Cap kept rows (0 = all). Use a small N for a smoke run.",
+    )
+    p.add_argument(
+        "--allow_missing",
+        action="store_true",
+        help="Keep rows even if the cache is absent (NOT recommended; for dry runs).",
+    )
     return p.parse_args()
 
 
@@ -73,21 +83,32 @@ def main() -> None:
                 missing += 1
                 continue
             kept += 1
-            writer.writerow({
-                "video": video,
-                "prompt": row.get("prompt", ""),
-                "vlm_feature": os.path.relpath(cache_abs, vlm_base),
-            })
+            writer.writerow(
+                {
+                    "video": video,
+                    "prompt": row.get("prompt", ""),
+                    "vlm_feature": os.path.relpath(cache_abs, vlm_base),
+                }
+            )
             if args.limit and kept >= args.limit:
                 break
 
     pct = 100.0 * kept / total if total else 0.0
-    logger.info("base rows=%d  kept(with cache)=%d (%.1f%%)  missing=%d  ->  %s",
-                total, kept, pct, missing, args.out)
+    logger.info(
+        "base rows=%d  kept(with cache)=%d (%.1f%%)  missing=%d  ->  %s",
+        total,
+        kept,
+        pct,
+        missing,
+        args.out,
+    )
     if missing and not args.allow_missing:
-        logger.warning("%d clips lack a cache and were DROPPED — coverage vs the 100k "
-                       "baseline is %.1f%%. Re-run after extraction completes for full coverage.",
-                       missing, pct)
+        logger.warning(
+            "%d clips lack a cache and were DROPPED — coverage vs the 100k "
+            "baseline is %.1f%%. Re-run after extraction completes for full coverage.",
+            missing,
+            pct,
+        )
 
 
 if __name__ == "__main__":
