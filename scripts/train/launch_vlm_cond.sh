@@ -32,6 +32,7 @@ NS="svcl-self-improve"
 MODE="full"
 TRAIN_MODE="full"
 GPUS="" NUM_LATENTS="128" FRAMES="" LIMIT="" SAVE_STEPS=""
+ZERO_STAGE="2" METRICS_EVERY="100" METRICS_UTIL_EVERY="500"
 STAGE=1
 DRY=""
 STAGER="think-gen-jupyter"   # persistent helper pod (mounts /outputs); the old vlmcond-stager is gone
@@ -47,6 +48,9 @@ while [ $# -gt 0 ]; do
     --frames) FRAMES="$2"; shift 2 ;;
     --limit) LIMIT="$2"; shift 2 ;;
     --save-steps) SAVE_STEPS="$2"; shift 2 ;;
+    --zero-stage) ZERO_STAGE="$2"; shift 2 ;;
+    --metrics-every) METRICS_EVERY="$2"; shift 2 ;;
+    --metrics-util-every) METRICS_UTIL_EVERY="$2"; shift 2 ;;
     --no-stage) STAGE=0; shift ;;
     --dry-run) DRY="--dry-run=client"; shift ;;
     -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
@@ -101,6 +105,9 @@ sed -e "s|@@JOB_NAME@@|$JOB_NAME|g" \
     -e "s|@@SAVE_STEPS@@|$SAVE_STEPS|g" \
     -e "s|@@VLM_TRAIN_MODE@@|$TRAIN_MODE|g" \
     -e "s|@@VLM_NUM_LATENTS@@|$NUM_LATENTS|g" \
+    -e "s|@@ZERO_STAGE@@|$ZERO_STAGE|g" \
+    -e "s|@@METRICS_EVERY@@|$METRICS_EVERY|g" \
+    -e "s|@@METRICS_UTIL_EVERY@@|$METRICS_UTIL_EVERY|g" \
     -e "s|@@VLM_METADATA_PATH@@|$VLM_METADATA_PATH|g" \
     -e "s|@@OUTPUT_PATH@@|$OUTPUT_PATH|g" \
     -e "s|@@TRAINABLE_ARGS@@|$TRAINABLE_ARGS|g" \

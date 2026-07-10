@@ -89,7 +89,7 @@ spec:
           # === Accelerate/DeepSpeed config (ZeRO-2, same as baseline) ===
           ACCEL_CFG=/tmp/accel.yaml
           cp /workspace/DiffSynth-Studio/examples/wanvideo/model_training/full/accelerate_config_zero3.yaml "${ACCEL_CFG}"
-          sed -i "s/^  zero_stage: 3$/  zero_stage: 2/" "${ACCEL_CFG}"
+          sed -i "s/^  zero_stage: 3$/  zero_stage: ${ZERO_STAGE:-2}/" "${ACCEL_CFG}"
           sed -i "s/^  gradient_accumulation_steps: 1$/  gradient_accumulation_steps: 1/" "${ACCEL_CFG}"
           sed -i "s/^  zero3_init_flag: true$/  zero3_init_flag: false/" "${ACCEL_CFG}"
           echo "=== accelerate config ==="; cat "${ACCEL_CFG}"
@@ -125,6 +125,8 @@ spec:
             ${TRAINABLE_ARGS} \
             --vlm_train_mode ${VLM_TRAIN_MODE} \
             --vlm_num_latents ${VLM_NUM_LATENTS} \
+            --metrics_every ${METRICS_EVERY:-100} \
+            --metrics_util_every ${METRICS_UTIL_EVERY:-500} \
             --find_unused_parameters \
             --enable_wandb_log --wandb_project "${WANDB_PROJECT}" \
             --output_path "${OUTPUT_PATH}" 2>&1 | tee -a "${OUTPUT_PATH}/training.log"
@@ -174,6 +176,12 @@ spec:
           value: "@@SAVE_STEPS@@"
         - name: KEEP_CKPTS
           value: "2"
+        - name: ZERO_STAGE
+          value: "@@ZERO_STAGE@@"
+        - name: METRICS_EVERY
+          value: "@@METRICS_EVERY@@"
+        - name: METRICS_UTIL_EVERY
+          value: "@@METRICS_UTIL_EVERY@@"
         - name: OUTPUT_PATH
           value: "@@OUTPUT_PATH@@"
         - name: HF_TOKEN

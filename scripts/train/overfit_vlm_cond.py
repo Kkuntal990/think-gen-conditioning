@@ -68,6 +68,7 @@ def parse_args() -> argparse.Namespace:
         help="Seed each step identically so timestep+noise are fixed (comparable loss).",
     )
     p.add_argument("--tag", default="vlm", help="Label for logs/metrics (e.g. vlm vs control).")
+    p.add_argument("--max-clips", type=int, default=0, help="Cap discovered caches (0 = all).")
     return p.parse_args()
 
 
@@ -115,6 +116,8 @@ def main() -> None:
     caches = sorted(glob.glob(os.path.join(cache_root, "**", "*.pt"), recursive=True))
     if not caches:
         raise SystemExit(f"no caches under {cache_root}")
+    if args.max_clips > 0:
+        caches = caches[: args.max_clips]
     sample = torch.load(caches[0], map_location="cpu", weights_only=False)
     n_tap, _, d_vlm = sample["hidden"].shape
     logger.info(
