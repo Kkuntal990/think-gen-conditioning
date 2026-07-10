@@ -320,37 +320,69 @@ mean-centering + zero-init W_out + k_vlm warm-start + 0.01 branch scale** (the
 plumbing). Everything else advances one rung at a time, gated by short
 instrumented probes so a dead branch costs ~2 GPU-hours to detect, not a full run.
 
-Built once, up front (measuring devices, not variables) — **IMPLEMENTED
-(`src/think_gen/instrumentation.py`, wired through `wan_patch`/`train_vlm_cond`/
-the overfit harness; verdict via `scripts/analysis/check_gates.py`)**. The six
-owner-mandated hard gates, logged to `OUTPUT_PATH/conditioning_metrics.jsonl`:
+**The 5k run is a TRIAGE GATE on branch liveness, not a mini final training run.**
+Do NOT pick candidates by VBVR score at 5k. Pick by whether the VLM path becomes
+LIVE, STABLE, and NON-COLLAPSED. If no candidate passes the winner rule, do NOT
+launch full training — the branch is not live enough.
 
-| Gate | Threshold | Dead-run signature it catches |
+#### Fixed setup (owner, 2026-07-09)
+
+Hold everything fixed and sweep ONE axis at a time. Fixed: existing VLM cache,
+mean-centering ON, **bridge-only training (LoRA frozen)**, same seed, same clip
+order, same fixed eval-probe set, same fixed timestep/noise probe batch. The
+first 5k sweeps **text dropout only**.
+
+#### The hard gates — IMPLEMENTED
+
+`src/think_gen/instrumentation.py` (wired through `wan_patch`/`train_vlm_cond`/the
+overfit harness) logs to `OUTPUT_PATH/conditioning_metrics.jsonl`;
+`scripts/analysis/check_gates.py --profile {kill,triage}` prints a PASS/FAIL table
+and exits 0 (GO) / 1 (NO-GO) / 2 (no metrics). Two profiles:
+
+**`kill` — pre-5k E0 (200–500 steps): reject BROKEN plumbing only.**
+Accept: connector grad > 0 AND branch grad > 0; dose ‖attn_vlm‖/‖attn_text‖ in
+[1e-4, 0.5]; branch scale moving off init; no NaN; fixed-timestep loss below the
+no-VLM control. Reject immediately: any connector/branch grad == 0; dose > 0.5;
+connector output already collapsed (cos ~1.0). Catches broken plumbing in hours.
+
+**`triage` — 5k winner rule: live, stable, non-collapsed, utilized.**
+
+| Gate | Threshold | Dead-run value |
 |---|---|---|
-| connector_between_clip_cos | < 0.995 | collapsed to 1.0000 |
-| within_clip_token_cos | < 0.99 | 128 latents → one token (1.0000) |
-| dose ‖attn_vlm‖/‖attn_text‖ (scaled) | in [1e-4, 2.0] | muted vs 76–364× blow-up |
-| utilization ‖v(text,plan)−v(text,∅)‖/‖v‖ | > 1e-3 after 2k steps | ≈0 (hypothesis untested) |
-| branch scale (max over blocks) | **> 5e-3** after 1k steps | gates peaked at 1.24e-3 noise — a 1e-3 threshold would repeat the Tier-0 mislabel |
-| connector grad norms | all groups > 0 | exactly 0.0 at gate=0 |
+| connector_between_clip_cos | < 0.98 (& not stuck) | 1.0000 |
+| within_clip_token_cos | < 0.995 | 1.0000 |
+| dose ‖attn_vlm‖/‖attn_text‖ (scaled) | in [0.01, 0.2] | 5e-5 |
+| plan_util ‖v(text,plan)−v(text,∅)‖/‖v‖ | > 1e-2, rising (after 2k) | ~1e-4 |
+| **text_rescue** = loss(∅text,plan) − loss(∅text,∅plan) | **< 0** (after 2k) | ~0 / +ve |
+| branch scale (max over blocks) | > 5e-3 (after 1k) | 1.24e-3 |
+| connector grad norms | all groups > 0 | 0.0 |
 
-`check_gates.py <run>/conditioning_metrics.jsonl` exits 0 (GO) / 1 (NO-GO) /
-2 (no metrics) — a full 4×A100 launch requires a green exit from the 5k probe.
-Utilization costs one extra no-grad forward every `--metrics_util_every` (500)
-steps; everything else is a few norms every `--metrics_every` (100) steps.
+`text_rescue < 0` is the DECISIVE gate: with the text dropped, does the plan
+reduce the flow-matching loss? plan_util alone is necessary-not-sufficient (a
+random branch also changes the output). Both come from the fixed-probe eval loop.
+`branch_scale > 5e-3` NOT 1e-3: the dead run's random-walk gates peaked at
+1.24e-3 and a 1e-3 gate would repeat the original Tier-0 mislabel.
 
-| Rung | Single change vs previous | Cost | Verdict / gate |
+#### Candidate design (sweep text dropout only)
+
+Default (2 runs — directly answers "is dropout doing real work?"):
+- **A:** bridge-only, text dropout **0%**
+- **B:** bridge-only, text dropout **50%** (plan-drop 10%, both 5% in B only)
+
+3-run variant if budget allows: A 0% / B 25% / C 50%. If 50% damages the normal
+text-conditioned probe loss, fall back to 25%. Expected: 0% collapses again →
+dropout necessary; 50% → plan_util rises + text_rescue goes negative → keep it.
+
+#### Sequence
+
+| Step | What | Cost | Gate |
 |---|---|---|---|
-| S0 | plumbing (approved set), overfit harness, FIXED timesteps + no-VLM control | 1×A6000, hours | grads flow; dose stable ~0.01–0.1; connector input-sensitivity does NOT decay; loss(VLM) ≤ loss(control) |
-| S1 | same arch, real 100k, joint LoRA (= failed run minus only plumbing), 5k-step probe | 4×A100, ~2 h | branch alive (dose/deviation/utilization trending up)? → extend to 25k + eval vs 0.5704. Re-mutes? → redundancy confirmed binding, plumbing de-confounded → S2 |
-| S2 | + text dropout 50/10/5 (only if S1 re-mutes) | 5k probe → full | branch alive under dropout; eval BOTH plain and two-scale-CFG (dropout couples to CFG — report separately) |
-| S3 | arch ablations one at a time (64 latents; bidir refiner; taps {4..32}; template crop) on the winning recipe | 5k probe each; full run only on probe delta | each must move branch health or loss in the probe to earn a full run |
-| held | bridge-only two-phase (if joint keeps starving branch even w/ dropout); TRD aux loss (if utilization stays flat despite dropout); replace-text E4 (only if additive path looks capped) | — | each requires a specific observed failure to justify |
+| E0 kill | 200–500-step fixed-timestep probe, plumbing, bridge-only | 1×A6000, hrs | `check_gates --profile kill` GO |
+| 5k triage | A/B (text-dropout sweep), bridge-only, probe eval every 250–500 | 2×(4×A100, ~2h) | `check_gates --profile triage` GO; pick by liveness |
+| full | graduate the winning recipe (then joint-LoRA phase for the eval-vs-0.5704) | 4×A100, ~10h | VBVR mean_score |
 
-The prefill-only checkpoint stays parked at every rung (old dead architecture;
-ThinkJEPA ablation: single-stream guidance can score below no guidance).
+**Do NOT sweep in the first 5k** (second wave, only after a live/utilized branch
+exists): new tap sets, bidirectional refiner, TRD aux loss, replace-text variant.
 
-S1 is deliberately run WITHOUT dropout first: it is both the minimal-change test
-("was plumbing the whole problem?") and a direct test of the active-muting
-hypothesis — §1.2 predicts a redundant branch with working gradients gets
-silenced again (dose decay visible well within 5k steps).
+The prefill-only checkpoint stays parked (old dead architecture; ThinkJEPA
+ablation: single-stream guidance can score below no guidance).

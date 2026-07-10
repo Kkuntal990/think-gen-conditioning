@@ -120,8 +120,27 @@ class ConditioningMonitor:
         }
 
     def record_utilization(self, rel_diff: float) -> None:
-        """Record ``||v(text,plan) - v(text,null)|| / ||v(text,plan)||``."""
+        """Record ``||v(text,plan) - v(text,null)|| / ||v(text,plan)||`` (plan_util).
+
+        Necessary-but-not-sufficient: the output CHANGES with the plan, but a
+        random branch also changes it. :meth:`record_text_rescue` is the decisive
+        semantic test.
+        """
         self._pending["utilization"] = round(rel_diff, 6)
+
+    def record_text_rescue(
+        self, loss_null_text_plan: float, loss_null_text_null_plan: float
+    ) -> None:
+        """Record ``loss(null_text, plan) - loss(null_text, null_plan)`` (NEGATIVE = good).
+
+        Emitted by the fixed-probe eval loop (not the training forward): with the
+        text dropped, does the plan reduce the flow-matching loss? This directly
+        answers whether the plan carries usable semantics. Also stores both raw
+        losses for provenance.
+        """
+        self._pending["text_rescue"] = round(loss_null_text_plan - loss_null_text_null_plan, 6)
+        self._pending["loss_null_text_plan"] = round(loss_null_text_plan, 6)
+        self._pending["loss_null_text_null_plan"] = round(loss_null_text_null_plan, 6)
 
     def record_grad_groups(
         self, connector: torch.nn.Module, branches: list[torch.nn.Module]
@@ -186,70 +205,87 @@ class ConditioningMonitor:
 # --------------------------------------------------------------------------- #
 # Gate evaluation (shared by check_gates.py and tests)
 # --------------------------------------------------------------------------- #
+#
+# Two profiles, per the triage funnel (docs/vlm-conditioning-rca.md):
+#   "kill"   — the pre-5k E0 200-500-step plumbing check. Only rejects BROKEN
+#              plumbing (zero grads, dose explosion, immediate collapse). Loose
+#              on liveness (the branch has barely trained yet).
+#   "triage" — the 5k winner rule. The branch must be LIVE, STABLE, NON-COLLAPSED
+#              and UTILIZED: input-sensitive connector, controlled dose, rising
+#              plan_util, and (decisive) text_rescue < 0 — the plan reduces loss
+#              when the text is dropped, i.e. it carries real semantics.
+#
+# text_rescue = loss(null_text, plan) - loss(null_text, null_plan); NEGATIVE is
+# good. It is produced by the fixed-probe eval loop (not the training-forward
+# monitor) and is the single most important 5k gate.
 
-# Provisional thresholds — calibrate in S0 and tighten. Each tuple is
-# (predicate over the aggregated tail window, human-readable requirement).
-GATE_SPECS: dict[str, str] = {
-    "connector_between_clip_cos": "< 0.995 (dead run: 1.0000)",
-    "within_clip_token_cos": "< 0.99 (dead run: 1.0000)",
-    "dose_ratio_mean": "in [1e-4, 2.0] (muted vs blow-up)",
-    "utilization": "> 1e-3 once step > 2000 (dead run: ~0)",
-    "branch_scale_max": "> 5e-3 once step > 1000 (dead run peaked at 1.24e-3 — "
-    "pure noise; threshold sits above that floor, below the 0.01 healthy init)",
-    "grad_norms": "connector groups all > 0 when present (dead run: exactly 0.0)",
-}
+# step after which a "must be rising/live" gate starts being enforced
+_WARMUP = {"branch_scale_max": 1000, "utilization": 2000, "text_rescue": 2000}
 
 
-def evaluate_gates(records: list[dict], window: int = 20) -> dict[str, dict]:
-    """Evaluate the six hard gates over the last ``window`` records.
+def _spec(profile: str) -> dict[str, tuple]:
+    """Return ``{gate: (requirement_str, predicate(value)->bool)}`` for a profile."""
+    if profile == "kill":
+        return {
+            # reject only if the connector output is already collapsed
+            "connector_between_clip_cos": ("< 0.99 (reject collapse)", lambda v: v < 0.99),
+            "within_clip_token_cos": ("< 0.999", lambda v: v < 0.999),
+            # reject a dose explosion; permissive floor (barely trained)
+            "dose_ratio_mean": ("in [1e-4, 0.5] (reject > 0.5x text)", lambda v: 1e-4 <= v <= 0.5),
+            "branch_scale_max": ("> 0 (moving off init)", lambda v: v > 0),
+            # the headline plumbing check: the dead run's was exactly 0.0
+            "grad_norms": ("connector + branch groups all > 0", None),
+        }
+    if profile == "triage":
+        return {
+            "connector_between_clip_cos": ("< 0.98 & not stuck", lambda v: v < 0.98),
+            "within_clip_token_cos": ("< 0.995", lambda v: v < 0.995),
+            # sane band: below this = muted, above = distractor blow-up
+            "dose_ratio_mean": ("in [0.01, 0.2]", lambda v: 0.01 <= v <= 0.2),
+            "utilization": ("> 1e-2 after 2k (plan_util rising)", lambda v: v > 1e-2),
+            # DECISIVE: plan reduces loss when text is dropped
+            "text_rescue": ("< 0 after 2k (plan rescues null-text loss)", lambda v: v < 0),
+            "branch_scale_max": ("> 5e-3 after 1k (dead run peaked 1.24e-3)", lambda v: v > 5e-3),
+            "grad_norms": ("connector groups all > 0", None),
+        }
+    raise ValueError(f"unknown gate profile: {profile!r} (use 'kill' or 'triage')")
 
-    Returns ``{gate: {value, passed, requirement}}``; ``passed`` is None when
-    the metric is not yet applicable (too early / not recorded).
+
+def evaluate_gates(
+    records: list[dict], window: int = 20, profile: str = "triage"
+) -> dict[str, dict]:
+    """Evaluate the hard gates over the last ``window`` records for a ``profile``.
+
+    Returns ``{gate: {value, passed, requirement}}``; ``passed`` is None when the
+    metric is not yet applicable (before its warmup step, or not recorded).
     """
     tail = records[-window:]
     if not tail:
         return {}
     last_step = tail[-1].get("step", 0)
+    specs = _spec(profile)
 
     def latest(key: str):
         vals = [r[key] for r in tail if key in r and r[key] is not None]
         return vals[-1] if vals else None
 
     out: dict[str, dict] = {}
-
-    v = latest("connector_between_clip_cos")
-    out["connector_between_clip_cos"] = {"value": v, "passed": None if v is None else v < 0.995}
-
-    v = latest("within_clip_token_cos")
-    out["within_clip_token_cos"] = {"value": v, "passed": None if v is None else v < 0.99}
-
-    v = latest("dose_ratio_mean")
-    out["dose_ratio_mean"] = {"value": v, "passed": None if v is None else (1e-4 <= v <= 2.0)}
-
-    v = latest("utilization")
-    out["utilization"] = {
-        "value": v,
-        "passed": None if (v is None or last_step <= 2000) else v > 1e-3,
-    }
-
-    v = latest("branch_scale_max")
-    out["branch_scale_max"] = {
-        "value": v,
-        # NOT 1e-3: the dead run's random-walk gates peaked at 1.24e-3 and would
-        # sneak past (the original Tier-0 script made exactly this mistake).
-        "passed": None if (v is None or last_step <= 1000) else v > 5e-3,
-    }
-
-    g = latest("grad_norms")
-    if g is None:
-        out["grad_norms"] = {"value": None, "passed": None}
-    else:
-        present = {k: v for k, v in g.items() if v is not None}
-        out["grad_norms"] = {
-            "value": present,
-            "passed": bool(present) and all(v > 0 for v in present.values()),
-        }
-
-    for k, spec in GATE_SPECS.items():
-        out[k]["requirement"] = spec
+    for gate, (requirement, predicate) in specs.items():
+        if gate == "grad_norms":
+            g = latest("grad_norms")
+            present = {k: v for k, v in g.items() if v is not None} if g else {}
+            out[gate] = {
+                "value": present or None,
+                "passed": (bool(present) and all(v > 0 for v in present.values()))
+                if g is not None
+                else None,
+            }
+        else:
+            v = latest(gate)
+            too_early = last_step <= _WARMUP.get(gate, 0)
+            out[gate] = {
+                "value": v,
+                "passed": None if (v is None or too_early) else bool(predicate(v)),
+            }
+        out[gate]["requirement"] = requirement
     return out

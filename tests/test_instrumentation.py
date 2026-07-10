@@ -146,7 +146,7 @@ def test_no_monitor_is_passive() -> None:
 # gate evaluation
 # --------------------------------------------------------------------------- #
 def test_evaluate_gates_dead_run_signature() -> None:
-    """The 2026-06 failed run's numbers must FAIL the gates."""
+    """The 2026-06 failed run's numbers must FAIL the triage gates."""
     records = [
         {
             "step": 5000,
@@ -154,15 +154,17 @@ def test_evaluate_gates_dead_run_signature() -> None:
             "within_clip_token_cos": 1.0,
             "dose_ratio_mean": 0.00005,
             "utilization": 0.0001,
+            "text_rescue": 0.001,  # positive: plan does NOT rescue null-text loss
             "branch_scale_max": 0.0012,
             "grad_norms": {"proj_w": 0.0, "resampler": 0.0},
         }
     ]
-    gates = evaluate_gates(records)
+    gates = evaluate_gates(records, profile="triage")
     assert gates["connector_between_clip_cos"]["passed"] is False
     assert gates["within_clip_token_cos"]["passed"] is False
     assert gates["dose_ratio_mean"]["passed"] is False
     assert gates["utilization"]["passed"] is False
+    assert gates["text_rescue"]["passed"] is False
     assert gates["branch_scale_max"]["passed"] is False
     assert gates["grad_norms"]["passed"] is False
 
@@ -175,16 +177,51 @@ def test_evaluate_gates_healthy_run() -> None:
             "within_clip_token_cos": 0.7,
             "dose_ratio_mean": 0.05,
             "utilization": 0.02,
+            "text_rescue": -0.008,  # negative: plan reduces null-text loss
             "branch_scale_max": 0.02,
             "grad_norms": {"proj_w": 0.5, "resampler": 2.0, "v_vlm": 0.9},
         }
     ]
-    gates = evaluate_gates(records)
+    gates = evaluate_gates(records, profile="triage")
     assert all(g["passed"] for g in gates.values())
 
 
+def test_kill_profile_passes_barely_live_branch() -> None:
+    """E0: a branch that is live but not yet utilized passes 'kill', fails 'triage'."""
+    records = [
+        {
+            "step": 400,
+            "connector_between_clip_cos": 0.7,  # not collapsed
+            "within_clip_token_cos": 0.9,
+            "dose_ratio_mean": 0.03,  # in kill band, sane
+            "branch_scale_max": 0.011,  # moved off init
+            "grad_norms": {"proj_w": 0.4, "k_vlm": 0.1, "v_vlm": 0.8, "resampler": 1.2},
+        }
+    ]
+    kill = evaluate_gates(records, profile="kill")
+    assert all(g["passed"] for g in kill.values() if g["passed"] is not None)
+    assert kill["grad_norms"]["passed"] is True  # the headline plumbing check
+
+
+def test_kill_profile_rejects_broken_plumbing() -> None:
+    records = [
+        {
+            "step": 400,
+            "connector_between_clip_cos": 0.999,  # collapsed already
+            "dose_ratio_mean": 0.9,  # exploded > 0.5x text
+            "branch_scale_max": 0.0,
+            "grad_norms": {"proj_w": 0.0, "resampler": 0.0},  # zero: deadlock
+        }
+    ]
+    kill = evaluate_gates(records, profile="kill")
+    assert kill["connector_between_clip_cos"]["passed"] is False
+    assert kill["dose_ratio_mean"]["passed"] is False
+    assert kill["grad_norms"]["passed"] is False
+
+
 def test_evaluate_gates_early_steps_not_applicable() -> None:
-    records = [{"step": 500, "utilization": 0.0, "branch_scale_max": 0.0}]
-    gates = evaluate_gates(records)
+    records = [{"step": 500, "utilization": 0.0, "text_rescue": 0.0, "branch_scale_max": 0.0}]
+    gates = evaluate_gates(records, profile="triage")
     assert gates["utilization"]["passed"] is None  # too early to judge
+    assert gates["text_rescue"]["passed"] is None
     assert gates["branch_scale_max"]["passed"] is None

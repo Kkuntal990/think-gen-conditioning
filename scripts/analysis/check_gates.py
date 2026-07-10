@@ -24,6 +24,13 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("metrics_path", help="conditioning_metrics.jsonl of the run")
     p.add_argument("--window", type=int, default=20, help="tail records to judge on")
+    p.add_argument(
+        "--profile",
+        default="triage",
+        choices=["kill", "triage"],
+        help="kill = pre-5k E0 plumbing check (reject broken only); "
+        "triage = 5k winner rule (live/stable/non-collapsed/utilized).",
+    )
     p.add_argument("--json", action="store_true", help="machine-readable output")
     args = p.parse_args()
 
@@ -41,11 +48,19 @@ def main() -> None:
         print(f"NO METRICS: {args.metrics_path} is empty", file=sys.stderr)
         raise SystemExit(2)
 
-    gates = evaluate_gates(records, window=args.window)
+    gates = evaluate_gates(records, window=args.window, profile=args.profile)
     if args.json:
-        print(json.dumps({"last_step": records[-1].get("step"), "gates": gates}, indent=1))
+        print(
+            json.dumps(
+                {"profile": args.profile, "last_step": records[-1].get("step"), "gates": gates},
+                indent=1,
+            )
+        )
     else:
-        print(f"last step: {records[-1].get('step')}  (judging last {args.window} records)")
+        print(
+            f"profile: {args.profile}  last step: {records[-1].get('step')}  "
+            f"(judging last {args.window} records)"
+        )
         width = max(len(k) for k in gates)
         for name, g in gates.items():
             status = {True: "PASS", False: "FAIL", None: "n/a "}[g["passed"]]
