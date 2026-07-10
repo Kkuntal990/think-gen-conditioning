@@ -201,10 +201,10 @@ def main() -> None:
     scale0 = pipe.dit.blocks[inject[0]].cross_attn.scale
     losses = []
     branches = [pipe.dit.blocks[i].cross_attn for i in inject]
+    if args.disable_vlm:  # NO-VLM control: force the branch inert (keep the kwarg so
+        pipe.vlm_conditioner.disabled = True  # DiffSynth's parse_extra_inputs still finds it)
     for step in range(args.steps):
         data = dataset[step % len(dataset)]
-        if args.disable_vlm:  # NO-VLM control: withhold features so the branch never fires
-            data = {k: v for k, v in data.items() if k != "vlm_feature"}
         if args.fixed_timestep:  # identical t + noise every step → comparable loss
             torch.manual_seed(1234 + (step % len(dataset)))
             torch.cuda.manual_seed_all(1234 + (step % len(dataset)))

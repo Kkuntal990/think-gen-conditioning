@@ -1,0 +1,96 @@
+# E0a — architecture kill-test (2×A100). Runs the overfit harness TWICE in
+# PARALLEL: GPU0 = VLM branch on, GPU1 = no-VLM control. Both fixed-timestep so
+# the loss curves compare. Reads staged source from /outputs/think-gen-vlmcond-src.
+# Gate (check_gates --profile kill): connector+branch grads > 0, no NaN, dose
+# sane, and loss(VLM) < loss(control).
+#
+# E0a is a PLAIN torch loop (exact grads, no DeepSpeed) on a bridge-only frozen-5B
+# that's gradient-checkpointed — it fits on A6000 too, but A6000 was cluster-full,
+# so run it on A100 alongside E0b (a100-limit quota ≤8; 2 here + 2 for E0b = 4).
+# A Job (not a bare Pod) to dodge the 16c/32Gi bare-pod cap.
+#
+#   kubectl apply -f k8s/job-e0a-overfit.yaml
+#   kubectl -n svcl-self-improve logs -f job/e0a-overfit
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: e0a-overfit
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: e0a-overfit}
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels: {app: think-gen, task: e0a-overfit}
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: overfit
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          echo "=== deps ==="
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -1
+          nvidia-smi -L
+          pip install -U pip 2>&1 | tail -1
+          git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
+          git -C /workspace/DiffSynth-Studio checkout a205acb 2>&1 | tail -1
+          pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -2
+          pip install imageio imageio-ffmpeg librosa 2>&1 | tail -1
+          # Pin transformers to 4.x: DiffSynth a205acb predates transformers 5.x
+          # (unpinned pip pulled 5.13.0, which breaks model loading). The overfit
+          # reads cached .pt features, so it needs only umT5/WAN — not Qwen3-VL.
+          pip install "transformers>=4.49,<5" 2>&1 | tail -1
+          python -c "import transformers, diffsynth; print('transformers', transformers.__version__)"
+          SRC=/outputs/think-gen-vlmcond-src
+          pip install -e "${SRC}" 2>&1 | tail -1 || true
+          export PYTHONPATH="${SRC}/src"
+          # 4 clips from one generator (videos present on cephfs).
+          CACHE_DIR="vlm_cache/qwen3vl8b-planning-100k/G-11_handle_object_reappearance_data-generator"
+          COMMON="--ds-dir /workspace/DiffSynth-Studio --base-path /outputs/vbvr \
+                  --cache-dir ${CACHE_DIR} --model-dir /outputs/models/Wan2.2-TI2V-5B \
+                  --max-clips 4 --steps 120 --num-frames 41 --fixed-timestep"
+          # Logs + metrics to PERSISTENT /outputs (survive pod death for debugging).
+          OUT=/outputs/analysis/e0a; mkdir -p "$OUT"
+          # set +e from here: a failed `wait` must NOT skip the diagnostic dump.
+          set +e
+          echo "=== GPU0: VLM branch ON ==="
+          CUDA_VISIBLE_DEVICES=0 python "${SRC}/scripts/train/overfit_vlm_cond.py" ${COMMON} \
+              --tag vlm --work "$OUT/vlm" > "$OUT/vlm.log" 2>&1 &
+          P1=$!
+          echo "=== GPU1: no-VLM control ==="
+          CUDA_VISIBLE_DEVICES=1 python "${SRC}/scripts/train/overfit_vlm_cond.py" ${COMMON} \
+              --disable-vlm --tag control --work "$OUT/ctrl" > "$OUT/ctrl.log" 2>&1 &
+          P2=$!
+          wait $P1; VLM_RC=$?
+          wait $P2; CTRL_RC=$?
+          echo "=== VLM log tail ==="; tail -40 "$OUT/vlm.log"
+          echo "=== CONTROL log tail ==="; tail -15 "$OUT/ctrl.log"
+          echo "=== rc: vlm=$VLM_RC control=$CTRL_RC ==="
+          echo "=== GATE CHECK (kill profile) ==="
+          python "${SRC}/scripts/analysis/check_gates.py" \
+              "$OUT/vlm/conditioning_metrics.jsonl" --profile kill
+          echo "=== loss(VLM) vs loss(control) — last5 ==="
+          grep "OVERFIT DONE" "$OUT/vlm.log" "$OUT/ctrl.log"
+          echo "=== E0a COMPLETE (vlm_rc=$VLM_RC ctrl_rc=$CTRL_RC) ==="
+        env:
+        - {name: HF_TOKEN, valueFrom: {secretKeyRef: {name: hf-token, key: token, optional: true}}}
+        - {name: HF_HOME, value: "/outputs/cache/hf"}
+        - {name: PYTHONUNBUFFERED, value: "1"}
+        resources:  # lean: bridge-only kill test → fit nodes that have free A100 but tight cpu/mem
+          limits: {nvidia.com/a100: "2", memory: "48Gi", cpu: "6", ephemeral-storage: "60Gi"}
+          requests: {nvidia.com/a100: "2", memory: "48Gi", cpu: "6", ephemeral-storage: "60Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dev-shm, mountPath: /dev/shm}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: nvidia.com/gpu.product, operator: In, values: [NVIDIA-A100-SXM4-80GB]}
+      volumes:
+      - {name: outputs, persistentVolumeClaim: {claimName: think-gen-outputs-pvc}}
+      - {name: dev-shm, emptyDir: {medium: Memory, sizeLimit: 8Gi}}

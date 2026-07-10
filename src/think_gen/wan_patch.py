@@ -157,6 +157,8 @@ class VLMConditioner(nn.Module):
         self.connector = connector
         self.branches = branches  # plain list: params already registered under the DiT
         self.monitor = None  # ConditioningMonitor (main rank only); shared with branches
+        self.disabled = False  # no-VLM control: force tokens=None while KEEPING the
+        # vlm_feature kwarg present (deleting it breaks DiffSynth's parse_extra_inputs)
 
     def set_features(
         self,
@@ -171,7 +173,7 @@ class VLMConditioner(nn.Module):
         ``[T]``, optional v2 ``stage_mask`` ``[T]``) — DiffSynth's collate yields a
         single sample with no batch dim — and adds the batch dim here.
         """
-        if hidden is None or token_region is None:
+        if self.disabled or hidden is None or token_region is None:
             tokens = None
         else:
             if hidden.dim() == 3:
