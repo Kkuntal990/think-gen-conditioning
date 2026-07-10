@@ -132,9 +132,9 @@ def main() -> None:
         d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=pipe.dit.dim, num_latents=args.num_latents
     ).to(dev, dt)
     if not args.no_center:  # fit centering mean over the (few) overfit clips
-        hs = [torch.load(c, map_location="cpu", weights_only=False)["hidden"] for c in caches]
-        connector.fit_feature_mean(hs)
-        logger.info("fitted feature_mean over %d clips", len(hs))
+        hs = (torch.load(c, map_location="cpu", weights_only=False)["hidden"] for c in caches)
+        n_caches, _ = connector.fit_feature_mean(hs)
+        logger.info("fitted feature_mean over %d clips", n_caches)
     inject = (
         [int(x) for x in args.inject_layers.split(",")]
         if args.inject_layers

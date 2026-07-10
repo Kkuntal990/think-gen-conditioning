@@ -23,6 +23,8 @@ TI2V-5B (d_dit 3072). The real d_vlm/n_tap are inferred from the cache at train 
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 from torch import nn
 
@@ -141,22 +143,36 @@ class VLMWanConnector(nn.Module):
         self.out_norm = nn.LayerNorm(d_dit)
 
     @torch.no_grad()
-    def fit_feature_mean(self, hidden_samples: list[torch.Tensor]) -> None:
+    def fit_feature_mean(self, hidden_samples: Iterable[torch.Tensor]) -> tuple[int, int]:
         """Set :attr:`feature_mean` to the per-layer per-dim mean over a calibration set.
 
+        Streams the calibration set: only the running ``[L, d_vlm]`` sum and a
+        single sample are held at once, so peak RAM is one cache regardless of
+        how many are fitted. Pass a **generator** that loads one cache per step
+        (not a materialized list) to keep the whole set off the heap — 1000
+        bf16 caches would otherwise pin ~114 GiB, past a 160 GiB pod cap.
+
         Args:
-            hidden_samples: list of ``[L, T, d_vlm]`` cached hidden tensors (any T);
-                the mean is over all tokens of all samples, per layer per dim.
+            hidden_samples: iterable of ``[L, T, d_vlm]`` cached hidden tensors
+                (any T); the mean is over all tokens of all samples, per layer
+                per dim.
+
+        Returns:
+            ``(n_caches, n_tokens)`` actually consumed. ``feature_mean`` is left
+            unchanged (zeros → centering no-op) when the iterable is empty.
         """
-        if not hidden_samples:
-            return
         total = torch.zeros(self.n_tap_layers, self.d_vlm, dtype=torch.float64)
         count = 0
+        n_caches = 0
         for h in hidden_samples:
-            hf = h.to(torch.float64)  # [L,T,d]
-            total += hf.sum(dim=1)
-            count += hf.shape[1]
+            total += h.to(torch.float64).sum(dim=1)  # [L,d]
+            count += h.shape[1]
+            n_caches += 1
+            del h  # free this cache before the generator loads the next (peak = 1)
+        if n_caches == 0:
+            return 0, 0
         self.feature_mean.copy_((total / max(count, 1)).to(self.feature_mean.dtype))
+        return n_caches, count
 
     def forward(
         self,

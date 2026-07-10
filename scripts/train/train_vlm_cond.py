@@ -192,17 +192,19 @@ def main() -> None:
         type=int,
         default=1000,
         help="Caches sampled to fit the connector's per-dim centering mean "
-        "(kills the Qwen massive-activation constant). 0 disables centering.",
+        "(kills the Qwen massive-activation constant). 0 disables centering. "
+        "Streamed one-at-a-time, so this does not scale peak RAM (only read time).",
     )
     parser.add_argument(
         "--dist_timeout",
         type=int,
         default=7200,
         help="Process-group init/collective timeout in seconds. Must exceed the "
-        "rank-0-only feature_mean fit (up to --vlm_calib_samples cache reads, ~240GB "
-        "off cephfs) while other ranks wait at the DeepSpeed-init collective — the "
-        "default ~10min NCCL timeout is too short under cephfs contention (td0 crashed "
-        "with a store Socket Timeout at that barrier).",
+        "rank-0-only feature_mean fit (up to --vlm_calib_samples cache reads, "
+        "~114GB off cephfs at bf16) while other ranks wait at the DeepSpeed-init "
+        "collective — the fit now streams so RAM is bounded, but the read *time* "
+        "is unchanged, and the default ~10min NCCL timeout is too short under "
+        "cephfs contention (td0 crashed with a store Socket Timeout at that barrier).",
     )
     parser.add_argument(
         "--text_dropout",
@@ -219,8 +221,9 @@ def main() -> None:
     vlm_base = args.vlm_cache_base or args.dataset_base_path
 
     # --- Accelerator (DiffSynth train.py + a longer PG timeout) ---
-    # The rank-0-only feature_mean fit below reads up to --vlm_calib_samples caches
-    # (~240GB off cephfs) while ranks 1..N wait at the DeepSpeed-init collective; the
+    # The rank-0-only feature_mean fit below streams up to --vlm_calib_samples caches
+    # (~114GB off cephfs at bf16, one at a time so RAM stays bounded) while ranks
+    # 1..N wait at the DeepSpeed-init collective; the read time is still long, and the
     # default ~10min NCCL timeout is too short under cephfs contention, so raise it.
     accelerator = accelerate.Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
@@ -326,14 +329,19 @@ def main() -> None:
                 rels.append(row["vlm_feature"])
                 if len(rels) >= args.vlm_calib_samples:
                     break
-        samples = [
-            torch.load(os.path.join(vlm_base, r), map_location="cpu", weights_only=False)["hidden"]
-            for r in rels
-        ]
-        connector.fit_feature_mean(samples)
+        def _stream_caches():
+            # Load one cache at a time so peak RAM is a single cache (~117 MiB
+            # bf16), not len(rels) at once (~114 GiB for 1000 — past the 160 GiB
+            # pod cap). fit_feature_mean folds each into the running sum + frees it.
+            for r in rels:
+                yield torch.load(
+                    os.path.join(vlm_base, r), map_location="cpu", weights_only=False
+                )["hidden"]
+
+        n_caches, _ = connector.fit_feature_mean(_stream_caches())
         logger.info(
             "fitted feature_mean over %d caches: |mean| per layer = %s",
-            len(samples),
+            n_caches,
             [round(float(connector.feature_mean[i].abs().mean()), 3) for i in range(n_tap)],
         )
     inject = (

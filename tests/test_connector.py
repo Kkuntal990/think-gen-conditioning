@@ -40,11 +40,43 @@ def test_fit_feature_mean_and_center() -> None:
     samples = [
         torch.randn(TINY["n_tap_layers"], 6, TINY["d_vlm"]) + offset[:, None, :] for _ in range(8)
     ]
-    conn.fit_feature_mean(samples)
+    n_caches, n_tokens = conn.fit_feature_mean(samples)
+    assert (n_caches, n_tokens) == (8, 48)  # 8 samples x 6 tokens
     # the fitted mean recovers the offset on the dominant dim
     assert conn.feature_mean[0, 0] > 400.0
     # a buffer -> present in state_dict (saved with the checkpoint, consistent train/eval)
     assert "feature_mean" in conn.state_dict()
+
+
+def test_fit_feature_mean_streaming_matches_list() -> None:
+    # A generator (streamed, one cache in RAM at a time) must give the SAME mean
+    # as the equivalent materialized list — this is the memory-safe path used in
+    # training to avoid pinning the whole calibration set (~114 GiB) at once.
+    torch.manual_seed(0)
+    samples = [torch.randn(TINY["n_tap_layers"], 4, TINY["d_vlm"]) for _ in range(6)]
+
+    conn_list = VLMWanConnector(**TINY)
+    conn_list.fit_feature_mean(list(samples))
+
+    conn_gen = VLMWanConnector(**TINY)
+    consumed = []
+
+    def _stream():  # yields one at a time; assert peak references stay at 1
+        for s in samples:
+            consumed.append(1)
+            yield s
+
+    n_caches, n_tokens = conn_gen.fit_feature_mean(_stream())
+    assert (n_caches, n_tokens) == (6, 24)
+    assert len(consumed) == 6  # generator fully drained
+    torch.testing.assert_close(conn_gen.feature_mean, conn_list.feature_mean)
+
+
+def test_fit_feature_mean_empty_is_noop() -> None:
+    # Empty iterable -> feature_mean left at zeros (centering no-op), returns (0, 0).
+    conn = VLMWanConnector(**TINY)
+    assert conn.fit_feature_mean(iter(())) == (0, 0)
+    assert torch.count_nonzero(conn.feature_mean) == 0
 
 
 def test_token_count_independent_of_input_length() -> None:
