@@ -103,21 +103,34 @@ def _connector():
 
 
 # --------------------------------------------------------------------------- #
-# the load-bearing property: patched == baseline at init (gate = 0)
+# the load-bearing property: patched == baseline at init (out_vlm zero-init)
 # --------------------------------------------------------------------------- #
 def test_zero_init_identity() -> None:
     orig = _CrossAttn(DIM, HEADS).eval()
     wrap = DecoupledVLMCrossAttn(orig).eval()
     x, y = torch.randn(2, 7, DIM), torch.randn(2, 5, DIM)
-    wrap.vlm_tokens = torch.randn(2, 4, DIM)  # present, but gate is 0
+    wrap.vlm_tokens = torch.randn(2, 4, DIM)  # present, but out_vlm is zero-init
     with torch.no_grad():
         assert torch.allclose(wrap(x, y), orig(x, y), atol=1e-6)
 
 
-def test_open_gate_changes_output() -> None:
+def test_kv_warm_started_from_text() -> None:
+    orig = _CrossAttn(DIM, HEADS)
+    wrap = DecoupledVLMCrossAttn(orig)
+    # k_vlm / v_vlm start as copies of the text k / v (IP-Adapter)
+    assert torch.allclose(wrap.k_vlm.weight, orig.k.weight)
+    assert torch.allclose(wrap.v_vlm.weight, orig.v.weight)
+    # out_vlm is zero (identity at init); scale is the 0.01 per-channel dose
+    assert torch.count_nonzero(wrap.out_vlm.weight) == 0
+    assert torch.allclose(wrap.scale, torch.full((DIM,), 0.01))
+
+
+def test_open_scale_changes_output() -> None:
     orig = _CrossAttn(DIM, HEADS).eval()
     wrap = DecoupledVLMCrossAttn(orig).eval()
-    wrap.gate.data.fill_(1.0)
+    # branch is inert until out_vlm moves off zero; nudge it, then a nonzero scale bites
+    torch.nn.init.normal_(wrap.out_vlm.weight, std=0.1)
+    wrap.scale.data.fill_(0.5)
     x, y = torch.randn(1, 6, DIM), torch.randn(1, 5, DIM)
     wrap.vlm_tokens = torch.randn(1, 4, DIM)
     with torch.no_grad():
@@ -203,8 +216,15 @@ def test_conditioning_gradients_flow() -> None:
     out = pipe.model_fn(
         dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM), vlm_feature=feat
     )
+    # nudge out_vlm off zero so upstream grads flow in a single backward (at exact
+    # zero-init there is a one-step warmup before connector/out_vlm-input grads appear)
+    torch.nn.init.normal_(pipe.dit.blocks[0].cross_attn.out_vlm.weight, std=0.02)
+    out = pipe.model_fn(
+        dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM), vlm_feature=feat
+    )
     out.pow(2).mean().backward()
-    assert pipe.dit.blocks[0].cross_attn.gate.grad is not None
+    assert pipe.dit.blocks[0].cross_attn.out_vlm.weight.grad is not None
+    assert pipe.dit.blocks[0].cross_attn.scale.grad is not None
     assert pipe.vlm_conditioner.connector.proj_w.grad is not None
 
 
@@ -218,7 +238,8 @@ def test_trainable_selection_freezes_base_only() -> None:
     params = dict(pipe.named_parameters())
     assert params["dit.blocks.0.cross_attn.orig.q.weight"].requires_grad is False  # base frozen
     assert params["dit.blocks.0.cross_attn.k_vlm.weight"].requires_grad is True  # new branch
-    assert params["dit.blocks.0.cross_attn.gate"].requires_grad is True
+    assert params["dit.blocks.0.cross_attn.out_vlm.weight"].requires_grad is True
+    assert params["dit.blocks.0.cross_attn.scale"].requires_grad is True
     assert any(n.startswith("vlm_conditioner.connector.") for n in names)  # connector trainable
     assert all(params[n].requires_grad for n in names)
     assert params["dit.blocks.2.cross_attn.q.weight"].requires_grad is False  # un-injected frozen

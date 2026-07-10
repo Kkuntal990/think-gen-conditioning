@@ -62,16 +62,17 @@ def test_monitor_connector_metrics(tmp_path) -> None:
 def test_monitor_flushes_jsonl(tmp_path) -> None:
     mon = ConditioningMonitor(str(tmp_path), every=2)
     mon.record_connector(torch.randn(1, 5, DIM))
-    mon.record_branch(0, attn_text_norm=10.0, attn_vlm_norm=1000.0, scale=0.01)
+    # contributions are post-projection: dose = vlm_out / text_out
+    mon.record_branch(0, text_out_norm=10.0, vlm_out_norm=2.0, scale=0.05, raw_ratio=100.0)
     mon.tick()  # step 0: measuring -> flush
     mon.tick()  # step 1: not measuring
     lines = (tmp_path / METRICS_FILENAME).read_text().strip().splitlines()
     assert len(lines) == 1
     rec = json.loads(lines[0])
     assert rec["step"] == 0
-    assert rec["blocks"]["0"]["raw_ratio"] == 100.0
-    assert rec["dose_ratio_mean"] == 1.0  # 0.01 * 1000 / 10
-    assert rec["branch_scale_max"] == 0.01
+    assert rec["blocks"]["0"]["raw_ratio"] == 100.0  # pre-projection attn ratio (provenance)
+    assert rec["dose_ratio_mean"] == 0.2  # 2.0 / 10.0 residual-contribution ratio
+    assert rec["branch_scale_max"] == 0.05
 
 
 def test_grad_group_norms(tmp_path) -> None:
@@ -92,7 +93,7 @@ def test_grad_group_norms(tmp_path) -> None:
     mon.record_grad_groups(conn, [br])
     g = mon._pending["grad_norms"]
     assert g["proj_w"] and g["proj_w"] > 0
-    assert g["k_vlm"] and g["v_vlm"] and g["gate"]
+    assert g["k_vlm"] and g["v_vlm"] and g["out_vlm"] and g["scale"]
     assert "orig" not in g
 
 
@@ -104,10 +105,11 @@ def test_pipeline_wiring_and_utilization(tmp_path) -> None:
     pipe = _PipeStub(DIM, num_blocks=3, num_heads=HEADS)
     mon = ConditioningMonitor(str(tmp_path), every=1, util_every=1)
     patch_wan_pipeline(pipe, _connector(), inject_layers=[0, 1], monitor=mon)
-    # open the gates so the counterfactual differs from the null forward
+    # nudge the branch off its zero-init identity so plan vs null-plan differ
     for i in (0, 1):
         with torch.no_grad():
-            pipe.dit.blocks[i].cross_attn.gate.fill_(0.5)
+            torch.nn.init.normal_(pipe.dit.blocks[i].cross_attn.out_vlm.weight, std=0.1)
+            pipe.dit.blocks[i].cross_attn.scale.fill_(0.5)
 
     x = torch.randn(1, 6, DIM)
     ctx = torch.randn(1, 4, DIM)

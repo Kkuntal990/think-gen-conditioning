@@ -25,6 +25,28 @@ def test_output_shape() -> None:
     assert out.shape == (2, TINY["num_latents"], TINY["d_dit"])
 
 
+def test_feature_mean_buffer_defaults_to_noop() -> None:
+    # Unfitted feature_mean is zeros -> centering is a no-op (backward compatible).
+    conn = VLMWanConnector(**TINY)
+    assert torch.count_nonzero(conn.feature_mean) == 0
+    assert conn.feature_mean.shape == (TINY["n_tap_layers"], TINY["d_vlm"])
+
+
+def test_fit_feature_mean_and_center() -> None:
+    conn = VLMWanConnector(**TINY)
+    # samples with a big per-dim offset (simulating massive-activation constant)
+    offset = torch.zeros(TINY["n_tap_layers"], TINY["d_vlm"])
+    offset[:, 0] = 500.0  # one dominant constant dim
+    samples = [
+        torch.randn(TINY["n_tap_layers"], 6, TINY["d_vlm"]) + offset[:, None, :] for _ in range(8)
+    ]
+    conn.fit_feature_mean(samples)
+    # the fitted mean recovers the offset on the dominant dim
+    assert conn.feature_mean[0, 0] > 400.0
+    # a buffer -> present in state_dict (saved with the checkpoint, consistent train/eval)
+    assert "feature_mean" in conn.state_dict()
+
+
 def test_token_count_independent_of_input_length() -> None:
     # Variable T (image+think length differs per clip) must still yield N tokens.
     conn = VLMWanConnector(**TINY)

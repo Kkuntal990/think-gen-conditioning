@@ -55,6 +55,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-frames", type=int, default=41)
     p.add_argument("--num-latents", type=int, default=128)
     p.add_argument("--inject-layers", default="", help="Comma indices (default: first ~1/3).")
+    p.add_argument("--no-center", action="store_true", help="Disable feature centering (ablation).")
+    p.add_argument(
+        "--disable-vlm",
+        action="store_true",
+        help="NO-VLM CONTROL: identical run but the VLM branch never fires (features "
+        "withheld) → the baseline loss curve to compare loss(VLM) < loss(control).",
+    )
+    p.add_argument(
+        "--fixed-timestep",
+        action="store_true",
+        help="Seed each step identically so timestep+noise are fixed (comparable loss).",
+    )
+    p.add_argument("--tag", default="vlm", help="Label for logs/metrics (e.g. vlm vs control).")
     return p.parse_args()
 
 
@@ -115,6 +128,10 @@ def main() -> None:
     connector = VLMWanConnector(
         d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=pipe.dit.dim, num_latents=args.num_latents
     ).to(dev, dt)
+    if not args.no_center:  # fit centering mean over the (few) overfit clips
+        hs = [torch.load(c, map_location="cpu", weights_only=False)["hidden"] for c in caches]
+        connector.fit_feature_mean(hs)
+        logger.info("fitted feature_mean over %d clips", len(hs))
     inject = (
         [int(x) for x in args.inject_layers.split(",")]
         if args.inject_layers
@@ -178,11 +195,16 @@ def main() -> None:
     # --- overfit loop ---
     opt = torch.optim.AdamW((p for p in module.parameters() if p.requires_grad), lr=args.lr)
     module.train()
-    gate0 = pipe.dit.blocks[inject[0]].cross_attn.gate
+    scale0 = pipe.dit.blocks[inject[0]].cross_attn.scale
     losses = []
     branches = [pipe.dit.blocks[i].cross_attn for i in inject]
     for step in range(args.steps):
         data = dataset[step % len(dataset)]
+        if args.disable_vlm:  # NO-VLM control: withhold features so the branch never fires
+            data = {k: v for k, v in data.items() if k != "vlm_feature"}
+        if args.fixed_timestep:  # identical t + noise every step → comparable loss
+            torch.manual_seed(1234 + (step % len(dataset)))
+            torch.cuda.manual_seed_all(1234 + (step % len(dataset)))
         loss = module.forward(data)
         opt.zero_grad()
         loss.backward()
@@ -191,21 +213,25 @@ def main() -> None:
         losses.append(float(loss.item()))
         if step % 5 == 0:
             logger.info(
-                "step %3d  loss %.4f  |gate0|=%.3e",
+                "[%s] step %3d  loss %.4f  |scale0|=%.4f  dose=%s",
+                args.tag,
                 step,
                 losses[-1],
-                float(gate0.detach().abs().mean()),
+                float(scale0.detach().abs().mean()),
+                monitor._branch.get(inject[0], {}).get("dose_ratio"),
             )
+        monitor.tick()
 
     first = sum(losses[:5]) / min(5, len(losses))
     last = sum(losses[-5:]) / min(5, len(losses))
     drop = 100 * (1 - last / max(1e-9, first))
     logger.info(
-        "=== OVERFIT DONE: first5=%.4f last5=%.4f drop=%.1f%% |gate0|=%.3e ===",
+        "=== OVERFIT DONE [%s]: first5=%.4f last5=%.4f drop=%.1f%% |scale0|=%.4f ===",
+        args.tag,
         first,
         last,
         drop,
-        float(gate0.detach().abs().mean()),
+        float(scale0.detach().abs().mean()),
     )
 
 

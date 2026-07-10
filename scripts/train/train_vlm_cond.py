@@ -159,6 +159,13 @@ def main() -> None:
         help="Cadence for the null-plan utilization counterfactual (costs one extra "
         "no-grad model forward per sample).",
     )
+    parser.add_argument(
+        "--vlm_calib_samples",
+        type=int,
+        default=1000,
+        help="Caches sampled to fit the connector's per-dim centering mean "
+        "(kills the Qwen massive-activation constant). 0 disables centering.",
+    )
     args = parser.parse_args()
     if args.task not in ("sft", "sft:train"):
         raise SystemExit(f"VLM-cond wrapper supports task=sft, got {args.task!r}")
@@ -250,6 +257,30 @@ def main() -> None:
     connector = VLMWanConnector(
         d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=pipe.dit.dim, num_latents=args.vlm_num_latents
     ).to(dev, dt)
+
+    # Fit the per-dim calibration mean (centering) over a sample of caches, on the
+    # main rank, BEFORE training. Saved in the checkpoint (registered buffer) so
+    # train/eval centering stay consistent. Broadcast to all ranks via the buffer
+    # being part of the module state that DeepSpeed replicates at init.
+    if args.metrics_every >= 0 and accelerator.is_main_process and args.vlm_calib_samples > 0:
+        import csv as _csv
+
+        rels = []
+        with open(args.dataset_metadata_path, newline="") as f:
+            for row in _csv.DictReader(f):
+                rels.append(row["vlm_feature"])
+                if len(rels) >= args.vlm_calib_samples:
+                    break
+        samples = [
+            torch.load(os.path.join(vlm_base, r), map_location="cpu", weights_only=False)["hidden"]
+            for r in rels
+        ]
+        connector.fit_feature_mean(samples)
+        logger.info(
+            "fitted feature_mean over %d caches: |mean| per layer = %s",
+            len(samples),
+            [round(float(connector.feature_mean[i].abs().mean()), 3) for i in range(n_tap)],
+        )
     inject = (
         [int(x) for x in args.vlm_inject_layers.split(",")]
         if args.vlm_inject_layers
@@ -280,13 +311,20 @@ def main() -> None:
             p.requires_grad_(True)
         for i in pipe.vlm_inject_layers:
             br = pipe.dit.blocks[i].cross_attn
-            for m in (br.k_vlm, br.v_vlm, br.norm_k_vlm):
+            for m in (br.k_vlm, br.v_vlm, br.norm_k_vlm, br.out_vlm):
                 for p in m.parameters():
                     p.requires_grad_(True)
-            br.gate.requires_grad_(True)
+            br.scale.requires_grad_(True)
     else:  # full
         for p in connector.parameters():  # DiT already trainable (trainable_models=dit)
             p.requires_grad_(True)
+
+    # Grad-norm capture without owning DiffSynth's runner loop (E0b path): hooks
+    # accumulate per-group grad norms into the monitor, flushed on the next tick.
+    # Exact under DDP/ZeRO-1 (unpartitioned grads); n/a under ZeRO-2.
+    if monitor is not None:
+        branches = [pipe.dit.blocks[i].cross_attn for i in pipe.vlm_inject_layers]
+        monitor.register_grad_hooks(connector, branches)
 
     # The runner builds the optimizer from model.trainable_modules() and ModelLogger
     # saves from model.export_trainable_state_dict(); make BOTH live requires_grad

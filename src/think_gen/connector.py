@@ -97,6 +97,19 @@ class VLMWanConnector(nn.Module):
         self.d_dit = d_dit
         self.num_latents = num_latents
 
+        # Per-layer per-dim CALIBRATION MEAN of the raw VLM features, subtracted
+        # BEFORE the projection. This is the load-bearing preprocessing (probe-
+        # verified 2026-07-09, docs/vlm-conditioning-rca.md §1.5): Qwen massive
+        # activations put a near-constant vector on every token (top dim 200-550x
+        # the median), which dominates every dot product and makes the projected
+        # context look collapsed (between-clip cos 0.96) even though the task signal
+        # is intact. Centering removes it (cos -> ~0) and restores attention
+        # contrast; RMSNorm alone (below) cannot — it is per-token scale only.
+        # A registered BUFFER: fitted once over a calibration sample via
+        # fit_feature_mean(), saved in the checkpoint, so train/eval stay consistent.
+        # Zeros until fitted → a no-op (backward compatible).
+        self.register_buffer("feature_mean", torch.zeros(n_tap_layers, d_vlm))
+
         # Per-layer projection d_vlm→d_dit, applied as a grouped matmul over L.
         self.proj_w = nn.Parameter(torch.empty(n_tap_layers, d_vlm, d_dit))
         self.proj_b = nn.Parameter(torch.zeros(n_tap_layers, d_dit))
@@ -127,6 +140,24 @@ class VLMWanConnector(nn.Module):
         )
         self.out_norm = nn.LayerNorm(d_dit)
 
+    @torch.no_grad()
+    def fit_feature_mean(self, hidden_samples: list[torch.Tensor]) -> None:
+        """Set :attr:`feature_mean` to the per-layer per-dim mean over a calibration set.
+
+        Args:
+            hidden_samples: list of ``[L, T, d_vlm]`` cached hidden tensors (any T);
+                the mean is over all tokens of all samples, per layer per dim.
+        """
+        if not hidden_samples:
+            return
+        total = torch.zeros(self.n_tap_layers, self.d_vlm, dtype=torch.float64)
+        count = 0
+        for h in hidden_samples:
+            hf = h.to(torch.float64)  # [L,T,d]
+            total += hf.sum(dim=1)
+            count += hf.shape[1]
+        self.feature_mean.copy_((total / max(count, 1)).to(self.feature_mean.dtype))
+
     def forward(
         self,
         hidden: torch.Tensor,
@@ -155,6 +186,9 @@ class VLMWanConnector(nn.Module):
         if layers != self.n_tap_layers:
             raise ValueError(f"expected L={self.n_tap_layers} tapped layers, got {layers}")
 
+        # Center raw features per-layer per-dim (kills the massive-activation
+        # constant) BEFORE projecting. No-op until feature_mean is fitted.
+        hidden = hidden - self.feature_mean.to(hidden.dtype)[None, :, None, :]
         x = torch.einsum("bltv,lvd->bltd", hidden, self.proj_w) + self.proj_b[None, :, None, :]
         x = x + self.layer_emb[None, :, None, :]
         x = x + self.region_emb(token_region.long())[:, None, :, :]  # [B,1,T,d] broadcast over L

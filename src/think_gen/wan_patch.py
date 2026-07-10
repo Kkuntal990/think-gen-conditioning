@@ -8,9 +8,10 @@ two seams are:
 
 1. **Per-block** — wrap the ``cross_attn`` of the first ``inject_layers`` DiT
    blocks with :class:`DecoupledVLMCrossAttn`: a second cross-attention branch
-   over the connector's VLM tokens, **summed pre-``o`` with a zero-init gate** so
-   the patched DiT is *bit-identical to the baseline at init* (the gate then
-   opens). This works because ``model_fn`` calls ``block(...)`` normally.
+   over the connector's VLM tokens, added through a **separate zero-init
+   ``out_vlm`` projection** (v2 plumbing) so the patched DiT is *bit-identical to
+   the baseline at init* while still passing dense upstream gradients. This works
+   because ``model_fn`` calls ``block(...)`` normally.
 2. **Per-step** — wrap ``pipe.model_fn`` to pop the cached VLM features from
    kwargs, run the connector once, and **stash** the tokens on each injected
    branch (DiffSynth's own ``self.merged_audio_emb`` injection idiom).
@@ -39,14 +40,27 @@ DEFAULT_FEATURE_KEY = "vlm_feature"
 
 
 class DecoupledVLMCrossAttn(nn.Module):
-    """Wrap a WAN ``CrossAttention`` with a gated, decoupled VLM-token branch.
+    """Wrap a WAN ``CrossAttention`` with a decoupled VLM-token branch (v2 plumbing).
 
     The wrapped ``orig`` must expose the WAN ``CrossAttention`` interface:
     ``dim``, ``num_heads``, ``has_image_input``, ``q``, ``k``, ``v``, ``o``,
     ``norm_q``, ``norm_k``, and a callable ``attn(q, k, v)``. The original is left
-    untouched and still owns the umT5 text path; we add only the VLM branch,
-    sharing the text path's ``q``/``norm_q``/``o``/``attn`` (exactly how WAN's
-    native ``has_image_input`` branch adds only ``k_img``/``v_img``).
+    untouched and still owns the umT5 text path (its ``q``/``norm_q``/``o``/``attn``
+    are shared). We add a second cross-attention over the connector's VLM tokens.
+
+    v2 plumbing (2026-07-09, ``docs/vlm-conditioning-rca.md`` — replaces the failed
+    scalar zero-init gate, which starved every upstream gradient because a single
+    scalar's gradient is a cancelling inner product):
+
+    * ``k_vlm``/``v_vlm`` are **warm-started from the text ``k``/``v``** (IP-Adapter):
+      the frozen queries already know how to read that key geometry.
+    * a **separate ``out_vlm`` output projection, zero-initialised** (weight AND
+      bias), gives identity-at-init (patched == measured baseline) AND dense
+      per-weight gradients: ``dL/d out_vlm = (scale ⊙ g_out) ⊗ attn_vlm^T`` is a
+      full matrix of independent, non-cancelling entries, so it moves off zero at
+      step 1 (upstream then flows from step 2 — a one-step warmup, not a deadlock).
+    * a **per-channel LayerScale ``scale`` init 0.01** (CaiT: per-channel ≫ scalar;
+      SANA's ~0.01 dose) is the learnable, monitorable dose knob.
 
     :attr:`vlm_tokens` (``[B, N, dim]``) is stashed per step by
     :class:`VLMConditioner`; ``None`` falls back to the untouched original.
@@ -60,10 +74,25 @@ class DecoupledVLMCrossAttn(nn.Module):
         self.k_vlm = nn.Linear(dim, dim)
         self.v_vlm = nn.Linear(dim, dim)
         self.norm_k_vlm = nn.RMSNorm(dim)
-        self.gate = nn.Parameter(torch.zeros(1))  # zero-init → patched == baseline at init
+        self.out_vlm = nn.Linear(dim, dim)  # zero-init below → identity at init
+        self.scale = nn.Parameter(torch.full((dim,), 0.01))  # per-channel LayerScale dose
+        self._warm_start_and_zero_init()
         self.vlm_tokens: torch.Tensor | None = None
         self.monitor = None  # ConditioningMonitor (main rank only); plain attr, not a submodule
         self.block_index: int = -1  # set by attach_vlm_branches (for metric labelling)
+
+    def _warm_start_and_zero_init(self) -> None:
+        """Copy text k/v into k_vlm/v_vlm; zero out_vlm (weight + bias)."""
+        orig = self.orig
+        with torch.no_grad():
+            for src, dst in ((orig.k, self.k_vlm), (orig.v, self.v_vlm)):
+                if hasattr(src, "weight") and src.weight.shape == dst.weight.shape:
+                    dst.weight.copy_(src.weight)
+                if getattr(src, "bias", None) is not None and dst.bias is not None:
+                    dst.bias.copy_(src.bias)
+            self.out_vlm.weight.zero_()
+            if self.out_vlm.bias is not None:
+                self.out_vlm.bias.zero_()
 
     def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         orig = self.orig
@@ -73,6 +102,7 @@ class DecoupledVLMCrossAttn(nn.Module):
         k = orig.norm_k(orig.k(y))
         v = orig.v(y)
         attn_text = orig.attn(q, k, v)
+        text_out = orig.o(attn_text)
         tokens = self.vlm_tokens
         if tokens.shape[0] == 1 and q.shape[0] > 1:
             # Training is batch-1; inference may batch CFG (cond+uncond) into [2,…].
@@ -82,14 +112,20 @@ class DecoupledVLMCrossAttn(nn.Module):
         k_vlm = self.norm_k_vlm(self.k_vlm(tokens))
         v_vlm = self.v_vlm(tokens)
         attn_vlm = orig.attn(q, k_vlm, v_vlm)
+        vlm_out = self.scale * self.out_vlm(attn_vlm)  # per-channel dose; zero at init
         if self.monitor is not None and self.monitor.measuring:
+            # dose = actual residual contribution ratio (post-projection), the
+            # metric that matters — not the raw attn norms.
             self.monitor.record_branch(
                 self.block_index,
-                float(attn_text.detach().norm()),
-                float(attn_vlm.detach().norm()),
-                float(self.gate.detach().abs().mean()),
+                float(text_out.detach().norm()),
+                float(vlm_out.detach().norm()),
+                float(self.scale.detach().abs().mean()),
+                raw_ratio=float(
+                    attn_vlm.detach().norm() / attn_text.detach().norm().clamp_min(1e-9)
+                ),
             )
-        return orig.o(attn_text + self.gate * attn_vlm)
+        return text_out + vlm_out
 
 
 def default_inject_layers(num_blocks: int, fraction: float = 1.0 / 3.0) -> list[int]:
@@ -253,12 +289,24 @@ def set_vlm_conditioning_trainable(module: nn.Module) -> list[str]:
             ".cross_attn.k_vlm" in name
             or ".cross_attn.v_vlm" in name
             or ".cross_attn.norm_k_vlm" in name
-            or name.endswith(".cross_attn.gate")
+            or ".cross_attn.out_vlm" in name
+            or name.endswith(".cross_attn.scale")
         )
         if is_connector or is_branch:
             p.requires_grad_(True)
             trainable.append(name)
     return trainable
+
+
+# Trainable-param name fragments for the VLM branch (connector handled separately).
+# Kept in sync with set_vlm_conditioning_trainable / the checkpoint layout.
+BRANCH_PARAM_FRAGMENTS = (
+    ".cross_attn.k_vlm",
+    ".cross_attn.v_vlm",
+    ".cross_attn.norm_k_vlm",
+    ".cross_attn.out_vlm",
+    ".cross_attn.scale",
+)
 
 
 def prime_inference_features(

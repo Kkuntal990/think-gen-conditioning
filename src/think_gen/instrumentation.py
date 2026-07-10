@@ -110,12 +110,24 @@ class ConditioningMonitor:
             )
 
     def record_branch(
-        self, idx: int, attn_text_norm: float, attn_vlm_norm: float, scale: float
+        self,
+        idx: int,
+        text_out_norm: float,
+        vlm_out_norm: float,
+        scale: float,
+        raw_ratio: float = 0.0,
     ) -> None:
-        """Record one injected block's dose stats (called from the branch forward)."""
+        """Record one injected block's dose stats (called from the branch forward).
+
+        ``text_out_norm``/``vlm_out_norm`` are the actual residual contributions
+        (post-projection, ``scale`` already applied to the VLM side), so
+        ``dose_ratio`` is the true share the VLM branch adds to the block output.
+        ``raw_ratio`` = ‖attn_vlm‖/‖attn_text‖ pre-projection (the 76-364× the dead
+        run showed) is kept for provenance.
+        """
         self._branch[idx] = {
-            "dose_ratio": round(scale * attn_vlm_norm / max(attn_text_norm, 1e-9), 6),
-            "raw_ratio": round(attn_vlm_norm / max(attn_text_norm, 1e-9), 4),
+            "dose_ratio": round(vlm_out_norm / max(text_out_norm, 1e-9), 6),
+            "raw_ratio": round(raw_ratio, 4),
             "scale": round(scale, 6),
         }
 
@@ -174,9 +186,50 @@ class ConditioningMonitor:
             k: (round(v, 8) if v is not None else None) for k, v in grads.items()
         }
 
+    def register_grad_hooks(
+        self, connector: torch.nn.Module, branches: list[torch.nn.Module]
+    ) -> None:
+        """Register post-accumulate-grad hooks so grad norms are captured WITHOUT
+        owning the training loop (DiffSynth's runner is opaque to us).
+
+        Each hook fires after a param's ``.grad`` is finalised (before the optimizer
+        step) and accumulates its norm into a group; the norms are flushed on the
+        next :meth:`tick`. Works when grads are unpartitioned (plain DDP / ZeRO-1 —
+        what E0b uses). Under ZeRO-2 the hook may not see a full ``.grad`` and the
+        gate reads n/a, which is fine (E0a/E0b already established grad flow).
+        """
+        self._hook_groups: dict[str, float] = {}
+
+        def make_hook(group: str):
+            def _hook(p: torch.nn.Parameter) -> None:
+                if p.grad is not None:
+                    prev = self._hook_groups.get(group, 0.0)
+                    self._hook_groups[group] = (prev**2 + float(p.grad.norm()) ** 2) ** 0.5
+
+            return _hook
+
+        named = [("proj_w", connector.proj_w), ("latents", connector.latents)]
+        named += [(f"resampler:{n}", p) for n, p in connector.blocks.named_parameters()]
+        for br in branches:
+            for n, p in br.named_parameters(recurse=True):
+                if ".orig." in n or n.startswith("orig."):
+                    continue
+                named.append((n.split(".")[0], p))
+        for group, p in named:
+            base = group.split(":")[0]
+            if p.requires_grad:
+                p.register_post_accumulate_grad_hook(make_hook(base))
+
     # ---------------------------------------------------------------- flush --
     def tick(self) -> None:
         """Advance one training step; flush a JSONL record on measure steps."""
+        # Fold hook-captured grad norms (E0b path) into the pending record, unless
+        # record_grad_groups already set them (overfit harness / exact path).
+        hook_grads = getattr(self, "_hook_groups", None)
+        if self.measuring and hook_grads and "grad_norms" not in self._pending:
+            self._pending["grad_norms"] = {k: round(v, 8) for k, v in hook_grads.items() if v > 0}
+        if hook_grads is not None:
+            self._hook_groups = {}  # reset each step (norms are per-backward)
         if self.measuring and (self._pending or self._branch):
             rec: dict[str, Any] = {"step": self._step, **self._pending}
             if self._branch:
