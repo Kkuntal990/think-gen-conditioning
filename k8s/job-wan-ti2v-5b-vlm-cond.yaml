@@ -58,6 +58,12 @@ spec:
           python "${SRC}/scripts/train/apply_clean_resume_patch.py" /workspace/DiffSynth-Studio
           pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -3
           pip install modelscope wandb pandas pyarrow deepspeed librosa 2>&1 | tail -3
+          # Pin transformers to the known-good 4.57.x: DiffSynth a205acb pulls "latest"
+          # transformers as a dep, and a 5.x release broke the Wan load in E0a. Kept
+          # <5 (matches k8s/job-e0a-overfit.yaml) so a future transformers release
+          # can't silently break the model load. (5.13.0 happens to load, but the
+          # unpinned "latest" is fragile — this makes the run reproducible.)
+          pip install "transformers>=4.49,<5" 2>&1 | tail -2
 
           # === Build metadata_vlm.csv (video, prompt, vlm_feature) from the caches ===
           # Keeps only clips whose feature-cache exists; logs coverage vs the 100k.
