@@ -65,15 +65,28 @@ spec:
           # unpinned "latest" is fragile — this makes the run reproducible.)
           pip install "transformers>=4.49,<5" 2>&1 | tail -2
 
-          # === Build metadata_vlm.csv (video, prompt, vlm_feature) from the caches ===
-          # Keeps only clips whose feature-cache exists; logs coverage vs the 100k.
-          echo "=== Build ${VLM_METADATA_PATH} (limit=${META_LIMIT}) ==="
-          python "${SRC}/scripts/data/build_vlm_metadata.py" \
-            --base_metadata "${DATASET_METADATA_PATH}" \
-            --cache_root "${VLM_CACHE_ROOT}" \
-            --vlm_base "${VLM_CACHE_BASE}" \
-            --out "${VLM_METADATA_PATH}" \
-            --limit "${META_LIMIT}"
+          # === Metadata CSV (video, prompt, vlm_feature) — REUSE if already built ===
+          # The build stat-checks every base clip's cache on cephfs (~45 min for 100k,
+          # GPUs idle meanwhile). Its content depends ONLY on (base_metadata,
+          # cache_root, limit) — not the arm/mode/text_dropout — so a prior run's CSV
+          # is reusable and the launcher points arms at ONE shared canonical path.
+          # Build to a temp path + atomic mv so a concurrent arm never reads a
+          # half-written file, and a partial/aborted build is never mistaken for a
+          # valid "available" CSV (only the completed file is published under the name).
+          echo "=== Metadata ${VLM_METADATA_PATH} (limit=${META_LIMIT}) ==="
+          if [ -s "${VLM_METADATA_PATH}" ] && [ "$(wc -l < "${VLM_METADATA_PATH}")" -gt 1 ]; then
+            echo "REUSING existing metadata: $(wc -l < "${VLM_METADATA_PATH}") lines (skip build)"
+          else
+            echo "Building metadata (no valid CSV found) ..."
+            TMP_MD="${VLM_METADATA_PATH}.building.$$"
+            python "${SRC}/scripts/data/build_vlm_metadata.py" \
+              --base_metadata "${DATASET_METADATA_PATH}" \
+              --cache_root "${VLM_CACHE_ROOT}" \
+              --vlm_base "${VLM_CACHE_BASE}" \
+              --out "${TMP_MD}" \
+              --limit "${META_LIMIT}"
+            mv -f "${TMP_MD}" "${VLM_METADATA_PATH}"   # atomic publish
+          fi
           head -n 2 "${VLM_METADATA_PATH}"
           mkdir -p "${OUTPUT_PATH}"
 

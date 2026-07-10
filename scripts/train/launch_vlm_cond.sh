@@ -88,7 +88,12 @@ case "$MODE" in
   full)
     JOB_NAME="wan-ti2v-5b-vlm-cond-${TAG}"
     : "${GPUS:=4}"; : "${FRAMES:=209}"; : "${LIMIT:=0}"; : "${SAVE_STEPS:=4000}"
-    VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm_${TAG}.csv"
+    # Metadata content depends ONLY on (base, cache_root, limit) — not the arm/mode/
+    # text_dropout — so share ONE canonical CSV across arms & runs (keyed by limit so
+    # a capped run can't reuse the full one). The template reuses it if present,
+    # skipping the ~45-min cephfs stat-scan; only the first cold run builds it.
+    if [ "$LIMIT" = "0" ]; then MDNAME="metadata_vlm_full"; else MDNAME="metadata_vlm_limit${LIMIT}"; fi
+    VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/${MDNAME}.csv"
     OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-${TAG}"
     PRIORITY=""   # priority 0 (less preemptible), matched to baseline; <=8 A100 cap
     ;;
