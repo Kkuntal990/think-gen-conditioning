@@ -208,7 +208,8 @@ def test_evaluate_gates_dead_run_signature() -> None:
     gates = evaluate_gates(records, profile="triage")
     assert gates["connector_between_clip_cos"]["passed"] is False
     assert gates["within_clip_token_cos"]["passed"] is False
-    assert gates["dose_ratio_mean"]["passed"] is False
+    assert gates["dose_ratio_mean"]["passed"] is None  # monitor-only: never a fail
+    assert gates["dose_ratio_mean"]["value"] == 0.00005  # but still reported
     assert gates["utilization"]["passed"] is False
     assert gates["text_rescue"]["passed"] is False
     assert gates["branch_scale_max"]["passed"] is False
@@ -229,7 +230,9 @@ def test_evaluate_gates_healthy_run() -> None:
         }
     ]
     gates = evaluate_gates(records, profile="triage")
-    assert all(g["passed"] for g in gates.values())
+    # every GATING metric passes; dose is monitor-only (passed None) so exclude it
+    assert all(g["passed"] for g in gates.values() if g["passed"] is not None)
+    assert gates["dose_ratio_mean"]["passed"] is None
 
 
 def test_kill_profile_passes_barely_live_branch() -> None:
@@ -260,8 +263,13 @@ def test_kill_profile_rejects_broken_plumbing() -> None:
         }
     ]
     kill = evaluate_gates(records, profile="kill")
+    # broken plumbing is caught by the collapsed connector + zero grads (branch_scale
+    # is still in warmup at step 400 -> None)
     assert kill["connector_between_clip_cos"]["passed"] is False
-    assert kill["dose_ratio_mean"]["passed"] is False
+    assert kill["grad_norms"]["passed"] is False  # zero grads: deadlock
+    # dose exploded to 0.9 but is monitor-only now — reported, never a kill reason
+    assert kill["dose_ratio_mean"]["passed"] is None
+    assert kill["dose_ratio_mean"]["value"] == 0.9
     assert kill["grad_norms"]["passed"] is False
 
 

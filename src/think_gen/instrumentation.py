@@ -6,8 +6,8 @@ training if ALL gates pass on a short instrumented probe:
 
   connector_between_clip_cos  trained run collapsed to 1.0000 (0.944 at init)
   within_clip_token_cos       the 128 latents degenerated to ONE token (1.0000)
-  dose_ratio                  ||vlm_out|| / ||text_out|| per block — the dead
-                              run injected a constant 1-23% bias (gate*2000).
+  dose_ratio     (MONITOR-ONLY, not a pass/fail gate — owner: observe, don't kill
+                              on a high dose) ||vlm_out|| / ||text_out|| per block.
                               Captured EVERY step and summarised per flush as a
                               distribution (``dose_detail``): per-block temporal
                               p50/p95, per-timestep-bin p50/p95 (dose depends
@@ -382,12 +382,13 @@ class ConditioningMonitor:
 #
 # Two profiles, per the triage funnel (docs/vlm-conditioning-rca.md):
 #   "kill"   — the pre-5k E0 200-500-step plumbing check. Only rejects BROKEN
-#              plumbing (zero grads, dose explosion, immediate collapse). Loose
-#              on liveness (the branch has barely trained yet).
+#              plumbing (zero grads, immediate collapse). Loose on liveness (the
+#              branch has barely trained yet). Dose is observed, never a kill reason.
 #   "triage" — the 5k winner rule. The branch must be LIVE, STABLE, NON-COLLAPSED
-#              and UTILIZED: input-sensitive connector, controlled dose, rising
-#              plan_util, and (decisive) text_rescue < 0 — the plan reduces loss
-#              when the text is dropped, i.e. it carries real semantics.
+#              and UTILIZED: input-sensitive connector, rising plan_util, and
+#              (decisive) text_rescue < 0 — the plan reduces loss when the text is
+#              dropped, i.e. it carries real semantics. Dose is MONITORED (its
+#              per-block × per-timestep distribution), not gated.
 #
 # text_rescue = loss(null_text, plan) - loss(null_text, null_plan); NEGATIVE is
 # good. It is produced by the fixed-probe eval loop (not the training-forward
@@ -404,8 +405,9 @@ def _spec(profile: str) -> dict[str, tuple]:
             # reject only if the connector output is already collapsed
             "connector_between_clip_cos": ("< 0.99 (reject collapse)", lambda v: v < 0.99),
             "within_clip_token_cos": ("< 0.999", lambda v: v < 0.999),
-            # reject a dose explosion; permissive floor (barely trained)
-            "dose_ratio_mean": ("in [1e-4, 0.5] (reject > 0.5x text)", lambda v: 1e-4 <= v <= 0.5),
+            # dose is OBSERVED, not gated (owner: monitor, don't kill on a high dose);
+            # the per-block × per-timestep distribution is in dose_detail / dose_p95_max
+            "dose_ratio_mean": ("monitor only (observed, not gated)", None),
             "branch_scale_max": ("> 0 (moving off init)", lambda v: v > 0),
             # the headline plumbing check: the dead run's was exactly 0.0
             "grad_norms": ("connector + branch groups all > 0", None),
@@ -414,8 +416,10 @@ def _spec(profile: str) -> dict[str, tuple]:
         return {
             "connector_between_clip_cos": ("< 0.98 & not stuck", lambda v: v < 0.98),
             "within_clip_token_cos": ("< 0.995", lambda v: v < 0.995),
-            # sane band: below this = muted, above = distractor blow-up
-            "dose_ratio_mean": ("in [0.01, 0.2]", lambda v: 0.01 <= v <= 0.2),
+            # dose is OBSERVED, not gated (owner: monitor, don't kill on a high dose).
+            # Liveness/utility is decided by utilization + text_rescue below; dose
+            # magnitude/where/when is tracked in dose_detail / dose_p95_max.
+            "dose_ratio_mean": ("monitor only (observed, not gated)", None),
             "utilization": ("> 1e-2 after 2k (plan_util rising)", lambda v: v > 1e-2),
             # DECISIVE: plan reduces loss when text is dropped
             "text_rescue": ("< 0 after 2k (plan rescues null-text loss)", lambda v: v < 0),
@@ -454,6 +458,8 @@ def evaluate_gates(
                 if g is not None
                 else None,
             }
+        elif predicate is None:  # monitor-only: value reported, never contributes to GO/NO-GO
+            out[gate] = {"value": latest(gate), "passed": None}
         else:
             v = latest(gate)
             too_early = last_step <= _WARMUP.get(gate, 0)
