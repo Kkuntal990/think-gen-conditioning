@@ -377,9 +377,17 @@ dropout necessary; 50% → plan_util rises + text_rescue goes negative → keep 
 
 | Step | What | Cost | Gate |
 |---|---|---|---|
-| E0 kill | 200–500-step fixed-timestep probe, plumbing, bridge-only | 1×A6000, hrs | `check_gates --profile kill` GO |
-| 5k triage | A/B (text-dropout sweep), bridge-only, probe eval every 250–500 | 2×(4×A100, ~2h) | `check_gates --profile triage` GO; pick by liveness |
+| E0a arch | overfit harness (plain loop → EXACT grad norms), fixed-timestep, bridge-only | 1×A100, ~10 min | grad>0 (connector+branch); no NaN; dose sane; loss<control |
+| E0b integ | short real `train_vlm_cond.py`, bridge-only, ~300–500 steps, **ZeRO-1** (grads readable) | 1–2×A100, ~30 min | `check_gates --profile kill` GO on the real DeepSpeed stack + params in ckpt |
+| 5k triage | A/B (text-dropout sweep), bridge-only, ZeRO-2, probe eval every 250–500 | 2×(4×A100, ~2h) | `check_gates --profile triage` GO; pick by liveness |
 | full | graduate the winning recipe (then joint-LoRA phase for the eval-vs-0.5704) | 4×A100, ~10h | VBVR mean_score |
+
+E0 runs on A100, NOT A6000: it must exercise the real bf16 + accelerate +
+DeepSpeed path (harness/real-loop divergence caused the June false-positive).
+Grad-norm caveat: ZeRO-2 partitions gradients so `.grad` reads None on the main
+rank → the grad>0 gate is authoritative only in E0a (plain loop) and E0b (ZeRO-1,
+unpartitioned). At 5k (ZeRO-2) grad norms may be None; rely on
+dose/collapse/utilization/text_rescue there.
 
 **Do NOT sweep in the first 5k** (second wave, only after a live/utilized branch
 exists): new tap sets, bidirectional refiner, TRD aux loss, replace-text variant.
