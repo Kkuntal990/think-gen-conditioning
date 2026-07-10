@@ -97,6 +97,19 @@ class _TextDropoutDataset:
             d["prompt"] = ""
         return d
 
+    def __getattr__(self, name: str):
+        # Delegate anything we don't define to the wrapped dataset — DiffSynth's
+        # runner reads ``dataset.load_from_cache`` (a bool flag), and any other
+        # dataset-protocol attribute must pass through too. Iteration still goes
+        # via the DataLoader -> our __getitem__, so text-dropout is preserved.
+        # Read base from __dict__ to avoid recursing through __getattr__ before it
+        # is set (e.g. while a spawn worker unpickles this wrapper).
+        try:
+            base = self.__dict__["base"]
+        except KeyError:  # pragma: no cover - only during half-built unpickle
+            raise AttributeError(name) from None
+        return getattr(base, name)
+
 
 def _read_first_vlm_feature(metadata_path: str) -> str:
     """Return the ``vlm_feature`` value of the first metadata row (to infer dims)."""
