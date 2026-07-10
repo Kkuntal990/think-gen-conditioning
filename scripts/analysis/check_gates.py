@@ -20,6 +20,32 @@ import sys
 from think_gen.instrumentation import evaluate_gates
 
 
+def _dose_lines(records: list[dict]) -> list[str]:
+    """Compact per-block × per-timestep dose readout from the latest detailed record.
+
+    Informational (NOT a gate): localises WHERE (block) and WHEN (diffusion t) the
+    dose runs hot, so a high ``dose_ratio_mean`` can be traced to a block/noise band
+    instead of guessed at. Empty if the run predates dose_detail capture.
+    """
+    rec = next((r for r in reversed(records) if "dose_detail" in r), None)
+    if not rec:
+        return []
+    lines = [
+        f"dose distribution @ step {rec.get('step')}  "
+        f"p95_max={rec.get('dose_p95_max')}  t_range={rec.get('dose_t_range')}"
+    ]
+    detail = rec["dose_detail"]
+    hot = sorted(detail.items(), key=lambda kv: kv[1].get("dose_p95", 0.0), reverse=True)
+    for blk, d in hot[:6]:
+        worst = max(d.get("tbins", []), key=lambda b: b["p95"], default=None)
+        tb = f"  worst t∈[{worst['t_lo']},{worst['t_hi']}] p95={worst['p95']}" if worst else ""
+        lines.append(
+            f"  block {blk:>3}  p50={d.get('dose_p50')} p95={d.get('dose_p95')} "
+            f"tok_p95_max={d.get('tok_p95_max')}{tb}"
+        )
+    return lines
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("metrics_path", help="conditioning_metrics.jsonl of the run")
@@ -50,9 +76,16 @@ def main() -> None:
 
     gates = evaluate_gates(records, window=args.window, profile=args.profile)
     if args.json:
+        rec = next((r for r in reversed(records) if "dose_detail" in r), None)
         print(
             json.dumps(
-                {"profile": args.profile, "last_step": records[-1].get("step"), "gates": gates},
+                {
+                    "profile": args.profile,
+                    "last_step": records[-1].get("step"),
+                    "gates": gates,
+                    "dose_detail": rec.get("dose_detail") if rec else None,
+                    "dose_p95_max": rec.get("dose_p95_max") if rec else None,
+                },
                 indent=1,
             )
         )
@@ -65,6 +98,8 @@ def main() -> None:
         for name, g in gates.items():
             status = {True: "PASS", False: "FAIL", None: "n/a "}[g["passed"]]
             print(f"  [{status}] {name:<{width}}  value={g['value']}  need: {g['requirement']}")
+        for line in _dose_lines(records):
+            print("  " + line)
 
     failed = [k for k, g in gates.items() if g["passed"] is False]
     if failed:

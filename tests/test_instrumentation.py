@@ -75,6 +75,50 @@ def test_monitor_flushes_jsonl(tmp_path) -> None:
     assert rec["branch_scale_max"] == 0.05
 
 
+def test_dose_detail_percentiles_and_tbins(tmp_path) -> None:
+    # Accumulate 4 forwards' dose samples across a spread of timesteps, then flush.
+    mon = ConditioningMonitor(str(tmp_path), every=1, n_tbins=2)
+    for t, vn in [(100.0, 2.0), (200.0, 4.0), (800.0, 6.0), (900.0, 8.0)]:
+        mon.record_branch(
+            0, text_out_norm=1.0, vlm_out_norm=vn, scale=0.05, raw_ratio=10.0,
+            timestep=t, tok_p50=vn, tok_p95=vn * 2,
+        )
+    mon.tick()  # every=1 -> step 0 measuring -> flush all 4 samples
+    rec = json.loads((tmp_path / METRICS_FILENAME).read_text().strip().splitlines()[-1])
+    d = rec["dose_detail"]["0"]
+    assert d["n"] == 4
+    assert d["dose_p50"] == 5.0  # median of [2,4,6,8]
+    assert abs(d["dose_p95"] - 7.7) < 1e-6
+    assert d["tok_p95_max"] == 16.0  # worst spatial spike over the window
+    # two timestep bins over [100,900): {100,200}->{2,4}, {800,900}->{6,8}
+    assert [b["p50"] for b in d["tbins"]] == [3.0, 7.0]
+    assert d["tbins"][0]["t_lo"] == 100.0 and d["tbins"][1]["t_hi"] == 900.0
+    assert rec["dose_p95_max"] == 16.0
+    assert rec["dose_t_range"] == [100.0, 900.0]
+    assert rec["dose_ratio_mean"] == 8.0  # back-compat: latest snapshot (8.0/1.0)
+
+
+def test_dose_recorded_once_per_forward(tmp_path) -> None:
+    mon = ConditioningMonitor(str(tmp_path), every=1)
+    pipe = _PipeStub(DIM, num_blocks=2, num_heads=HEADS)
+    patch_wan_pipeline(pipe, _connector(), inject_layers=[0], monitor=mon)
+    torch.nn.init.normal_(pipe.dit.blocks[0].cross_attn.out_vlm.weight, std=0.1)  # dose != 0
+    pipe.model_fn(
+        dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM),
+        timestep=torch.tensor([500.0]), vlm_feature=_feat(),
+    )
+    assert mon._in_forward is False  # reset after the forward
+    rec = json.loads((tmp_path / METRICS_FILENAME).read_text().strip().splitlines()[-1])
+    assert rec["dose_detail"]["0"]["n"] == 1  # exactly one sample (no recompute double-count)
+    assert rec["dose_t_range"] == [500.0, 500.0]  # timestep captured from model_fn kwargs
+    # a branch forward with _in_forward False (simulated grad-ckpt recompute) records nothing
+    br = pipe.dit.blocks[0].cross_attn
+    br.vlm_tokens = torch.randn(1, 4, DIM)
+    mon._in_forward = False
+    _ = br(torch.randn(1, 6, DIM), torch.randn(1, 5, DIM))
+    assert mon._dose_samples == {}
+
+
 def test_grad_group_norms(tmp_path) -> None:
     mon = ConditioningMonitor(str(tmp_path), every=1)
     conn = VLMWanConnector(

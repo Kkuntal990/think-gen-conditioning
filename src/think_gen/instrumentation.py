@@ -6,8 +6,15 @@ training if ALL gates pass on a short instrumented probe:
 
   connector_between_clip_cos  trained run collapsed to 1.0000 (0.944 at init)
   within_clip_token_cos       the 128 latents degenerated to ONE token (1.0000)
-  dose_ratio                  ||attn_vlm|| / ||attn_text|| per block — the dead
-                              run injected a constant 1-23% bias (gate*2000)
+  dose_ratio                  ||vlm_out|| / ||text_out|| per block — the dead
+                              run injected a constant 1-23% bias (gate*2000).
+                              Captured EVERY step and summarised per flush as a
+                              distribution (``dose_detail``): per-block temporal
+                              p50/p95, per-timestep-bin p50/p95 (dose depends
+                              strongly on the diffusion t), and spatial per-latent
+                              p50/p95 — because ``dose_ratio_mean`` alone hid a
+                              0.54 spike at step 200 (E0b) with unknown block/t
+                              provenance.
   utilization                 ||v(text,plan) - v(text,null)|| / ||v|| — ~0 means
                               the hypothesis is not being tested at all
   branch_scale                gate/scale params stuck in a ~1e-3 random walk
@@ -49,6 +56,28 @@ def pairwise_cos_mean(x: torch.Tensor) -> float:
     return float((c.sum() - c.diag().sum()) / (n * (n - 1)))
 
 
+def _percentiles(values: list[float], ps: list[float]) -> list[float]:
+    """Linear-interpolated percentiles of ``values`` (pure Python, no numpy).
+
+    ``ps`` are in 0-100. Returns one value per ``p``; on an empty list returns
+    NaNs so callers can round without special-casing.
+    """
+    if not values:
+        return [float("nan")] * len(ps)
+    s = sorted(values)
+    n = len(s)
+    out: list[float] = []
+    for p in ps:
+        if n == 1:
+            out.append(s[0])
+            continue
+        r = p / 100.0 * (n - 1)
+        lo = int(r)
+        hi = min(lo + 1, n - 1)
+        out.append(s[lo] + (s[hi] - s[lo]) * (r - lo))
+    return out
+
+
 class ConditioningMonitor:
     """Collects the six gate metrics during training and flushes JSONL records.
 
@@ -67,15 +96,25 @@ class ConditioningMonitor:
         every: int = 100,
         util_every: int = 500,
         buffer_size: int = 16,
+        n_tbins: int = 5,
     ) -> None:
         self.every = max(1, every)
         self.util_every = max(1, util_every)
+        self.n_tbins = max(1, n_tbins)
         self.path = os.path.join(out_dir, METRICS_FILENAME)
         os.makedirs(out_dir, exist_ok=True)
         self._step = 0
         self._clip_means: deque[torch.Tensor] = deque(maxlen=buffer_size)
         self._pending: dict[str, Any] = {}
         self._branch: dict[int, dict[str, float]] = {}
+        # Per-block dose SAMPLES accumulated EVERY forward since the last flush:
+        # each is (timestep, dose, tok_p50, tok_p95, scale). Summarised into
+        # percentiles/timestep-bins on the next measure step, then cleared.
+        self._dose_samples: dict[int, list[tuple]] = {}
+        # True only during the real DiT forward (set by the patched model_fn), so
+        # the branch records ONE sample per step and the gradient-checkpoint
+        # recompute + the null-plan counterfactual forward are excluded.
+        self._in_forward = False
 
     # ------------------------------------------------------------- cadence --
     @property
@@ -116,6 +155,9 @@ class ConditioningMonitor:
         vlm_out_norm: float,
         scale: float,
         raw_ratio: float = 0.0,
+        timestep: float | None = None,
+        tok_p50: float | None = None,
+        tok_p95: float | None = None,
     ) -> None:
         """Record one injected block's dose stats (called from the branch forward).
 
@@ -124,12 +166,23 @@ class ConditioningMonitor:
         ``dose_ratio`` is the true share the VLM branch adds to the block output.
         ``raw_ratio`` = ‖attn_vlm‖/‖attn_text‖ pre-projection (the 76-364× the dead
         run showed) is kept for provenance.
+
+        ``timestep`` is the diffusion t of this forward (dose varies strongly with
+        it); ``tok_p50``/``tok_p95`` are the spatial per-latent dose percentiles
+        within this forward (a few latents can carry a huge dose while the mean
+        stays small). ``_branch`` keeps the LATEST per-block snapshot (back-compat:
+        ``blocks`` + ``dose_ratio_mean``); ``_dose_samples`` accumulates the full
+        window for the :meth:`_summarize_dose` distribution.
         """
+        dose = vlm_out_norm / max(text_out_norm, 1e-9)
         self._branch[idx] = {
-            "dose_ratio": round(vlm_out_norm / max(text_out_norm, 1e-9), 6),
+            "dose_ratio": round(dose, 6),
             "raw_ratio": round(raw_ratio, 4),
             "scale": round(scale, 6),
         }
+        self._dose_samples.setdefault(idx, []).append(
+            (timestep, dose, tok_p50, tok_p95, scale)
+        )
 
     def record_utilization(self, rel_diff: float) -> None:
         """Record ``||v(text,plan) - v(text,null)|| / ||v(text,plan)||`` (plan_util).
@@ -221,6 +274,65 @@ class ConditioningMonitor:
                 p.register_post_accumulate_grad_hook(make_hook(base))
 
     # ---------------------------------------------------------------- flush --
+    def _summarize_dose(self) -> tuple[dict[str, Any], float, float | None, float | None]:
+        """Reduce the window's per-forward dose samples into a per-block distribution.
+
+        For each injected block: temporal p50/p95 (over the steps in the window),
+        the spatial per-latent p50/p95 (worst-forward tail), and — binned by the
+        diffusion timestep — per-t-bin p50/p95, so a dose spike can be localised to
+        a block AND a noise level. Returns ``(detail, dose_p95_max, t_lo, t_hi)``.
+        """
+        detail: dict[str, Any] = {}
+        p95_max = 0.0
+        all_t: list[float] = []
+        for idx, samples in sorted(self._dose_samples.items()):
+            ts = [s[0] for s in samples]
+            doses = [s[1] for s in samples]
+            tok_p95s = [s[3] for s in samples if s[3] is not None]
+            tok_p50s = [s[2] for s in samples if s[2] is not None]
+            d50, d95 = _percentiles(doses, [50.0, 95.0])
+            entry: dict[str, Any] = {
+                "n": len(samples),
+                "dose_p50": round(d50, 6),
+                "dose_p95": round(d95, 6),
+                "dose_mean": round(sum(doses) / len(doses), 6),
+            }
+            p95_max = max(p95_max, d95)
+            if tok_p95s:  # spatial: median latent + worst single-latent spike
+                entry["tok_p50"] = round(_percentiles(tok_p50s, [50.0])[0], 6)
+                entry["tok_p95_max"] = round(max(tok_p95s), 6)
+                p95_max = max(p95_max, max(tok_p95s))
+            valid = [(t, d) for t, d in zip(ts, doses) if t is not None and t == t]
+            if valid:
+                tvals = [t for t, _ in valid]
+                all_t.extend(tvals)
+                tmin, tmax = min(tvals), max(tvals)
+                width = (tmax - tmin) or 1.0
+                nb = self.n_tbins
+                buckets: list[list[float]] = [[] for _ in range(nb)]
+                for t, d in valid:
+                    bi = min(nb - 1, int((t - tmin) / width * nb))
+                    buckets[bi].append(d)
+                tbins = []
+                for bi, bucket in enumerate(buckets):
+                    if not bucket:
+                        continue
+                    bp50, bp95 = _percentiles(bucket, [50.0, 95.0])
+                    tbins.append(
+                        {
+                            "t_lo": round(tmin + bi * width / nb, 1),
+                            "t_hi": round(tmin + (bi + 1) * width / nb, 1),
+                            "n": len(bucket),
+                            "p50": round(bp50, 6),
+                            "p95": round(bp95, 6),
+                        }
+                    )
+                entry["tbins"] = tbins
+            detail[str(idx)] = entry
+        t_lo = min(all_t) if all_t else None
+        t_hi = max(all_t) if all_t else None
+        return detail, round(p95_max, 6), t_lo, t_hi
+
     def tick(self) -> None:
         """Advance one training step; flush a JSONL record on measure steps."""
         # Fold hook-captured grad norms (E0b path) into the pending record, unless
@@ -230,7 +342,7 @@ class ConditioningMonitor:
             self._pending["grad_norms"] = {k: round(v, 8) for k, v in hook_grads.items() if v > 0}
         if hook_grads is not None:
             self._hook_groups = {}  # reset each step (norms are per-backward)
-        if self.measuring and (self._pending or self._branch):
+        if self.measuring and (self._pending or self._branch or self._dose_samples):
             rec: dict[str, Any] = {"step": self._step, **self._pending}
             if self._branch:
                 rec["blocks"] = {str(k): v for k, v in sorted(self._branch.items())}
@@ -239,19 +351,28 @@ class ConditioningMonitor:
                 rec["dose_ratio_mean"] = round(sum(doses) / len(doses), 6)
                 rec["branch_scale_mean"] = round(sum(scales) / len(scales), 6)
                 rec["branch_scale_max"] = round(max(scales), 6)
+            if self._dose_samples:  # per-block × per-timestep distribution
+                detail, p95_max, t_lo, t_hi = self._summarize_dose()
+                rec["dose_detail"] = detail
+                rec["dose_p95_max"] = p95_max
+                if t_lo is not None:
+                    rec["dose_t_range"] = [round(t_lo, 2), round(t_hi, 2)]
             with open(self.path, "a") as f:
                 f.write(json.dumps(rec) + "\n")
             logger.info(
-                "[cond-metrics] step=%d between_cos=%s within_cos=%s dose=%s scale_max=%s util=%s",
+                "[cond-metrics] step=%d between_cos=%s within_cos=%s dose_mean=%s "
+                "dose_p95max=%s scale_max=%s util=%s",
                 self._step,
                 rec.get("connector_between_clip_cos"),
                 rec.get("within_clip_token_cos"),
                 rec.get("dose_ratio_mean"),
+                rec.get("dose_p95_max"),
                 rec.get("branch_scale_max"),
                 rec.get("utilization"),
             )
             self._pending = {}
             self._branch = {}
+            self._dose_samples = {}
         self._step += 1
 
 

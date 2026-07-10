@@ -80,6 +80,7 @@ class DecoupledVLMCrossAttn(nn.Module):
         self.vlm_tokens: torch.Tensor | None = None
         self.monitor = None  # ConditioningMonitor (main rank only); plain attr, not a submodule
         self.block_index: int = -1  # set by attach_vlm_branches (for metric labelling)
+        self.timestep: float | None = None  # diffusion t of the current forward (set by model_fn)
 
     def _warm_start_and_zero_init(self) -> None:
         """Copy text k/v into k_vlm/v_vlm; zero out_vlm (weight + bias)."""
@@ -113,17 +114,38 @@ class DecoupledVLMCrossAttn(nn.Module):
         v_vlm = self.v_vlm(tokens)
         attn_vlm = orig.attn(q, k_vlm, v_vlm)
         vlm_out = self.scale * self.out_vlm(attn_vlm)  # per-channel dose; zero at init
-        if self.monitor is not None and self.monitor.measuring:
-            # dose = actual residual contribution ratio (post-projection), the
-            # metric that matters — not the raw attn norms.
+        mon = self.monitor
+        if mon is not None and getattr(mon, "_in_forward", False):
+            # dose = actual residual contribution ratio (post-projection), the metric
+            # that matters — recorded EVERY forward (excludes the grad-ckpt recompute
+            # via _in_forward) so the flush can build a per-timestep distribution.
+            to = text_out.detach().float()
+            vo = vlm_out.detach().float()
+            tn = to.norm(dim=-1)  # per-latent norms [B, S]
+            vn = vo.norm(dim=-1)
+            # Frobenius norm = sqrt(sum of per-latent norm^2) — reuse tn/vn, no 2nd pass.
+            av = attn_vlm.detach().float().norm()
+            at = attn_text.detach().float().norm().clamp_min(1e-9)
+            stats = [
+                tn.flatten().pow(2).sum().sqrt(),
+                vn.flatten().pow(2).sum().sqrt(),
+                self.scale.detach().abs().mean(),
+                av / at,
+            ]
+            spatial = mon.measuring  # per-latent quantiles only on flush steps (has a sort)
+            if spatial:
+                ratio = (vn / tn.clamp_min(1e-9)).flatten()
+                stats += list(torch.quantile(ratio, ratio.new_tensor([0.5, 0.95])).unbind())
+            vals = torch.stack(stats).tolist()  # single host sync per block per step
             self.monitor.record_branch(
                 self.block_index,
-                float(text_out.detach().norm()),
-                float(vlm_out.detach().norm()),
-                float(self.scale.detach().abs().mean()),
-                raw_ratio=float(
-                    attn_vlm.detach().norm() / attn_text.detach().norm().clamp_min(1e-9)
-                ),
+                vals[0],
+                vals[1],
+                vals[2],
+                raw_ratio=vals[3],
+                timestep=self.timestep,
+                tok_p50=vals[4] if spatial else None,
+                tok_p95=vals[5] if spatial else None,
             )
         return text_out + vlm_out
 
@@ -192,6 +214,26 @@ class VLMConditioner(nn.Module):
         return tokens
 
 
+def _extract_timestep(kwargs: dict[str, Any]) -> float | None:
+    """Best-effort scalar diffusion timestep from ``model_fn`` kwargs (for dose bins).
+
+    DiffSynth's training routes ``model_fn_wan_video`` with a ``timestep`` kwarg;
+    we read the first element (training is batch-1). Returns ``None`` if absent
+    (dose then falls back to a single un-binned distribution) — never raises.
+    """
+    for key in ("timestep", "timesteps", "t"):
+        v = kwargs.get(key)
+        if v is None:
+            continue
+        try:
+            if torch.is_tensor(v):
+                return float(v.detach().flatten()[0].item())
+            return float(v)
+        except Exception:
+            return None
+    return None
+
+
 def patch_wan_pipeline(
     pipe: Any,
     connector: VLMWanConnector,
@@ -257,7 +299,14 @@ def patch_wan_pipeline(
     def model_fn(*args: Any, **kwargs: Any) -> Any:
         feat = kwargs.pop(feature_key, None)
         has_feat = _stash(feat)
+        if monitor is not None:
+            t = _extract_timestep(kwargs)  # stash diffusion t for per-timestep dose bins
+            for br in conditioner.branches:
+                br.timestep = t
+            monitor._in_forward = True  # branch records only during THIS forward
         out = orig_model_fn(*args, **kwargs)
+        if monitor is not None:
+            monitor._in_forward = False  # exclude the grad-ckpt recompute + null forward
         if monitor is not None and monitor.util_due and has_feat and torch.is_tensor(out):
             # Utilization counterfactual: same inputs, features nulled. One extra
             # no-grad forward; then RE-STASH the real features so the gradient-
