@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime
 import functools
 import logging
 import os
@@ -194,6 +195,16 @@ def main() -> None:
         "(kills the Qwen massive-activation constant). 0 disables centering.",
     )
     parser.add_argument(
+        "--dist_timeout",
+        type=int,
+        default=7200,
+        help="Process-group init/collective timeout in seconds. Must exceed the "
+        "rank-0-only feature_mean fit (up to --vlm_calib_samples cache reads, ~240GB "
+        "off cephfs) while other ranks wait at the DeepSpeed-init collective — the "
+        "default ~10min NCCL timeout is too short under cephfs contention (td0 crashed "
+        "with a store Socket Timeout at that barrier).",
+    )
+    parser.add_argument(
         "--text_dropout",
         type=float,
         default=0.0,
@@ -207,13 +218,19 @@ def main() -> None:
 
     vlm_base = args.vlm_cache_base or args.dataset_base_path
 
-    # --- Accelerator (identical to DiffSynth train.py) ---
+    # --- Accelerator (DiffSynth train.py + a longer PG timeout) ---
+    # The rank-0-only feature_mean fit below reads up to --vlm_calib_samples caches
+    # (~240GB off cephfs) while ranks 1..N wait at the DeepSpeed-init collective; the
+    # default ~10min NCCL timeout is too short under cephfs contention, so raise it.
     accelerator = accelerate.Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         kwargs_handlers=[
             accelerate.DistributedDataParallelKwargs(
                 find_unused_parameters=args.find_unused_parameters
-            )
+            ),
+            accelerate.InitProcessGroupKwargs(
+                timeout=datetime.timedelta(seconds=args.dist_timeout)
+            ),
         ],
     )
 
