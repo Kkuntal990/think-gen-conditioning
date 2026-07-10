@@ -38,6 +38,8 @@ import math
 import os
 import sys
 
+import torch
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
@@ -49,9 +51,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--ds-dir", required=True)
     p.add_argument("--mode", default="dose,grad")
     p.add_argument("--cache-root", required=True)
-    p.add_argument("--cache-list", default="",
-                   help="File with newline-separated .pt paths — skips the recursive "
-                        "glob (which is pathologically slow over the 100k tree on cephfs).")
+    p.add_argument(
+        "--cache-list",
+        default="",
+        help="File with newline-separated .pt paths — skips the recursive "
+        "glob (which is pathologically slow over the 100k tree on cephfs).",
+    )
     p.add_argument("--base-path", default="/outputs/vbvr")
     p.add_argument("--model-dir", default="/outputs/models/Wan2.2-TI2V-5B")
     p.add_argument("--ckpt", default="", help="trained checkpoint for DOSE (optional)")
@@ -93,11 +98,13 @@ def main() -> None:
     )
 
     md = args.model_dir
-    model_paths = json.dumps([
-        [f"{md}/diffusion_pytorch_model-0000{i}-of-00003.safetensors" for i in (1, 2, 3)],
-        f"{md}/models_t5_umt5-xxl-enc-bf16.pth",
-        f"{md}/Wan2.2_VAE.pth",
-    ])
+    model_paths = json.dumps(
+        [
+            [f"{md}/diffusion_pytorch_model-0000{i}-of-00003.safetensors" for i in (1, 2, 3)],
+            f"{md}/models_t5_umt5-xxl-enc-bf16.pth",
+            f"{md}/Wan2.2_VAE.pth",
+        ]
+    )
     sys.path.insert(0, os.path.join(args.ds_dir, "examples/wanvideo/model_training"))
     from train import WanTrainingModule
 
@@ -141,17 +148,26 @@ def main() -> None:
         from safetensors.torch import load_file
 
         sd = load_file(args.ckpt)
-        conn_sd = {k[len(CONNECTOR_PREFIX):]: v for k, v in sd.items()
-                   if k.startswith(CONNECTOR_PREFIX)}
+        conn_sd = {
+            k[len(CONNECTOR_PREFIX) :]: v for k, v in sd.items() if k.startswith(CONNECTOR_PREFIX)
+        }
         connector.load_state_dict(conn_sd, strict=True)
         # branch params live under blocks.N.cross_attn.{k_vlm,v_vlm,norm_k_vlm,gate}
-        dit_sd = {k: v for k, v in sd.items()
-                  if ".cross_attn.k_vlm" in k or ".cross_attn.v_vlm" in k
-                  or ".cross_attn.norm_k_vlm" in k or k.endswith(".cross_attn.gate")}
+        dit_sd = {
+            k: v
+            for k, v in sd.items()
+            if ".cross_attn.k_vlm" in k
+            or ".cross_attn.v_vlm" in k
+            or ".cross_attn.norm_k_vlm" in k
+            or k.endswith(".cross_attn.gate")
+        }
         missing, unexpected = pipe.dit.load_state_dict(dit_sd, strict=False)
-        logger.info("ckpt loaded: connector strict-ok; branch tensors=%d unexpected=%d "
-                    "(LoRA adapters NOT fused — dose ratios unaffected to first order)",
-                    len(dit_sd), len(unexpected))
+        logger.info(
+            "ckpt loaded: connector strict-ok; branch tensors=%d unexpected=%d "
+            "(LoRA adapters NOT fused — dose ratios unaffected to first order)",
+            len(dit_sd),
+            len(unexpected),
+        )
 
     # --- dataset over the picked clips (real video + cache) ---
     import csv as _csv
@@ -164,12 +180,16 @@ def main() -> None:
         w.writeheader()
         for c in picked:
             rec = torch.load(c, map_location="cpu", weights_only=False)
-            w.writerow({"video": rec["video"], "prompt": rec["prompt"],
-                        "vlm_feature": os.path.relpath(c, args.base_path)})
+            w.writerow(
+                {
+                    "video": rec["video"],
+                    "prompt": rec["prompt"],
+                    "vlm_feature": os.path.relpath(c, args.base_path),
+                }
+            )
 
     def load_feat(rel: str):
-        t = torch.load(os.path.join(args.base_path, rel), map_location="cpu",
-                       weights_only=False)
+        t = torch.load(os.path.join(args.base_path, rel), map_location="cpu", weights_only=False)
         feat = {"hidden": t["hidden"], "token_region": t["token_region"]}
         if t.get("stage_mask") is not None:
             feat["stage_mask"] = t["stage_mask"]
@@ -182,8 +202,11 @@ def main() -> None:
         metadata_path=meta,
         data_file_keys=["video", "vlm_feature"],
         main_data_operator=UnifiedDataset.default_video_operator(
-            base_path=args.base_path, height=args.height, width=args.width,
-            num_frames=args.num_frames, height_division_factor=16,
+            base_path=args.base_path,
+            height=args.height,
+            width=args.width,
+            num_frames=args.num_frames,
+            height_division_factor=16,
             width_division_factor=16,
         ),
         special_operator_map={"vlm_feature": load_feat},
@@ -266,7 +289,9 @@ def main() -> None:
         # fresh init (probe the TRAINING dynamics, not the trained ckpt)
         torch.manual_seed(0)
         fresh = VLMWanConnector(
-            d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=pipe.dit.dim,
+            d_vlm=d_vlm,
+            n_tap_layers=n_tap,
+            d_dit=pipe.dit.dim,
             num_latents=args.num_latents,
         ).to(dev, dt)
         pipe.vlm_conditioner.connector = fresh
@@ -280,8 +305,14 @@ def main() -> None:
             p_.requires_grad_(True)
 
         def group_grad_norms() -> dict:
-            groups = {"gate": [], "k_vlm": [], "v_vlm": [], "proj_w": [],
-                      "latents": [], "resampler": []}
+            groups = {
+                "gate": [],
+                "k_vlm": [],
+                "v_vlm": [],
+                "proj_w": [],
+                "latents": [],
+                "resampler": [],
+            }
             for br in branches:
                 if br.gate.grad is not None:
                     groups["gate"].append(br.gate.grad.norm())

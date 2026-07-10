@@ -41,8 +41,11 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--ds-dir", required=True, help="DiffSynth-Studio clone (for train.py).")
     p.add_argument("--base-path", default="/outputs/vbvr", help="VBVR root (paths resolve here).")
-    p.add_argument("--cache-dir", default="vlm_cache/smoke-qwen3vl8b-planning",
-                   help="VLM cache dir, relative to --base-path.")
+    p.add_argument(
+        "--cache-dir",
+        default="vlm_cache/smoke-qwen3vl8b-planning",
+        help="VLM cache dir, relative to --base-path.",
+    )
     p.add_argument("--model-dir", default="/outputs/models/Wan2.2-TI2V-5B")
     p.add_argument("--work", default="/workspace/overfit", help="Scratch dir for the metadata csv.")
     p.add_argument("--steps", type=int, default=100)
@@ -68,11 +71,13 @@ def main() -> None:
     args = parse_args()
     md = args.model_dir
     # parse_model_configs json.loads() this, so pass a JSON STRING (as the CLI does).
-    model_paths = json.dumps([
-        [f"{md}/diffusion_pytorch_model-0000{i}-of-00003.safetensors" for i in (1, 2, 3)],
-        f"{md}/models_t5_umt5-xxl-enc-bf16.pth",
-        f"{md}/Wan2.2_VAE.pth",
-    ])
+    model_paths = json.dumps(
+        [
+            [f"{md}/diffusion_pytorch_model-0000{i}-of-00003.safetensors" for i in (1, 2, 3)],
+            f"{md}/models_t5_umt5-xxl-enc-bf16.pth",
+            f"{md}/Wan2.2_VAE.pth",
+        ]
+    )
     tokenizer_path = f"{md}/google/umt5-xxl"
 
     sys.path.insert(0, os.path.join(args.ds_dir, "examples/wanvideo/model_training"))
@@ -99,8 +104,13 @@ def main() -> None:
         raise SystemExit(f"no caches under {cache_root}")
     sample = torch.load(caches[0], map_location="cpu", weights_only=False)
     n_tap, _, d_vlm = sample["hidden"].shape
-    logger.info("Found %d caches; hidden=%s n_tap=%d d_vlm=%d",
-                len(caches), tuple(sample["hidden"].shape), n_tap, d_vlm)
+    logger.info(
+        "Found %d caches; hidden=%s n_tap=%d d_vlm=%d",
+        len(caches),
+        tuple(sample["hidden"].shape),
+        n_tap,
+        d_vlm,
+    )
 
     connector = VLMWanConnector(
         d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=pipe.dit.dim, num_latents=args.num_latents
@@ -110,7 +120,12 @@ def main() -> None:
         if args.inject_layers
         else default_inject_layers(len(pipe.dit.blocks))
     )
-    patch_wan_pipeline(pipe, connector, inject_layers=inject)
+    # Probe harness = authoritative source for the hard gate metrics (we own the
+    # loop, so grad norms are exact — unlike under DeepSpeed). every=1: every step.
+    from think_gen.instrumentation import ConditioningMonitor
+
+    monitor = ConditioningMonitor(args.work, every=1, util_every=10)
+    patch_wan_pipeline(pipe, connector, inject_layers=inject, monitor=monitor)
     for i in pipe.vlm_inject_layers:  # move freshly-added branch params to device/dtype
         pipe.dit.blocks[i].cross_attn.to(dev, dt)
     trainable = set_vlm_conditioning_trainable(module)
@@ -123,11 +138,13 @@ def main() -> None:
     rows = []
     for c in caches:
         rec = torch.load(c, map_location="cpu", weights_only=False)
-        rows.append({
-            "video": rec["video"],
-            "prompt": rec["prompt"],
-            "vlm_feature": os.path.relpath(c, args.base_path),
-        })
+        rows.append(
+            {
+                "video": rec["video"],
+                "prompt": rec["prompt"],
+                "vlm_feature": os.path.relpath(c, args.base_path),
+            }
+        )
     with open(meta, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=["video", "prompt", "vlm_feature"])
         w.writeheader()
@@ -148,8 +165,12 @@ def main() -> None:
         metadata_path=meta,
         data_file_keys=["video", "vlm_feature"],
         main_data_operator=UnifiedDataset.default_video_operator(
-            base_path=args.base_path, height=args.height, width=args.width,
-            num_frames=args.num_frames, height_division_factor=16, width_division_factor=16,
+            base_path=args.base_path,
+            height=args.height,
+            width=args.width,
+            num_frames=args.num_frames,
+            height_division_factor=16,
+            width_division_factor=16,
         ),
         special_operator_map={"vlm_feature": load_feat},
     )
@@ -159,22 +180,33 @@ def main() -> None:
     module.train()
     gate0 = pipe.dit.blocks[inject[0]].cross_attn.gate
     losses = []
+    branches = [pipe.dit.blocks[i].cross_attn for i in inject]
     for step in range(args.steps):
         data = dataset[step % len(dataset)]
         loss = module.forward(data)
         opt.zero_grad()
         loss.backward()
+        monitor.record_grad_groups(connector, branches)  # exact: we own the loop
         opt.step()
         losses.append(float(loss.item()))
         if step % 5 == 0:
-            logger.info("step %3d  loss %.4f  |gate0|=%.3e",
-                        step, losses[-1], float(gate0.detach().abs().mean()))
+            logger.info(
+                "step %3d  loss %.4f  |gate0|=%.3e",
+                step,
+                losses[-1],
+                float(gate0.detach().abs().mean()),
+            )
 
     first = sum(losses[:5]) / min(5, len(losses))
     last = sum(losses[-5:]) / min(5, len(losses))
     drop = 100 * (1 - last / max(1e-9, first))
-    logger.info("=== OVERFIT DONE: first5=%.4f last5=%.4f drop=%.1f%% |gate0|=%.3e ===",
-                first, last, drop, float(gate0.detach().abs().mean()))
+    logger.info(
+        "=== OVERFIT DONE: first5=%.4f last5=%.4f drop=%.1f%% |gate0|=%.3e ===",
+        first,
+        last,
+        drop,
+        float(gate0.detach().abs().mean()),
+    )
 
 
 if __name__ == "__main__":

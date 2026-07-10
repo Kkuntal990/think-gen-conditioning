@@ -62,6 +62,8 @@ class DecoupledVLMCrossAttn(nn.Module):
         self.norm_k_vlm = nn.RMSNorm(dim)
         self.gate = nn.Parameter(torch.zeros(1))  # zero-init → patched == baseline at init
         self.vlm_tokens: torch.Tensor | None = None
+        self.monitor = None  # ConditioningMonitor (main rank only); plain attr, not a submodule
+        self.block_index: int = -1  # set by attach_vlm_branches (for metric labelling)
 
     def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         orig = self.orig
@@ -80,6 +82,13 @@ class DecoupledVLMCrossAttn(nn.Module):
         k_vlm = self.norm_k_vlm(self.k_vlm(tokens))
         v_vlm = self.v_vlm(tokens)
         attn_vlm = orig.attn(q, k_vlm, v_vlm)
+        if self.monitor is not None and self.monitor.measuring:
+            self.monitor.record_branch(
+                self.block_index,
+                float(attn_text.detach().norm()),
+                float(attn_vlm.detach().norm()),
+                float(self.gate.detach().abs().mean()),
+            )
         return orig.o(attn_text + self.gate * attn_vlm)
 
 
@@ -95,6 +104,7 @@ def attach_vlm_branches(dit: nn.Module, inject_layers: list[int]) -> list[Decoup
         block = dit.blocks[i]
         if not isinstance(block.cross_attn, DecoupledVLMCrossAttn):
             block.cross_attn = DecoupledVLMCrossAttn(block.cross_attn)
+        block.cross_attn.block_index = i
         branches.append(block.cross_attn)
     return branches
 
@@ -110,6 +120,7 @@ class VLMConditioner(nn.Module):
         super().__init__()
         self.connector = connector
         self.branches = branches  # plain list: params already registered under the DiT
+        self.monitor = None  # ConditioningMonitor (main rank only); shared with branches
 
     def set_features(
         self,
@@ -136,6 +147,8 @@ class VLMConditioner(nn.Module):
             if token_mask is not None and token_mask.dim() == 1:
                 token_mask = token_mask.unsqueeze(0)
             tokens = self.connector(hidden, token_region, stage_mask, token_mask)
+        if tokens is not None and self.monitor is not None and self.monitor.measuring:
+            self.monitor.record_connector(tokens)
         for branch in self.branches:
             branch.vlm_tokens = tokens
         return tokens
@@ -146,6 +159,7 @@ def patch_wan_pipeline(
     connector: VLMWanConnector,
     inject_layers: list[int] | None = None,
     feature_key: str = DEFAULT_FEATURE_KEY,
+    monitor: Any = None,
 ) -> Any:
     """Inject gated VLM cross-attn into ``pipe.dit`` and wrap ``pipe.model_fn``.
 
@@ -155,6 +169,11 @@ def patch_wan_pipeline(
         inject_layers: block indices (default: first ~1/3).
         feature_key: kwarg name the cached features arrive under (the metadata
             column registered with ``LoadTorchPickle``).
+        monitor: optional :class:`think_gen.instrumentation.ConditioningMonitor`
+            (main rank only). Wires the six hard gate metrics: branch dose +
+            scale, connector output cosines, the null-plan utilization
+            counterfactual (one extra no-grad forward every ``util_every``
+            steps), and advances the step counter once per ``model_fn`` call.
 
     Returns:
         The same ``pipe``, patched in place. The conditioner is registered as
@@ -175,14 +194,17 @@ def patch_wan_pipeline(
 
     branches = attach_vlm_branches(dit, inject_layers)
     conditioner = VLMConditioner(connector, branches)
+    conditioner.monitor = monitor
+    for br in branches:
+        br.monitor = monitor
     pipe.vlm_conditioner = conditioner
     pipe.vlm_inject_layers = list(inject_layers)
 
     orig_model_fn = pipe.model_fn
     pipe._orig_model_fn = orig_model_fn  # exposed so inference can bypass the per-step clear
 
-    def model_fn(*args: Any, **kwargs: Any) -> Any:
-        feat = kwargs.pop(feature_key, None)
+    def _stash(feat: Any) -> bool:
+        """(Re)stash features from the kwarg dict; returns True if features present."""
         if isinstance(feat, dict):
             conditioner.set_features(
                 feat.get("hidden"),
@@ -190,9 +212,27 @@ def patch_wan_pipeline(
                 stage_mask=feat.get("stage_mask"),  # v2 two-stage cache; None for v1
                 token_mask=feat.get("token_mask"),
             )
-        else:
-            conditioner.set_features(None, None)  # overwrite (never clear in finally)
-        return orig_model_fn(*args, **kwargs)
+            return True
+        conditioner.set_features(None, None)  # overwrite (never clear in finally)
+        return False
+
+    def model_fn(*args: Any, **kwargs: Any) -> Any:
+        feat = kwargs.pop(feature_key, None)
+        has_feat = _stash(feat)
+        out = orig_model_fn(*args, **kwargs)
+        if monitor is not None and monitor.util_due and has_feat and torch.is_tensor(out):
+            # Utilization counterfactual: same inputs, features nulled. One extra
+            # no-grad forward; then RE-STASH the real features so the gradient-
+            # checkpointing recompute in backward sees the same tokens as forward.
+            with torch.no_grad():
+                conditioner.set_features(None, None)
+                out_null = orig_model_fn(*args, **kwargs)
+            _stash(feat)
+            ref = out.detach()
+            monitor.record_utilization(float((ref - out_null).norm() / ref.norm().clamp_min(1e-9)))
+        if monitor is not None:
+            monitor.tick()
+        return out
 
     pipe.model_fn = model_fn
     return pipe

@@ -111,7 +111,6 @@ def main() -> None:
 
     import accelerate
     import torch
-
     import train as ds_train  # DiffSynth example module (import does not run __main__)
 
     from think_gen.connector import VLMWanConnector
@@ -125,21 +124,40 @@ def main() -> None:
     parser = ds_train.wan_parser()
     parser.add_argument("--ds_dir", required=True, help="DiffSynth-Studio clone root.")
     parser.add_argument(
-        "--vlm_cache_base", default=None,
+        "--vlm_cache_base",
+        default=None,
         help="Base dir for resolving the vlm_feature .pt paths. Defaults to "
-             "--dataset_base_path, but for the real run the caches live on cephfs "
-             "(/outputs/vbvr) while videos are staged to node-local NVMe, so set it.",
+        "--dataset_base_path, but for the real run the caches live on cephfs "
+        "(/outputs/vbvr) while videos are staged to node-local NVMe, so set it.",
     )
-    parser.add_argument("--vlm_num_latents", type=int, default=128,
-                        help="Connector output tokens N.")
-    parser.add_argument("--vlm_inject_layers", default="",
-                        help="Comma block indices; default first ~1/3.")
     parser.add_argument(
-        "--vlm_train_mode", choices=["full", "bridge", "lora"], default="full",
+        "--vlm_num_latents", type=int, default=128, help="Connector output tokens N."
+    )
+    parser.add_argument(
+        "--vlm_inject_layers", default="", help="Comma block indices; default first ~1/3."
+    )
+    parser.add_argument(
+        "--vlm_train_mode",
+        choices=["full", "bridge", "lora"],
+        default="full",
         help="full = DiT + connector + branches (matched to full-FT baseline); "
-             "bridge = freeze DiT, train only connector + branches; "
-             "lora = LoRA adapters on the DiT (via --lora_*) + connector + branches "
-             "(matched to the LoRA baseline).",
+        "bridge = freeze DiT, train only connector + branches; "
+        "lora = LoRA adapters on the DiT (via --lora_*) + connector + branches "
+        "(matched to the LoRA baseline).",
+    )
+    parser.add_argument(
+        "--metrics_every",
+        type=int,
+        default=100,
+        help="Cadence (steps) for the hard gate metrics (connector cosines, dose, "
+        "scales) -> OUTPUT_PATH/conditioning_metrics.jsonl. 0 disables.",
+    )
+    parser.add_argument(
+        "--metrics_util_every",
+        type=int,
+        default=500,
+        help="Cadence for the null-plan utilization counterfactual (costs one extra "
+        "no-grad model forward per sample).",
     )
     args = parser.parse_args()
     if args.task not in ("sft", "sft:train"):
@@ -179,7 +197,9 @@ def main() -> None:
             time_division_factor=4 if not args.framewise_decoding else 1,
             time_division_remainder=1 if not args.framewise_decoding else 0,
         ),
-        special_operator_map={"vlm_feature": functools.partial(_load_vlm_feature, vlm_base=vlm_base)},
+        special_operator_map={
+            "vlm_feature": functools.partial(_load_vlm_feature, vlm_base=vlm_base)
+        },
     )
 
     # --- Model: identical WanTrainingModule construction ---
@@ -215,13 +235,17 @@ def main() -> None:
     dev, dt = accelerator.device, pipe.torch_dtype
     sample = torch.load(
         os.path.join(vlm_base, _read_first_vlm_feature(args.dataset_metadata_path)),
-        map_location="cpu", weights_only=False,
+        map_location="cpu",
+        weights_only=False,
     )
     n_tap, _, d_vlm = sample["hidden"].shape
     two_stage = sample.get("stage_mask") is not None
     logger.info(
         "VLM cache: hidden=%s n_tap=%d d_vlm=%d two_stage(v2 stage_mask)=%s",
-        tuple(sample["hidden"].shape), n_tap, d_vlm, two_stage,
+        tuple(sample["hidden"].shape),
+        n_tap,
+        d_vlm,
+        two_stage,
     )
     connector = VLMWanConnector(
         d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=pipe.dit.dim, num_latents=args.vlm_num_latents
@@ -231,7 +255,17 @@ def main() -> None:
         if args.vlm_inject_layers
         else default_inject_layers(len(pipe.dit.blocks))
     )
-    patch_wan_pipeline(pipe, connector, inject_layers=inject)
+    # Hard gate metrics (owner-mandated before any long A100 run) — main rank only.
+    monitor = None
+    if args.metrics_every > 0 and accelerator.is_main_process:
+        from think_gen.instrumentation import ConditioningMonitor
+
+        monitor = ConditioningMonitor(
+            args.output_path,
+            every=args.metrics_every,
+            util_every=args.metrics_util_every,
+        )
+    patch_wan_pipeline(pipe, connector, inject_layers=inject, monitor=monitor)
     for i in pipe.vlm_inject_layers:  # newly-added branch params start on CPU/fp32
         pipe.dit.blocks[i].cross_attn.to(dev, dt)
 
@@ -266,7 +300,7 @@ def main() -> None:
         out = {k: v for k, v in state_dict.items() if k in want}
         if remove_prefix:
             out = {
-                (k[len(remove_prefix):] if k.startswith(remove_prefix) else k): v
+                (k[len(remove_prefix) :] if k.startswith(remove_prefix) else k): v
                 for k, v in out.items()
             }
         return out
@@ -278,8 +312,14 @@ def main() -> None:
         logger.info(
             "VLM-cond ready: mode=%s inject=%s d_vlm=%d n_tap=%d N=%d dit.dim=%d blocks=%d | "
             "trainable=%.1fM",
-            args.vlm_train_mode, inject, d_vlm, n_tap, args.vlm_num_latents,
-            pipe.dit.dim, len(pipe.dit.blocks), n_train / 1e6,
+            args.vlm_train_mode,
+            inject,
+            d_vlm,
+            n_tap,
+            args.vlm_num_latents,
+            pipe.dit.dim,
+            len(pipe.dit.blocks),
+            n_train / 1e6,
         )
 
     # --- Logger + launch (the clean-resume-patched runner) ---
