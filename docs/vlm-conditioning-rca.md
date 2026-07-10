@@ -312,17 +312,32 @@ quantifies the interface's viability directly (§1.4).
 10. Every N k steps: 20-clip mini-eval generating with plan vs null-plan
     (conditional-utilization, arXiv:2202.05306).
 
-### Experiment roadmap (ordered)
+### Experiment roadmap — staged, one change per rung (owner decision 2026-07-09)
 
-| # | Experiment | GPUs | Success gate |
+Owner rule: do NOT land the whole v2 stack at once — isolate each change so we
+learn which ones matter. Approved for immediate implementation: **per-dim
+mean-centering + zero-init W_out + k_vlm warm-start + 0.01 branch scale** (the
+plumbing). Everything else advances one rung at a time, gated by short
+instrumented probes so a dead branch costs ~2 GPU-hours to detect, not a full run.
+
+Built once, up front (measuring devices, not variables):
+- in-training instrumentation: per-block dose ‖attn_vlm‖/‖attn_text‖, connector
+  per-clip output deviation, grad-norm ratios (connector vs LoRA);
+- the utilization counterfactual ‖v(text,plan) − v(text,∅)‖ (train-time) + a
+  periodic ~20-clip plan-vs-null-plan mini-eval.
+
+| Rung | Single change vs previous | Cost | Verdict / gate |
 |---|---|---|---|
-| E0 | Fixed-timestep overfit sanity (v2 stack, 2 clips, vs no-VLM control) | 1×A6000 | loss(VLM) < loss(control) at matched steps; branch dose grows |
-| E1 | Bridge-only + text-dropout 50%, 100k, LoRA frozen at baseline adapter | 4×A100 | utilization metric > 0 by 10–15k steps (ControlNet "sudden convergence" window) |
-| E2 | + joint LoRA phase 2 | 4×A100 | VBVR mean_score vs 0.5704 |
-| E3 | + TRD aux loss ablation | 4×A100 | mean_score delta |
-| E4 | Replace-text variant (VLM features as sole semantic conditioning, ELLA-style) | 4×A100 | the structurally clean headline claim |
-| — | **Do NOT resume the prefill-only run** as-is: same dead architecture, and ThinkJEPA's ablation says single-stream guidance can be *worse* than none | | |
+| S0 | plumbing (approved set), overfit harness, FIXED timesteps + no-VLM control | 1×A6000, hours | grads flow; dose stable ~0.01–0.1; connector input-sensitivity does NOT decay; loss(VLM) ≤ loss(control) |
+| S1 | same arch, real 100k, joint LoRA (= failed run minus only plumbing), 5k-step probe | 4×A100, ~2 h | branch alive (dose/deviation/utilization trending up)? → extend to 25k + eval vs 0.5704. Re-mutes? → redundancy confirmed binding, plumbing de-confounded → S2 |
+| S2 | + text dropout 50/10/5 (only if S1 re-mutes) | 5k probe → full | branch alive under dropout; eval BOTH plain and two-scale-CFG (dropout couples to CFG — report separately) |
+| S3 | arch ablations one at a time (64 latents; bidir refiner; taps {4..32}; template crop) on the winning recipe | 5k probe each; full run only on probe delta | each must move branch health or loss in the probe to earn a full run |
+| held | bridge-only two-phase (if joint keeps starving branch even w/ dropout); TRD aux loss (if utilization stays flat despite dropout); replace-text E4 (only if additive path looks capped) | — | each requires a specific observed failure to justify |
 
-Cost note: E1+E2 ≈ one repeat of the original run. E0 is hours. The v2 stack changes
-are ~2–3 days of code (connector preprocessing, branch rewrite, dropout plumbing,
-instrumentation).
+The prefill-only checkpoint stays parked at every rung (old dead architecture;
+ThinkJEPA ablation: single-stream guidance can score below no guidance).
+
+S1 is deliberately run WITHOUT dropout first: it is both the minimal-change test
+("was plumbing the whole problem?") and a direct test of the active-muting
+hypothesis — §1.2 predicts a redundant branch with working gradients gets
+silenced again (dose decay visible well within 5k steps).
