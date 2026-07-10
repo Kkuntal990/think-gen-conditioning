@@ -320,11 +320,24 @@ mean-centering + zero-init W_out + k_vlm warm-start + 0.01 branch scale** (the
 plumbing). Everything else advances one rung at a time, gated by short
 instrumented probes so a dead branch costs ~2 GPU-hours to detect, not a full run.
 
-Built once, up front (measuring devices, not variables):
-- in-training instrumentation: per-block dose ‖attn_vlm‖/‖attn_text‖, connector
-  per-clip output deviation, grad-norm ratios (connector vs LoRA);
-- the utilization counterfactual ‖v(text,plan) − v(text,∅)‖ (train-time) + a
-  periodic ~20-clip plan-vs-null-plan mini-eval.
+Built once, up front (measuring devices, not variables) — **IMPLEMENTED
+(`src/think_gen/instrumentation.py`, wired through `wan_patch`/`train_vlm_cond`/
+the overfit harness; verdict via `scripts/analysis/check_gates.py`)**. The six
+owner-mandated hard gates, logged to `OUTPUT_PATH/conditioning_metrics.jsonl`:
+
+| Gate | Threshold | Dead-run signature it catches |
+|---|---|---|
+| connector_between_clip_cos | < 0.995 | collapsed to 1.0000 |
+| within_clip_token_cos | < 0.99 | 128 latents → one token (1.0000) |
+| dose ‖attn_vlm‖/‖attn_text‖ (scaled) | in [1e-4, 2.0] | muted vs 76–364× blow-up |
+| utilization ‖v(text,plan)−v(text,∅)‖/‖v‖ | > 1e-3 after 2k steps | ≈0 (hypothesis untested) |
+| branch scale (max over blocks) | **> 5e-3** after 1k steps | gates peaked at 1.24e-3 noise — a 1e-3 threshold would repeat the Tier-0 mislabel |
+| connector grad norms | all groups > 0 | exactly 0.0 at gate=0 |
+
+`check_gates.py <run>/conditioning_metrics.jsonl` exits 0 (GO) / 1 (NO-GO) /
+2 (no metrics) — a full 4×A100 launch requires a green exit from the 5k probe.
+Utilization costs one extra no-grad forward every `--metrics_util_every` (500)
+steps; everything else is a few norms every `--metrics_every` (100) steps.
 
 | Rung | Single change vs previous | Cost | Verdict / gate |
 |---|---|---|---|
