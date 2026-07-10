@@ -234,12 +234,12 @@ spec:
           limits:
             nvidia.com/a100: "@@NUM_GPUS@@"
             memory: "160Gi"
-            cpu: "12"
+            cpu: "30"
             ephemeral-storage: "120Gi"
           requests:
             nvidia.com/a100: "@@NUM_GPUS@@"
             memory: "160Gi"
-            cpu: "12"
+            cpu: "30"
             ephemeral-storage: "120Gi"
         volumeMounts:
         - name: outputs
