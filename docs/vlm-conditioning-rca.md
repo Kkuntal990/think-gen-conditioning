@@ -133,7 +133,33 @@ receives literally zero gradient on the real pipeline. At 0.1 the bridge trains.
 0.037–0.059 across seeds at fixed weights — the flow-matching per-step variance that
 produced the false-positive overfit "validation".
 
-### 1.5 The June-24 "validation" was a false positive
+### 1.5 Norm-position probe: the existing RMSNorm is not the missing piece — centering is
+
+The connector **does** normalize (`in_norm = RMSNorm(3072)`, applied after the
+projection). `scripts/analysis/norm_position_probe.py` measured what the resampler
+sees (pooled context, 24 clips / 8 tasks / random-init proj) under four variants:
+
+| Variant | between-clip cos | 1-NN task acc (chance 12.5%) |
+|---|---|---|
+| A. current (proj → RMSNorm-3072) | **0.959** | 0.708 |
+| B. RMSNorm-4096 → proj (SANA position) | **0.959** | 0.708 |
+| C. per-dim mean-center → proj | **−0.028** | 0.750 |
+| D. center → RMSNorm-4096 → proj | 0.342 | 0.708 |
+
+Three lessons. (1) RMSNorm — *wherever placed* — leaves the constant direction
+fully intact (A ≡ B at cos 0.959): it is a per-token **scale** fix (SANA's NaN
+problem), not a geometry fix. (2) The single operation that kills the shared
+direction is **dataset-level per-dim mean-centering** (C: cos −0.03). (3) The task
+signal survives every variant in a probe sense (kNN 0.67–0.75) — the constant
+doesn't erase information, it hijacks **attention**: softmax logits over
+near-parallel keys are near-equal → the uniform attention (entropy = ln 128) and
+mean-pool behavior we measured. Centering is what gives the resampler's queries
+contrast to attend selectively. (Note D: naive per-token re-norm *after* centering
+partially re-introduces correlation via residual spike-dim variance — order
+matters; keep centering on raw features, keep RMSNorm for scale with its learnable
+per-dim γ on the 4096 axis.)
+
+### 1.6 The June-24 "validation" was a false positive
 
 The overfit smoke ("loss first5 0.0347 → last5 0.0058, 83% drop") ran with the DiT
 frozen and gate≈0 — at that operating point *almost nothing trainable had gradient*.
@@ -142,7 +168,7 @@ Flow-matching loss at batch 1 varies enormously with the sampled timestep/noise;
 steps) was the same Adam random walk seen at 24k steps. **Lesson: an overfit gate for
 this experiment must compare against a no-VLM control and pin timesteps.**
 
-### 1.6 What the −3.4% actually was
+### 1.7 What the −3.4% actually was
 
 - The eval loader (`load_conditioned`) is correct (rebuilds patched structure, fuses
   LoRA via `pipe.load_lora`, hard-fails on missing branch keys) → the score measured
@@ -240,10 +266,15 @@ quantifies the interface's viability directly (§1.4).
 
 ### Architecture (v2 conditioning stack)
 
-1. **Feature preprocessing (SANA/LLM2CLIP-grounded):** per-layer RMSNorm on raw VLM
-   states **before** the 4096→3072 projection, plus a per-dim mean subtraction using a
-   running/calibration mean (kills the massive-activation constant; our kNN shows the
-   signal survives centering perfectly). Keep the learnable per-dim RMSNorm scale.
+1. **Feature preprocessing — centering is the load-bearing op (probe-verified,
+   §1.5):** subtract a per-layer per-dim **calibration mean** (computed once over
+   ~1k cached clips, stored in the connector as a buffer) from the raw VLM states,
+   THEN project. This is the only variant that removes the constant direction
+   (cos 0.96 → −0.03) and restores attention contrast. Keep an RMSNorm with
+   learnable per-dim γ on the raw 4096 axis for scale/spike-squashing
+   (SANA's role for it) — but note RMSNorm alone changes nothing about the
+   collapse geometry; don't re-norm per token after centering without care
+   (probe variant D re-correlates).
 2. **Kill the scalar zero gate.** Branch weight fixed at 1; identity-at-init via
    **zero-init of the branch value/output projection per-weight** (`v_vlm` zero, or a
    new `out_vlm` zero-Linear), giving dense gradient from step 1 (ControlNet/Fixup
