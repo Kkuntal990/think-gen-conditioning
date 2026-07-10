@@ -12,6 +12,9 @@ on the same real caches:
      ||region_emb|| vs ||stage_emb|| — does content or additive bias dominate?
   4. Trained-ckpt param forensics: gates, ||k_vlm/v_vlm - init-scale||, whether
      proj_w/latents moved at all from what init statistics would predict.
+  5. Within-clip token geometry after removing each clip's shared mean: residual
+     energy, SVD effective/stable rank, and top-component energy. This separates
+     "128 identical tokens" from "128 useful residuals hidden by one common vector".
 
 Usage:
   PYTHONPATH=/outputs/think-gen-analysis-src/src python connector_forensics.py \
@@ -22,6 +25,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import glob
 import json
 import logging
@@ -42,6 +46,36 @@ def pairwise_cos_mean(x: torch.Tensor) -> float:
     c = xn @ xn.T
     n = c.shape[0]
     return float((c.sum() - c.diag().sum()) / (n * (n - 1)))
+
+
+def _mean(values: list[float]) -> float:
+    return sum(values) / max(len(values), 1)
+
+
+@torch.no_grad()
+def fit_feature_mean_streaming(
+    conn: VLMWanConnector, paths: list[str], limit: int
+) -> dict:
+    """Fit the raw VLM calibration mean while holding only one cache in RAM."""
+    selected = paths[:limit] if limit > 0 else []
+    if not selected:
+        return {"n_caches": 0}
+    total = torch.zeros(conn.n_tap_layers, conn.d_vlm, dtype=torch.float64)
+    count = 0
+    for path in selected:
+        hidden = torch.load(path, map_location="cpu", weights_only=False)["hidden"]
+        total += hidden.to(torch.float64).sum(dim=1)
+        count += hidden.shape[1]
+        del hidden
+    conn.feature_mean.copy_((total / max(count, 1)).to(conn.feature_mean.dtype))
+    return {
+        "n_caches": len(selected),
+        "n_tokens": count,
+        "mean_abs_per_layer": [
+            round(float(conn.feature_mean[i].abs().mean()), 4)
+            for i in range(conn.n_tap_layers)
+        ],
+    }
 
 
 @torch.no_grad()
@@ -65,7 +99,27 @@ def output_stats(name: str, out: torch.Tensor) -> dict:
     # per-clip deviation from the grand-mean token field
     mean_field = out.mean(dim=0, keepdim=True)
     dev = float((out - mean_field).norm(dim=-1).mean())
-    within_tok_cos = pairwise_cos_mean(out[0])  # 128 tokens of clip 0: distinct?
+    within_tok_cos = _mean([pairwise_cos_mean(clip) for clip in out])
+
+    # Remove the per-clip common token and inspect only token-specific structure.
+    # SVD is over [N,d], so its rank is at most N-1 after mean removal.
+    residual_fracs: list[float] = []
+    effective_ranks: list[float] = []
+    stable_ranks: list[float] = []
+    top1_energies: list[float] = []
+    top5_energies: list[float] = []
+    ranks_95: list[float] = []
+    for clip in out.float():
+        residual = clip - clip.mean(dim=0, keepdim=True)
+        residual_fracs.append(float(residual.norm() / clip.norm().clamp_min(1e-12)))
+        singular = torch.linalg.svdvals(residual)
+        energy = singular.square()
+        probs = energy / energy.sum().clamp_min(1e-20)
+        effective_ranks.append(float(torch.exp(-(probs * probs.clamp_min(1e-20).log()).sum())))
+        stable_ranks.append(float(energy.sum() / energy.max().clamp_min(1e-20)))
+        top1_energies.append(float(probs[0]))
+        top5_energies.append(float(probs[:5].sum()))
+        ranks_95.append(float((probs.cumsum(0) < 0.95).sum() + 1))
     stats = {
         "token_norm": round(tok_norm, 2),
         "between_clip_cos_raw": round(cos_raw, 4),
@@ -73,6 +127,12 @@ def output_stats(name: str, out: torch.Tensor) -> dict:
         "per_clip_deviation_norm": round(dev, 3),
         "deviation_frac_of_norm": round(dev / max(tok_norm, 1e-9), 4),
         "within_clip_token_cos": round(within_tok_cos, 4),
+        "within_clip_residual_frac": round(_mean(residual_fracs), 6),
+        "within_clip_effective_rank": round(_mean(effective_ranks), 3),
+        "within_clip_stable_rank": round(_mean(stable_ranks), 3),
+        "within_clip_top1_energy": round(_mean(top1_energies), 6),
+        "within_clip_top5_energy": round(_mean(top5_energies), 6),
+        "within_clip_rank95": round(_mean(ranks_95), 2),
     }
     logger.info("[%s] %s", name, stats)
     return stats
@@ -83,7 +143,11 @@ def input_composition(conn: VLMWanConnector, rec: dict, device: str) -> dict:
     h = rec["hidden"].to(device, torch.float32).unsqueeze(0)
     r = rec["token_region"].to(device).unsqueeze(0)
     s = rec.get("stage_mask")
-    proj = torch.einsum("bltv,lvd->bltd", h, conn.proj_w) + conn.proj_b[None, :, None, :]
+    centered = h - conn.feature_mean.to(device)[None, :, None, :]
+    proj = (
+        torch.einsum("bltv,lvd->bltd", centered, conn.proj_w)
+        + conn.proj_b[None, :, None, :]
+    )
     comp = {
         "proj_content_norm": round(float(proj.norm(dim=-1).mean()), 2),
         "layer_emb_norm": round(float(conn.layer_emb.norm(dim=-1).mean()), 2),
@@ -103,15 +167,44 @@ def input_composition(conn: VLMWanConnector, rec: dict, device: str) -> dict:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--cache-root", required=True)
+    p.add_argument("--cache-root", default="")
+    p.add_argument("--cache-list", default="", help="Newline-separated absolute cache paths.")
+    p.add_argument(
+        "--metadata",
+        default="",
+        help="CSV with a vlm_feature column; avoids a slow recursive CephFS glob.",
+    )
+    p.add_argument("--vlm-base", default="", help="Base for relative metadata paths.")
     p.add_argument("--limit", type=int, default=24)
+    p.add_argument(
+        "--calib-samples",
+        type=int,
+        default=0,
+        help="Stream this many caches to fit feature_mean before random-init analysis.",
+    )
     p.add_argument("--ckpt", default="")
     p.add_argument("--num-latents", type=int, default=128)
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--out", default="")
     args = p.parse_args()
 
-    paths = sorted(glob.glob(os.path.join(args.cache_root, "**", "*.pt"), recursive=True))
+    if args.cache_list:
+        with open(args.cache_list) as f:
+            paths = [line.strip() for line in f if line.strip()]
+    elif args.metadata:
+        with open(args.metadata, newline="") as f:
+            rels = [row["vlm_feature"] for row in csv.DictReader(f)]
+        paths = [
+            rel if os.path.isabs(rel) else os.path.join(args.vlm_base, rel)
+            for rel in rels
+        ]
+    elif args.cache_root:
+        paths = sorted(glob.glob(os.path.join(args.cache_root, "**", "*.pt"), recursive=True))
+    else:
+        p.error("one of --cache-root, --cache-list, or --metadata is required")
+    paths = [path for path in paths if os.path.isfile(path)]
+    if not paths:
+        raise SystemExit("no cache files found")
     step = max(1, len(paths) // args.limit)
     picked = paths[::step][: args.limit]
     recs = [torch.load(x, map_location="cpu", weights_only=False) for x in picked]
@@ -126,6 +219,10 @@ def main() -> None:
         .to(args.device)
         .eval()
     )
+    report["feature_mean_calibration"] = fit_feature_mean_streaming(
+        conn, paths, args.calib_samples
+    )
+    logger.info("[feature mean] %s", report["feature_mean_calibration"])
 
     # --- 1/2: random init behavior ---
     out_rand = run_connector(conn, recs, args.device)
@@ -133,8 +230,11 @@ def main() -> None:
     report["random_init_input_composition"] = input_composition(conn, recs[0], args.device)
 
     # zero-context sensitivity at random init
+    # A content-null cache equals the calibration mean, because the connector
+    # subtracts feature_mean before projection.
+    null_hidden = conn.feature_mean[:, None, :].expand_as(recs[0]["hidden"]).clone()
     zrec = {
-        "hidden": torch.zeros_like(recs[0]["hidden"]),
+        "hidden": null_hidden,
         "token_region": recs[0]["token_region"],
         "stage_mask": recs[0].get("stage_mask"),
     }
@@ -156,12 +256,15 @@ def main() -> None:
         gates = sorted((k, float(v)) for k, v in sd.items() if k.endswith(".cross_attn.gate"))
         report["gates"] = {k: round(v, 6) for k, v in gates}
         gabs = [abs(v) for _, v in gates]
-        logger.info(
-            "[TRAINED] gates mean|g|=%.2e max|g|=%.2e values=%s",
-            sum(gabs) / len(gabs),
-            max(gabs),
-            [round(v, 5) for _, v in gates],
-        )
+        if gates:
+            logger.info(
+                "[TRAINED] gates mean|g|=%.2e max|g|=%.2e values=%s",
+                sum(gabs) / len(gabs),
+                max(gabs),
+                [round(v, 5) for _, v in gates],
+            )
+        else:
+            logger.info("[TRAINED] no legacy scalar gates (out_vlm branch topology)")
 
         conn_sd = {
             k[len(CONNECTOR_PREFIX) :]: v for k, v in sd.items() if k.startswith(CONNECTOR_PREFIX)
