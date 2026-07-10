@@ -18,6 +18,33 @@ YAML, commit). Keep it concise; note only config diffs from the prior run.
 - **Result:** worked / failed + root cause
 -->
 
+## 2026-07-10 — S0 plumbing + E0 kill-test: June root causes fixed
+
+- **Goal:** validate the S0 plumbing (mean-centering + zero-init `out_vlm` + k/v
+  warm-start + 0.01 LayerScale, replacing the dead scalar gate) before any long run.
+- **E0a** (overfit, 2×A100, bridge-only, plain loop → exact grads): **gradient
+  deadlock FIXED** — all connector+branch grad groups nonzero (June: exactly 0.0);
+  **86% loss drop** (0.0215→0.0030) with the DiT frozen (only the branch could fit
+  it); no NaN. (kill-gate between_cos/within_cos/dose "fails" were artifacts of a
+  4-same-generator overfit + bridge-mode; not plumbing.)
+- **E0b** (real `train_vlm_cond.py`, 2×A100, ZeRO-1, 512 diverse clips, DeepSpeed):
+  **connector collapse FIXED** — between-clip cosine **1.0→0.47→0.54** on diverse
+  clips (June stuck at 1.0000; centered −0.33→−0.11); **branch opening** — dose
+  **0→0.27→0.45→0.54** as `out_vlm` learns off zero (June frozen ~1e-3);
+  grad_norms captured under ZeRO-1 (grad-hook path works); ran 205 steps clean on
+  the real stack = integration verified.
+- **Residual:** `within_clip_token_cos ≈ 0.999` — 128 latents mean-pool (attention
+  dilution); → **S3 lever (128→64 latents)**, not blocking.
+- **Failure noted:** E0b **OOMKilled (host RAM)** at step 205 — I'd cut mem 160→110Gi
+  to ease scheduling; too low. **S1 must keep ≥160Gi** (the shared template default;
+  don't apply the lean render). Also pinned `transformers>=4.49,<5` (unpinned pip
+  pulled 5.13.0 → broke model load vs DiffSynth a205acb).
+- **Verdict:** ✅ both June root causes (dead gate, collapsed connector) resolved;
+  plumbing is live, non-collapsed, gradient-flowing, integrates on the real stack.
+  **GO to S1** (5k triage, text-dropout A/B 0%/50%, winner-rule gates).
+- **Artifacts:** commits `1cde5c3`/`8325d60`/`198ce5e`; `/outputs/analysis/e0a/`,
+  `/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-bridge-smoke/conditioning_metrics.jsonl`.
+
 ## 2026-07-08 — VLM-cond RCA: why the LoRA run regressed (deep analysis, no training)
 
 - **Goal:** root-cause the 0.5508-vs-0.5704 regression beyond the Tier-0 "gates never
