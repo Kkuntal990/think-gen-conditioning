@@ -79,6 +79,42 @@ def test_fit_feature_mean_empty_is_noop() -> None:
     assert torch.count_nonzero(conn.feature_mean) == 0
 
 
+def test_sharded_fit_matches_single_process() -> None:
+    # The distributed path (partial_feature_sum per rank -> sum the reductions ->
+    # set_feature_mean_from_sum) must recover the SAME mean as a single-process fit
+    # over the union. This is the correctness guarantee behind sharding the calib
+    # read across ranks; here we emulate the all-reduce with a plain tensor sum.
+    torch.manual_seed(0)
+    samples = [torch.randn(TINY["n_tap_layers"], t, TINY["d_vlm"]) for t in (3, 5, 4, 6, 2)]
+
+    ref = VLMWanConnector(**TINY)
+    ref.fit_feature_mean(samples)
+
+    world = 3  # uneven shards (sizes 2,2,1) incl. differing token counts per rank
+    sharded = VLMWanConnector(**TINY)
+    grand_total = torch.zeros(TINY["n_tap_layers"], TINY["d_vlm"], dtype=torch.float64)
+    grand_tokens = 0
+    for rank in range(world):
+        part, n_tok, n_cache = sharded.partial_feature_sum(samples[rank::world])
+        grand_total += part  # stands in for dist.all_reduce(SUM)
+        grand_tokens += n_tok
+    sharded.set_feature_mean_from_sum(grand_total, grand_tokens)
+
+    assert grand_tokens == sum(s.shape[1] for s in samples)
+    torch.testing.assert_close(sharded.feature_mean, ref.feature_mean)
+
+
+def test_set_feature_mean_from_sum_empty_shard_is_noop() -> None:
+    # A rank whose shard is empty contributes zeros/0 tokens; finalising with 0
+    # tokens must not divide-by-zero and must leave feature_mean untouched.
+    conn = VLMWanConnector(**TINY)
+    total, n_tok, n_cache = conn.partial_feature_sum(iter(()))
+    assert (n_tok, n_cache) == (0, 0)
+    assert total.shape == (TINY["n_tap_layers"], TINY["d_vlm"])
+    conn.set_feature_mean_from_sum(total, n_tok)
+    assert torch.count_nonzero(conn.feature_mean) == 0
+
+
 def test_token_count_independent_of_input_length() -> None:
     # Variable T (image+think length differs per clip) must still yield N tokens.
     conn = VLMWanConnector(**TINY)

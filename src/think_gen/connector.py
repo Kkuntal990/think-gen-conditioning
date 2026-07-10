@@ -143,36 +143,66 @@ class VLMWanConnector(nn.Module):
         self.out_norm = nn.LayerNorm(d_dit)
 
     @torch.no_grad()
-    def fit_feature_mean(self, hidden_samples: Iterable[torch.Tensor]) -> tuple[int, int]:
-        """Set :attr:`feature_mean` to the per-layer per-dim mean over a calibration set.
+    def partial_feature_sum(
+        self, hidden_samples: Iterable[torch.Tensor]
+    ) -> tuple[torch.Tensor, int, int]:
+        """Stream a (shard of a) calibration set into a running token-sum.
 
-        Streams the calibration set: only the running ``[L, d_vlm]`` sum and a
-        single sample are held at once, so peak RAM is one cache regardless of
-        how many are fitted. Pass a **generator** that loads one cache per step
-        (not a materialized list) to keep the whole set off the heap — 1000
-        bf16 caches would otherwise pin ~114 GiB, past a 160 GiB pod cap.
+        Streams: only the running ``[L, d_vlm]`` fp64 sum and a single sample are
+        held at once, so peak RAM is one cache regardless of how many are folded
+        in. Pass a **generator** that loads one cache per step (not a materialized
+        list) to keep the whole set off the heap — 1000 bf16 caches would
+        otherwise pin ~114 GiB, past a 160 GiB pod cap.
+
+        This is the building block for a **distributed** fit: each rank folds in
+        its own disjoint shard, the ``(total, n_tokens)`` are summed across ranks
+        with one all-reduce, then :meth:`set_feature_mean_from_sum` finalises the
+        mean on every rank. Because all ranks share the one all-reduce, none
+        stalls the others past the NCCL collective watchdog.
 
         Args:
             hidden_samples: iterable of ``[L, T, d_vlm]`` cached hidden tensors
-                (any T); the mean is over all tokens of all samples, per layer
-                per dim.
+                (any T).
 
         Returns:
-            ``(n_caches, n_tokens)`` actually consumed. ``feature_mean`` is left
-            unchanged (zeros → centering no-op) when the iterable is empty.
+            ``(total, n_tokens, n_caches)`` — ``total`` is the ``[L, d_vlm]`` fp64
+            per-layer per-dim sum over all tokens; the mean is ``total / n_tokens``.
         """
         total = torch.zeros(self.n_tap_layers, self.d_vlm, dtype=torch.float64)
-        count = 0
+        n_tokens = 0
         n_caches = 0
         for h in hidden_samples:
             total += h.to(torch.float64).sum(dim=1)  # [L,d]
-            count += h.shape[1]
+            n_tokens += h.shape[1]
             n_caches += 1
             del h  # free this cache before the generator loads the next (peak = 1)
-        if n_caches == 0:
-            return 0, 0
-        self.feature_mean.copy_((total / max(count, 1)).to(self.feature_mean.dtype))
-        return n_caches, count
+        return total, n_tokens, n_caches
+
+    def set_feature_mean_from_sum(self, total: torch.Tensor, n_tokens: int) -> None:
+        """Finalise :attr:`feature_mean` from a (possibly reduced) token-sum.
+
+        No-op when ``n_tokens <= 0`` (feature_mean left at zeros → centering
+        no-op), so an empty calibration set — or a rank whose shard was empty
+        before the all-reduce — stays safe.
+        """
+        if n_tokens <= 0:
+            return
+        self.feature_mean.copy_((total / n_tokens).to(self.feature_mean.dtype))
+
+    def fit_feature_mean(self, hidden_samples: Iterable[torch.Tensor]) -> tuple[int, int]:
+        """Single-process fit: stream the whole calibration set and finalise.
+
+        Convenience wrapper over :meth:`partial_feature_sum` +
+        :meth:`set_feature_mean_from_sum` for the overfit harness and tests. For
+        the multi-rank trainer, shard across ranks and all-reduce instead.
+
+        Returns:
+            ``(n_caches, n_tokens)`` consumed. ``feature_mean`` is left unchanged
+            (zeros → centering no-op) when the iterable is empty.
+        """
+        total, n_tokens, n_caches = self.partial_feature_sum(hidden_samples)
+        self.set_feature_mean_from_sum(total, n_tokens)
+        return n_caches, n_tokens
 
     def forward(
         self,

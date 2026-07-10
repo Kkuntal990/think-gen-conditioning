@@ -193,18 +193,17 @@ def main() -> None:
         default=1000,
         help="Caches sampled to fit the connector's per-dim centering mean "
         "(kills the Qwen massive-activation constant). 0 disables centering. "
-        "Streamed one-at-a-time, so this does not scale peak RAM (only read time).",
+        "Sharded across ranks and streamed one-at-a-time, so this scales neither "
+        "peak RAM (one cache) nor, much, wall time (read is split num_processes ways).",
     )
     parser.add_argument(
         "--dist_timeout",
         type=int,
         default=7200,
-        help="Process-group init/collective timeout in seconds. Must exceed the "
-        "rank-0-only feature_mean fit (up to --vlm_calib_samples cache reads, "
-        "~114GB off cephfs at bf16) while other ranks wait at the DeepSpeed-init "
-        "collective — the fit now streams so RAM is bounded, but the read *time* "
-        "is unchanged, and the default ~10min NCCL timeout is too short under "
-        "cephfs contention (td0 crashed with a store Socket Timeout at that barrier).",
+        help="Default process-group init/collective timeout in seconds. Must exceed "
+        "the DeepSpeed-init rendezvous under cephfs contention (ctrbt died there on "
+        "the ~10min default) and the feature_mean all-reduce skew when ranks finish "
+        "their calib shards at different times on uneven nodes.",
     )
     parser.add_argument(
         "--text_dropout",
@@ -221,10 +220,10 @@ def main() -> None:
     vlm_base = args.vlm_cache_base or args.dataset_base_path
 
     # --- Accelerator (DiffSynth train.py + a longer PG timeout) ---
-    # The rank-0-only feature_mean fit below streams up to --vlm_calib_samples caches
-    # (~114GB off cephfs at bf16, one at a time so RAM stays bounded) while ranks
-    # 1..N wait at the DeepSpeed-init collective; the read time is still long, and the
-    # default ~10min NCCL timeout is too short under cephfs contention, so raise it.
+    # Two collectives can run long: the DeepSpeed-init rendezvous (ctrbt died here on
+    # the default ~10min store timeout under cephfs contention) and the feature_mean
+    # all-reduce below (ranks finish their calib shards at different times on uneven
+    # nodes). Both run on the default PG, so raise its timeout to absorb them.
     accelerator = accelerate.Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
         kwargs_handlers=[
@@ -316,11 +315,19 @@ def main() -> None:
         d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=pipe.dit.dim, num_latents=args.vlm_num_latents
     ).to(dev, dt)
 
-    # Fit the per-dim calibration mean (centering) over a sample of caches, on the
-    # main rank, BEFORE training. Saved in the checkpoint (registered buffer) so
-    # train/eval centering stay consistent. Broadcast to all ranks via the buffer
-    # being part of the module state that DeepSpeed replicates at init.
-    if args.metrics_every >= 0 and accelerator.is_main_process and args.vlm_calib_samples > 0:
+    # Fit the per-dim calibration mean (centering) over a sample of caches BEFORE
+    # training. Saved in the checkpoint (registered buffer) so train/eval centering
+    # stay consistent.
+    #
+    # ALL ranks fit cooperatively: each streams a disjoint shard of the calib set
+    # and we all-reduce the partial (sum, token-count). This is the fix for the
+    # PG-1 NCCL watchdog crash — a rank-0-only fit takes ~40 min while ranks 1..N
+    # race ahead and block on the next collective, tripping the default 10-min
+    # watchdog. Here every rank stays in the SAME all-reduce (on the default PG,
+    # which carries the raised --dist_timeout), so none stalls the others; sharding
+    # also makes the read ~num_processes faster. Streamed one cache at a time, so
+    # peak RAM is a single cache (~117 MiB), not the whole shard.
+    if args.metrics_every >= 0 and args.vlm_calib_samples > 0:
         import csv as _csv
 
         rels = []
@@ -329,21 +336,38 @@ def main() -> None:
                 rels.append(row["vlm_feature"])
                 if len(rels) >= args.vlm_calib_samples:
                     break
-        def _stream_caches():
-            # Load one cache at a time so peak RAM is a single cache (~117 MiB
-            # bf16), not len(rels) at once (~114 GiB for 1000 — past the 160 GiB
-            # pod cap). fit_feature_mean folds each into the running sum + frees it.
-            for r in rels:
+        # Strided shard so each rank gets an even spread across the (ordered) set.
+        shard = rels[accelerator.process_index :: accelerator.num_processes]
+
+        def _stream_shard():
+            for r in shard:
                 yield torch.load(
                     os.path.join(vlm_base, r), map_location="cpu", weights_only=False
                 )["hidden"]
 
-        n_caches, _ = connector.fit_feature_mean(_stream_caches())
-        logger.info(
-            "fitted feature_mean over %d caches: |mean| per layer = %s",
-            n_caches,
-            [round(float(connector.feature_mean[i].abs().mean()), 3) for i in range(n_tap)],
-        )
+        total, n_tokens, n_caches = connector.partial_feature_sum(_stream_shard())
+        if accelerator.num_processes > 1:
+            import torch.distributed as dist
+
+            # Pack [sum.flatten(), n_tokens] into one fp64 tensor for a single
+            # all-reduce on the default PG (raised timeout absorbs node skew).
+            packed = torch.cat(
+                [total.reshape(-1), total.new_tensor([float(n_tokens)])]
+            ).to(accelerator.device)
+            dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+            total = packed[:-1].reshape(total.shape).cpu()
+            n_tokens = int(packed[-1].item())
+        connector.set_feature_mean_from_sum(total, n_tokens)
+        if accelerator.is_main_process:
+            logger.info(
+                "fitted feature_mean over %d caches (%d ranks x ~%d, %d tokens): "
+                "|mean| per layer = %s",
+                len(rels),
+                accelerator.num_processes,
+                len(shard),
+                n_tokens,
+                [round(float(connector.feature_mean[i].abs().mean()), 3) for i in range(n_tap)],
+            )
     inject = (
         [int(x) for x in args.vlm_inject_layers.split(",")]
         if args.vlm_inject_layers
