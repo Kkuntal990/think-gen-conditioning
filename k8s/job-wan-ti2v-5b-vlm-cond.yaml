@@ -127,6 +127,7 @@ spec:
             --vlm_num_latents ${VLM_NUM_LATENTS} \
             --metrics_every ${METRICS_EVERY:-100} \
             --metrics_util_every ${METRICS_UTIL_EVERY:-500} \
+            --text_dropout ${TEXT_DROPOUT:-0} \
             --find_unused_parameters \
             --enable_wandb_log --wandb_project "${WANDB_PROJECT}" \
             --output_path "${OUTPUT_PATH}" 2>&1 | tee -a "${OUTPUT_PATH}/training.log"
@@ -182,6 +183,8 @@ spec:
           value: "@@METRICS_EVERY@@"
         - name: METRICS_UTIL_EVERY
           value: "@@METRICS_UTIL_EVERY@@"
+        - name: TEXT_DROPOUT
+          value: "@@TEXT_DROPOUT@@"
         - name: OUTPUT_PATH
           value: "@@OUTPUT_PATH@@"
         - name: HF_TOKEN

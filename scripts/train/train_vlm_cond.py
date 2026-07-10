@@ -64,10 +64,37 @@ import csv
 import functools
 import logging
 import os
+import random
 import sys
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
+
+
+class _TextDropoutDataset:
+    """Wrap a dataset so each item's ``prompt`` is emptied with probability ``p``.
+
+    ControlNet-style text dropout (the S1 sweep axis): on a dropped sample the umT5
+    prompt becomes ``""`` (the empty/negative embedding, same as CFG uncond), so the
+    ONLY route to the semantics is the VLM branch — the pressure that stops the
+    redundant branch from being muted. Emptying the string (not deleting the key)
+    keeps DiffSynth's ``parse_extra_inputs`` happy. Module-level + picklable for the
+    clean-resume spawn DataLoader workers; each worker's RNG diverges naturally.
+    """
+
+    def __init__(self, base: object, p: float) -> None:
+        self.base = base
+        self.p = p
+
+    def __len__(self) -> int:
+        return len(self.base)
+
+    def __getitem__(self, i: int):
+        d = self.base[i]
+        if self.p > 0 and isinstance(d, dict) and "prompt" in d and random.random() < self.p:
+            d = dict(d)
+            d["prompt"] = ""
+        return d
 
 
 def _read_first_vlm_feature(metadata_path: str) -> str:
@@ -166,6 +193,14 @@ def main() -> None:
         help="Caches sampled to fit the connector's per-dim centering mean "
         "(kills the Qwen massive-activation constant). 0 disables centering.",
     )
+    parser.add_argument(
+        "--text_dropout",
+        type=float,
+        default=0.0,
+        help="Prob. of emptying the umT5 prompt per sample (ControlNet-style; the S1 "
+        "sweep axis). 0 = arm A (plumbing only); 0.5 = arm B (force the plan to carry "
+        "semantics when text is dropped).",
+    )
     args = parser.parse_args()
     if args.task not in ("sft", "sft:train"):
         raise SystemExit(f"VLM-cond wrapper supports task=sft, got {args.task!r}")
@@ -208,6 +243,9 @@ def main() -> None:
             "vlm_feature": functools.partial(_load_vlm_feature, vlm_base=vlm_base)
         },
     )
+    if args.text_dropout > 0:  # S1 arm B: force the plan to carry semantics
+        dataset = _TextDropoutDataset(dataset, args.text_dropout)
+        logger.info("text dropout enabled: p=%.2f (prompt -> '' per sample)", args.text_dropout)
 
     # --- Model: identical WanTrainingModule construction ---
     model = ds_train.WanTrainingModule(
