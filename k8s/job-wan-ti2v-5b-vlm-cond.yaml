@@ -146,6 +146,7 @@ spec:
             --vlm_num_latents ${VLM_NUM_LATENTS} \
             --metrics_every ${METRICS_EVERY:-100} \
             --metrics_util_every ${METRICS_UTIL_EVERY:-500} \
+            --text_rescue_every ${TEXT_RESCUE_EVERY:-${METRICS_EVERY:-100}} \
             --text_dropout ${TEXT_DROPOUT:-0} \
             --find_unused_parameters \
             --enable_wandb_log --wandb_project "${WANDB_PROJECT}" \

@@ -298,16 +298,25 @@ def patch_wan_pipeline(
 
     def model_fn(*args: Any, **kwargs: Any) -> Any:
         feat = kwargs.pop(feature_key, None)
-        has_feat = _stash(feat)
-        if monitor is not None:
+        # Null the plan for the probe's null-plan forward WITHOUT dropping the key
+        # upstream (parse_extra_inputs indexes data[feature_key]); the branch then
+        # bypasses to baseline exactly as the utilization counterfactual does.
+        if monitor is not None and monitor._null_plan:
+            feat = None
+        has_feat = _stash(feat)  # plan mechanics run always (needed by the probe too)
+        # When the monitor is suspended (text-rescue probe) treat it as absent:
+        # the branch still applies/bypasses the plan, but NO metric is recorded,
+        # NO utilization forward runs, and the step counter does NOT advance.
+        active = monitor is not None and not monitor._suspended
+        if active:
             t = _extract_timestep(kwargs)  # stash diffusion t for per-timestep dose bins
             for br in conditioner.branches:
                 br.timestep = t
             monitor._in_forward = True  # branch records only during THIS forward
         out = orig_model_fn(*args, **kwargs)
-        if monitor is not None:
+        if active:
             monitor._in_forward = False  # exclude the grad-ckpt recompute + null forward
-        if monitor is not None and monitor.util_due and has_feat and torch.is_tensor(out):
+        if active and monitor.util_due and has_feat and torch.is_tensor(out):
             # Utilization counterfactual: same inputs, features nulled. One extra
             # no-grad forward; then RE-STASH the real features so the gradient-
             # checkpointing recompute in backward sees the same tokens as forward.
@@ -317,7 +326,7 @@ def patch_wan_pipeline(
             _stash(feat)
             ref = out.detach()
             monitor.record_utilization(float((ref - out_null).norm() / ref.norm().clamp_min(1e-9)))
-        if monitor is not None:
+        if active:
             monitor.tick()
         return out
 

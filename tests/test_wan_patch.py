@@ -201,6 +201,54 @@ def test_model_fn_threads_stage_mask() -> None:
     assert not torch.allclose(tok_v1, tok_v2)  # stage cue changed the conditioning tokens
 
 
+def test_model_fn_suspended_skips_monitor_side_effects(tmp_path) -> None:
+    # While the text-rescue probe runs, monitor._suspended must make model_fn a
+    # no-op for the monitor: the forward still runs (branch applies the plan), but
+    # the step counter does NOT advance and nothing is recorded — so the probe's
+    # extra forwards can't corrupt the surrounding training step's metrics.
+    from think_gen.instrumentation import ConditioningMonitor
+
+    pipe = _PipeStub(DIM, num_blocks=3, num_heads=HEADS)
+    mon = ConditioningMonitor(str(tmp_path), every=1, util_every=1)
+    patch_wan_pipeline(pipe, _connector(), inject_layers=[0, 1], monitor=mon)
+    feat = {"hidden": torch.randn(3, 8, 16), "token_region": torch.randint(0, 4, (8,))}
+    kw = dict(dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM))
+
+    pipe.model_fn(vlm_feature=dict(feat), **kw)  # normal step advances the counter
+    assert mon.step_count == 1
+
+    mon._suspended = True
+    out = pipe.model_fn(vlm_feature=dict(feat), **kw)  # suspended: no tick
+    assert mon.step_count == 1  # step did NOT advance
+    assert out.shape == (1, 6, DIM)  # forward still produced output
+    assert mon._in_forward is False  # never armed during suspension
+
+    mon._suspended = False
+    pipe.model_fn(vlm_feature=dict(feat), **kw)  # resumes advancing
+    assert mon.step_count == 2
+
+
+def test_null_plan_flag_bypasses_plan_without_dropping_key(tmp_path) -> None:
+    # The probe nulls the plan via monitor._null_plan (NOT by popping the feature
+    # key, which parse_extra_inputs needs). With the flag set, a forward WITH the
+    # feature present must equal a forward with NO feature at all.
+    from think_gen.instrumentation import ConditioningMonitor
+
+    pipe = _PipeStub(DIM, num_blocks=3, num_heads=HEADS)
+    mon = ConditioningMonitor(str(tmp_path), every=1, util_every=10_000)
+    patch_wan_pipeline(pipe, _connector(), inject_layers=[0, 1], monitor=mon)
+    feat = {"hidden": torch.randn(3, 8, 16), "token_region": torch.randint(0, 4, (8,))}
+    x, context = torch.randn(1, 6, DIM), torch.randn(1, 5, DIM)
+
+    mon._suspended = True  # probe context (no tick/record)
+    with torch.no_grad():
+        mon._null_plan = True
+        out_nulled = pipe.model_fn(dit=pipe.dit, x=x, context=context, vlm_feature=dict(feat))
+        mon._null_plan = False
+        out_nofeat = pipe.model_fn(dit=pipe.dit, x=x, context=context)  # no plan at all
+    assert torch.allclose(out_nulled, out_nofeat, atol=1e-6)
+
+
 def test_width_mismatch_raises() -> None:
     pipe = _PipeStub(DIM, num_blocks=2, num_heads=HEADS)
     bad = VLMWanConnector(d_vlm=16, n_tap_layers=3, d_dit=DIM + 4, num_heads=HEADS)

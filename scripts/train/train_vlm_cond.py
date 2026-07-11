@@ -111,6 +111,36 @@ class _TextDropoutDataset:
         return getattr(base, name)
 
 
+def _run_text_rescue_probe(net, probe: dict, monitor, seed: int = 20260710) -> tuple:
+    """Two seeded no-grad forwards of a fixed sample with the text dropped.
+
+    Returns ``(loss_null_text_plan, loss_null_text_null_plan)``. Both forwards drop
+    the text (``prompt=""``) and use the SAME noise + timestep (``FlowMatchSFTLoss``
+    draws both from torch's global RNG, so re-seeding before each call aligns them),
+    leaving the plan the ONLY difference — the decisive semantic test. The plan is
+    nulled via ``monitor._null_plan`` (model_fn stashes None) rather than by popping
+    the feature key, because DiffSynth's parse_extra_inputs indexes the data dict.
+    ``net`` must be the UNWRAPPED module (not the DeepSpeed engine) so the extra
+    forwards raise no engine-level collectives; ZeRO-2 keeps params replicated, so a
+    main-rank-only forward is safe (same as the utilization counterfactual). The
+    caller suspends the monitor (no dose/util/tick) and saves/restores RNG state.
+    """
+    import torch
+
+    d = dict(probe)
+    d["prompt"] = ""  # null text for both forwards
+    try:
+        monitor._null_plan = False  # plan present
+        torch.manual_seed(seed)
+        loss_plan = float(net(d))
+        monitor._null_plan = True  # plan nulled (key kept for parse_extra_inputs)
+        torch.manual_seed(seed)
+        loss_null = float(net(dict(d)))
+    finally:
+        monitor._null_plan = False
+    return loss_plan, loss_null
+
+
 def _read_first_vlm_feature(metadata_path: str) -> str:
     """Return the ``vlm_feature`` value of the first metadata row (to infer dims)."""
     with open(metadata_path, newline="") as f:
@@ -225,6 +255,17 @@ def main() -> None:
         help="Prob. of emptying the umT5 prompt per sample (ControlNet-style; the S1 "
         "sweep axis). 0 = arm A (plumbing only); 0.5 = arm B (force the plan to carry "
         "semantics when text is dropped).",
+    )
+    parser.add_argument(
+        "--text_rescue_every",
+        type=int,
+        default=0,
+        help="Cadence (steps) of the DECISIVE text-rescue probe on the main rank: a "
+        "fixed sample forwarded twice under no_grad with the text dropped — once with "
+        "the plan, once with the plan nulled — same seeded noise/timestep. Records "
+        "text_rescue = loss(null_text, plan) - loss(null_text, null_plan); NEGATIVE "
+        "means the plan carries usable semantics. 0 disables. Rounded UP to a multiple "
+        "of --metrics_every so every flushed record carries a fresh value.",
     )
     args = parser.parse_args()
     if args.task not in ("sft", "sft:train"):
@@ -470,6 +511,45 @@ def main() -> None:
         enable_wandb_log=args.enable_wandb_log,
         wandb_project=args.wandb_project,
     )
+    # Decisive text-rescue probe (main rank): wrap the logger's per-step hook so
+    # every `tr_every` steps a FIXED sample is forwarded twice with the text
+    # dropped — plan vs null-plan — logging text_rescue. tr_every is rounded up to
+    # a multiple of metrics_every so a probe always lands on a flush step (its
+    # value then appears in the next flushed record). Monitor suspended (no dose/
+    # util/tick) and RNG saved+restored so the training noise stream is untouched;
+    # runs on the unwrapped module (no DeepSpeed collectives) and never crashes
+    # training. metrics_every>0 here (monitor is not None), so no div-by-zero.
+    if monitor is not None and args.text_rescue_every > 0:
+        tr_every = args.metrics_every * max(1, -(-args.text_rescue_every // args.metrics_every))
+        probe_batch = dataset[0] if accelerator.is_main_process else None
+        _orig_on_step_end = model_logger.on_step_end
+
+        def _on_step_end(acc, mdl, save_steps=None, **kwargs):
+            _orig_on_step_end(acc, mdl, save_steps=save_steps, **kwargs)
+            if not (acc.is_main_process and model_logger.num_steps % tr_every == 0):
+                return
+            cpu_rng = torch.get_rng_state()
+            cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+            monitor._suspended = True
+            try:
+                lp, ln = _run_text_rescue_probe(acc.unwrap_model(mdl), probe_batch, monitor)
+                monitor.record_text_rescue(lp, ln)
+            except Exception as exc:  # aux probe must NEVER crash training
+                logger.warning(
+                    "text-rescue probe failed @ step %d: %r", model_logger.num_steps, exc
+                )
+            finally:
+                monitor._suspended = False
+                torch.set_rng_state(cpu_rng)
+                if cuda_rng is not None:
+                    torch.cuda.set_rng_state_all(cuda_rng)
+
+        model_logger.on_step_end = _on_step_end
+        if accelerator.is_main_process:
+            logger.info(
+                "text-rescue probe: every %d steps (fixed sample, null-text +/- plan)", tr_every
+            )
+
     ds_train.launch_training_task(accelerator, dataset, model, model_logger, args=args)
 
 

@@ -115,6 +115,16 @@ class ConditioningMonitor:
         # the branch records ONE sample per step and the gradient-checkpoint
         # recompute + the null-plan counterfactual forward are excluded.
         self._in_forward = False
+        # True while the text-rescue probe runs its own forwards: the patched
+        # model_fn then skips ALL monitor side effects (no dose, no utilization
+        # counterfactual, no tick), so the probe cannot advance the step counter
+        # or pollute the metrics of the surrounding training step.
+        self._suspended = False
+        # True to force the plan off for the probe's null-plan forward: model_fn
+        # stashes None instead of the cached features, WITHOUT removing the key
+        # from the data dict (DiffSynth's parse_extra_inputs indexes data[
+        # "vlm_feature"] and would KeyError if it were popped).
+        self._null_plan = False
 
     # ------------------------------------------------------------- cadence --
     @property

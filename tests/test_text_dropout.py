@@ -68,3 +68,30 @@ def test_picklable_for_spawn_workers() -> None:
     assert rt.p == 0.5
     assert rt.load_from_cache is False  # __getattr__ still resolves after unpickle
     assert len(rt) == 5
+
+
+class _FakeMon:
+    _null_plan = False
+    _suspended = False
+
+
+def test_text_rescue_probe_drops_text_toggles_plan_and_seeds() -> None:
+    import torch
+
+    mon = _FakeMon()
+    calls, plan_flags = [], []
+
+    def fake_net(data):
+        plan_flags.append(mon._null_plan)  # plan on (False) vs nulled (True) at call time
+        calls.append(dict(data))
+        return torch.randn(1)  # RNG-dependent -> equal only if both calls seeded alike
+
+    probe = {"prompt": "a real caption", "vlm_feature": {"hidden": 1}, "video": ["frame"]}
+    lp, ln = _mod._run_text_rescue_probe(fake_net, probe, mon, seed=42)
+
+    assert calls[0]["prompt"] == "" and calls[1]["prompt"] == ""  # text dropped both
+    assert plan_flags == [False, True]  # plan present, then nulled via the flag
+    assert "vlm_feature" in calls[0] and "vlm_feature" in calls[1]  # key NEVER popped
+    assert lp == ln  # same seed -> identical noise/timestep -> isolates the plan
+    assert mon._null_plan is False  # reset even though we set it
+    assert probe["prompt"] == "a real caption"  # caller's dict untouched
