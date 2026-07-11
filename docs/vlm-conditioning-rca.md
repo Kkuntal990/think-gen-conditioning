@@ -394,3 +394,99 @@ exists): new tap sets, bidirectional refiner, TRD aux loss, replace-text variant
 
 The prefill-only checkpoint stays parked (old dead architecture; ThinkJEPA
 ablation: single-stream guidance can score below no guidance).
+
+---
+
+## S1 Triage Results + `text_rescue` mechanism (2026-07-10/11)
+
+The S1 A/B (text-dropout sweep) ran. Below is what the instrumented probes
+showed, the decisive `text_rescue` finding, and the conclusion. **Headline: the
+connector produces a genuinely useful plan at init, and the optimizer discards
+it within ~500 steps — a "keep the good plan alive" problem, not a bad-plan
+problem.**
+
+### Setup as run
+
+LoRA r32, 4×A100, Wan2.2-TI2V-5B, 209f/384², N=128, ZeRO-2, lr 1e-4, 1 epoch
+(24,976 steps/epoch), metrics + `text_rescue` every 100 steps, `save_steps`
+4000. Only axis: **text_dropout** — arm A (td0) = 0, arm B (td50) = 0.5.
+
+### Infra fixes required to run it (each a distinct crash)
+
+1. **RAM cliff** — the rank-0 calibration mean-fit materialized 1000 caches
+   (~114 GB) in RAM, past the pod cap. → **streaming fit** (fold one cache at a
+   time).
+2. **PG-1 NCCL watchdog hang** — the rank-0-only fit (~40 min) stalled ranks
+   1..N at the next collective past the default 10-min watchdog → SIGABRT. NOT
+   the init-store timeout (that was a separate earlier fix). → **shard the calib
+   across ranks + one all-reduce** (lockstep; also ~world_size faster). `--dist_
+   timeout` still needed for init + all-reduce skew.
+3. **Arm B training-start crash** — `_TextDropoutDataset` didn't expose
+   `load_from_cache` (a bool DiffSynth's runner reads). Latent until arm B first
+   cleared the fit. → `__getattr__` delegation (never pop the feature key —
+   `parse_extra_inputs` indexes `data["vlm_feature"]`).
+4. **Throughput** — dataloader-bound (ffmpeg decode of 209f/384² clips): 12 CPU
+   → ~40% GPU util, 6.4 s/it (32 workers thrash on 12 cores). → 24 CPU → ~78%
+   util, **1.75 s/it (~3.7×)**; only ~6 cores actually used. Memory over-
+   provisioning (160 Gi from the pre-streaming fit) is now stale. VAE-latent
+   caching (reuse the VLM cache; keep text live) is the throughput endgame.
+
+### `text_rescue` — the decisive metric (was defined but never wired)
+
+`text_rescue = loss(null_text, plan) − loss(null_text, null_plan)`; **negative =
+the plan reduces loss when the text is dropped = it carries usable semantics.**
+It logged `None` because nothing called it. Implemented as a **main-rank seeded
+fixed-probe** on `ModelLogger.on_step_end`: every 100 steps, forward ONE fixed
+sample twice with `prompt=""` — plan vs plan-nulled — under the SAME seeded
+noise/timestep (`FlowMatchSFTLoss` draws both from torch's global RNG), so the
+plan is the only difference. Safety (this is the class of change that caused the
+watchdog hang): runs on `unwrap_model` (no DeepSpeed engine collectives; ZeRO-2
+replicates params so a main-rank forward is safe, like the util counterfactual);
+`_suspended` flag → no tick/dose/util pollution; `_null_plan` flag nulls the plan
+without popping the key; RNG saved/restored so training noise is untouched;
+wrapped in try/except so an aux-probe failure never crashes training.
+
+### Results
+
+**Arm A (td0, text_dropout=0)** — the clean, decisive run:
+
+| metric | step 100 | ~step 5000 |
+|---|---|---|
+| **text_rescue** | **−0.0016** (plan cuts null-text loss ~29%) | **≈ 0** (noise ±1e-4) |
+| branch_scale_max | 0.0100 (init) | 0.0056 (nearing 5e-3 dead-line) |
+| between_clip_cos | ~0.98 | 0.983 (>0.98 → collapsing) |
+| dose_ratio_mean | ~0.27 | 0.115 (fading) |
+| utilization | — | 0.017 (output changes, but that's necessary-not-sufficient) |
+
+`check_gates --profile triage`: **NO-GO** (connector_between_clip_cos fails;
+`text_rescue<0` "passes" only on a noise-level negative — treat as ≈0). The
+trajectory: text_rescue starts clearly negative and **decays to ~0 by step
+~500**, tracking branch_scale's decline.
+
+**Arm B (td50, text_dropout=0.5)** — ran to ~7k BEFORE `text_rescue` was wired,
+so we have muting curves but not the decisive metric: branch_scale 0.01→0.0046,
+utilization 0.031→0.008 (**muting persisted despite dropout**), dose settled
+~0.20, grads flowing (grad-starvation from the June RCA is fixed). Stopped to
+free resources + wire `text_rescue`; **not yet re-run with the probe.**
+
+### Conclusion
+
+- **Not a bad-plan problem.** text_rescue −0.0016 at step 100 proves the
+  connector encodes real, loss-reducing semantics at init.
+- **It's a keep-it-alive problem.** With the text always present during training
+  the plan is redundant for the loss, so the optimizer suppresses the branch:
+  scale mutes, connector collapses to a generic (non-clip-specific) output, dose
+  fades, text_rescue → 0 within ~500 steps.
+- **Plumbing + gated branch + LoRA alone does NOT sustain conditioning** (arm A
+  confirmed; consistent with arm B's muting).
+
+### Open + next
+
+The one un-concluded question: does **arm B (text_dropout=0.5)** *keep*
+text_rescue negative (dropout forces the plan to matter) or decay like arm A?
+Arm B's earlier branch_scale muting is discouraging, but that was **without
+text_rescue**, so the semantic verdict is unmeasured — needs arm B re-deployed
+with the probe. If dropout alone is insufficient, the mechanism points the fix at
+**preventing suppression of a useful signal**, not improving the plan: stronger/
+scheduled text-dropout, a non-decaying or floored gate, or a plan-reconstruction
+auxiliary loss that rewards the connector for staying informative.
