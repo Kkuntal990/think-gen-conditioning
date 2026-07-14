@@ -36,6 +36,9 @@ htmlcov/
 # Project guidance — kept local, not committed
 CLAUDE.md
 
+# Internal research docs — kept local, not committed
+docs/
+
 # Logs & outputs
 *.log
 wandb/

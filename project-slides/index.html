@@ -1,0 +1,937 @@
+<title>ThinkGen — Video Reasoning via Generation</title>
+<style>
+  :root {
+    /* neutrals — cool slate bias toward the accent */
+    --bg:        #f6f7f9;
+    --stage:     #eceef2;
+    --card:      #ffffff;
+    --ink:       #0e1420;
+    --body:      #4b5563;
+    --muted:     #8b93a1;
+    --line:      #e5e7eb;
+    --line-soft: #eef0f3;
+    --fill:      #fafbfc;
+    /* accent — the project's own blue */
+    --accent:    #0044cc;
+    --accent-2:  #2e63e6;
+    --tint:      #eef2ff;
+    --tint-2:    #e0e7ff;
+    /* semantic — kept distinct from accent */
+    --pos:       #0e9f6e;
+    --neg:       #dc2626;
+    --pos-bg:    #e7f6ef;
+    --neg-bg:    #fbeaea;
+    /* type */
+    --sans: "Inter", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Menlo", "Consolas", monospace;
+    --shadow: 0 1px 2px rgba(14,20,32,.04), 0 12px 40px -12px rgba(14,20,32,.18);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg:#070a10; --stage:#0a0e16; --card:#0f141d; --ink:#eef1f6; --body:#aab3c2;
+      --muted:#6b7484; --line:#232a36; --line-soft:#1a202b; --fill:#131924;
+      --accent:#6f97ff; --accent-2:#8fb0ff; --tint:#141c30; --tint-2:#1a2440;
+      --pos:#34d399; --neg:#f87171; --pos-bg:#0f2620; --neg-bg:#2a1517;
+      --shadow: 0 1px 2px rgba(0,0,0,.4), 0 16px 50px -12px rgba(0,0,0,.7);
+    }
+  }
+  :root[data-theme="light"] {
+    --bg:#f6f7f9; --stage:#eceef2; --card:#ffffff; --ink:#0e1420; --body:#4b5563; --muted:#8b93a1;
+    --line:#e5e7eb; --line-soft:#eef0f3; --fill:#fafbfc; --accent:#0044cc; --accent-2:#2e63e6;
+    --tint:#eef2ff; --tint-2:#e0e7ff; --pos:#0e9f6e; --neg:#dc2626; --pos-bg:#e7f6ef; --neg-bg:#fbeaea;
+    --shadow: 0 1px 2px rgba(14,20,32,.04), 0 12px 40px -12px rgba(14,20,32,.18);
+  }
+  :root[data-theme="dark"] {
+    --bg:#070a10; --stage:#0a0e16; --card:#0f141d; --ink:#eef1f6; --body:#aab3c2; --muted:#6b7484;
+    --line:#232a36; --line-soft:#1a202b; --fill:#131924; --accent:#6f97ff; --accent-2:#8fb0ff;
+    --tint:#141c30; --tint-2:#1a2440; --pos:#34d399; --neg:#f87171; --pos-bg:#0f2620; --neg-bg:#2a1517;
+    --shadow: 0 1px 2px rgba(0,0,0,.4), 0 16px 50px -12px rgba(0,0,0,.7);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+  body {
+    margin:0; background:var(--bg); color:var(--body);
+    font-family:var(--sans); line-height:1.5;
+    -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility;
+  }
+
+  /* ---------- deck scaffolding ---------- */
+  .deck { scroll-snap-type: y mandatory; }
+  .slide {
+    scroll-snap-align: start; scroll-snap-stop: always;
+    min-height: 100vh; display:flex; align-items:center; justify-content:center;
+    padding: 3.2vh 24px; background:var(--stage);
+  }
+  .card {
+    width: min(1180px, 96vw);
+    aspect-ratio: 16 / 9;
+    background:var(--card); border:1px solid var(--line); border-radius:16px;
+    box-shadow:var(--shadow);
+    padding: clamp(20px, 3.4vmin, 46px);
+    display:flex; flex-direction:column; position:relative; overflow:hidden;
+    container-type: inline-size;
+  }
+  /* let genuinely dense slides scroll internally rather than clip */
+  .card.dense { aspect-ratio:auto; min-height: min(94vh, 780px); }
+
+  /* slide chrome */
+  .kicker {
+    font-family:var(--mono); font-size:11.5px; letter-spacing:.16em; text-transform:uppercase;
+    color:var(--accent); font-weight:600; display:flex; align-items:center; gap:10px; margin-bottom:6px;
+  }
+  .kicker::before { content:""; width:22px; height:2px; background:var(--accent); border-radius:2px; }
+  .s-title {
+    font-size: clamp(19px, 3.05cqw, 33px); line-height:1.12; color:var(--ink);
+    font-weight:760; letter-spacing:-.02em; margin:0 0 2px; text-wrap:balance;
+  }
+  .s-title .accent { color:var(--accent); }
+  .lede { color:var(--body); font-size: clamp(12px, 1.28cqw, 15px); max-width:74ch; margin:8px 0 0; }
+  .lede b, .lede strong { color:var(--ink); font-weight:650; }
+  .body-wrap { flex:1; min-height:0; display:flex; flex-direction:column; gap: clamp(10px,1.6cqw,18px); margin-top: clamp(12px,2cqw,20px); }
+  .s-foot {
+    margin-top:auto; padding-top:12px; border-top:1px solid var(--line-soft);
+    display:flex; align-items:center; justify-content:space-between; gap:12px;
+    font-size:11px; color:var(--muted); font-family:var(--mono); letter-spacing:.02em;
+  }
+  .s-foot .proj { color:var(--body); }
+  .s-foot .pg { font-variant-numeric:tabular-nums; }
+
+  /* ---------- shared bits ---------- */
+  .cols { display:grid; gap: clamp(12px,1.8cqw,20px); }
+  .c2 { grid-template-columns:1fr 1fr; }
+  .c3 { grid-template-columns:repeat(3,1fr); }
+  .c2-3 { grid-template-columns: 1.1fr .9fr; }
+
+  .panel {
+    background:var(--fill); border:1px solid var(--line); border-radius:12px;
+    padding: clamp(12px,1.7cqw,18px); display:flex; flex-direction:column; gap:8px; min-height:0;
+  }
+  .panel.flat { background:transparent; }
+  .p-head { display:flex; align-items:baseline; gap:8px; }
+  .p-eyebrow { font-family:var(--mono); font-size:10.5px; letter-spacing:.12em; text-transform:uppercase; color:var(--muted); font-weight:600; }
+  .p-title { color:var(--ink); font-weight:680; font-size: clamp(13px,1.4cqw,16.5px); letter-spacing:-.01em; }
+  .p-sub { color:var(--accent); font-weight:600; font-size: clamp(11.5px,1.15cqw,13.5px); }
+
+  ul.ticks { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:7px; }
+  ul.ticks li { position:relative; padding-left:20px; font-size: clamp(11.5px,1.18cqw,14px); color:var(--body); }
+  ul.ticks li::before {
+    content:""; position:absolute; left:2px; top:.55em; width:7px; height:7px; border-radius:2px;
+    background:var(--accent); opacity:.85;
+  }
+  ul.ticks li b { color:var(--ink); font-weight:640; }
+  .mono { font-family:var(--mono); font-size:.92em; }
+  code, .kbd {
+    font-family:var(--mono); font-size:.86em; background:var(--tint); color:var(--accent);
+    padding:1px 6px; border-radius:5px; border:1px solid color-mix(in srgb, var(--accent) 16%, transparent);
+    white-space:nowrap;
+  }
+
+  /* metric tiles */
+  .metrics { display:grid; gap: clamp(10px,1.5cqw,16px); }
+  .metric {
+    background:var(--card); border:1px solid var(--line); border-radius:12px;
+    padding: clamp(12px,1.7cqw,18px); display:flex; flex-direction:column; gap:3px; position:relative; overflow:hidden;
+  }
+  .metric::before { content:""; position:absolute; left:0; top:0; bottom:0; width:3px; background:var(--line); }
+  .metric.hi::before { background:var(--accent); }
+  .metric.good::before { background:var(--pos); }
+  .metric.bad::before { background:var(--neg); }
+  .metric .val {
+    font-family:var(--mono); font-weight:680; font-size: clamp(22px,3.4cqw,38px); color:var(--ink);
+    letter-spacing:-.02em; font-variant-numeric:tabular-nums; line-height:1;
+  }
+  .metric.hi .val { color:var(--accent); }
+  .metric .k { font-size:11px; font-family:var(--mono); letter-spacing:.1em; text-transform:uppercase; color:var(--muted); font-weight:600; }
+  .metric .sub { font-size:12px; color:var(--body); }
+  .metric .sub .pos { color:var(--pos); font-weight:640; }
+  .metric .sub .neg { color:var(--neg); font-weight:640; }
+
+  .tag { display:inline-flex; align-items:center; font-family:var(--mono); font-size:11px; font-weight:600;
+    padding:3px 9px; border-radius:20px; background:var(--tint); color:var(--accent);
+    border:1px solid color-mix(in srgb, var(--accent) 18%, transparent); letter-spacing:.02em; }
+  .tags { display:flex; flex-wrap:wrap; gap:6px; }
+
+  /* table */
+  .tbl-wrap { overflow-x:auto; border:1px solid var(--line); border-radius:12px; }
+  table { border-collapse:collapse; width:100%; font-size: clamp(11.5px,1.2cqw,14px); }
+  th, td { text-align:right; padding:9px 14px; border-bottom:1px solid var(--line-soft); font-variant-numeric:tabular-nums; }
+  th:first-child, td:first-child { text-align:left; }
+  thead th { background:var(--fill); color:var(--muted); font-family:var(--mono); font-size:10.5px; letter-spacing:.08em; text-transform:uppercase; font-weight:600; }
+  tbody tr:last-child td { border-bottom:none; }
+  td.mono, td .m { font-family:var(--mono); }
+  tr.ours td { background:var(--tint); }
+  tr.ours td:first-child { color:var(--accent); font-weight:660; }
+  .cell-pos { color:var(--pos); } .cell-neg { color:var(--neg); }
+
+  /* numbered flow */
+  .flow { display:flex; align-items:stretch; gap:10px; }
+  .flow .node { flex:1; background:var(--fill); border:1px solid var(--line); border-radius:12px; padding: clamp(11px,1.5cqw,16px); display:flex; flex-direction:column; gap:5px; position:relative; }
+  .flow .n { font-family:var(--mono); font-size:11px; font-weight:700; color:#fff; background:var(--accent); width:22px; height:22px; border-radius:6px; display:flex; align-items:center; justify-content:center; }
+  .flow .arrow { align-self:center; color:var(--muted); font-size:20px; }
+  .node .nt { color:var(--ink); font-weight:660; font-size: clamp(12px,1.3cqw,15px); }
+  .node .nd { font-size: clamp(10.5px,1.08cqw,12.5px); color:var(--body); }
+
+  /* ---------- architecture diagram ---------- */
+  .diagram { display:flex; flex-direction:column; gap:10px; }
+  .rail { display:flex; align-items:stretch; gap:7px; flex-wrap:nowrap; }
+  .rail-label { font-family:var(--mono); font-size:10px; letter-spacing:.1em; text-transform:uppercase; color:var(--muted); font-weight:600; margin-bottom:2px; }
+  .db {
+    flex:1; min-width:0; border-radius:10px; padding:9px 11px; display:flex; flex-direction:column; gap:3px;
+    border:1px solid var(--line); background:var(--fill); position:relative;
+  }
+  .db .dbk { font-family:var(--mono); font-size:9.5px; letter-spacing:.08em; text-transform:uppercase; font-weight:700; display:flex; align-items:center; gap:5px; }
+  .db .dbt { color:var(--ink); font-weight:660; font-size: clamp(10.5px,1.05cqw,12.5px); line-height:1.2; }
+  .db .dbd { font-family:var(--mono); font-size:10px; color:var(--muted); }
+  /* states */
+  .db.frozen { }
+  .db.frozen .dbk { color:var(--muted); }
+  .db.train { border-color:color-mix(in srgb,var(--accent) 45%,var(--line)); background:var(--tint); }
+  .db.train .dbk { color:var(--accent); }
+  .db.muted { border:1.5px dashed var(--neg); background:var(--neg-bg); }
+  .db.muted .dbk { color:var(--neg); }
+  .db.merge { border-color:color-mix(in srgb,var(--accent) 45%,var(--line)); background:var(--tint); flex:1.3; }
+  .db.merge .dbk { color:var(--accent); }
+  .arw { align-self:center; color:var(--muted); font-size:16px; flex:0 0 auto; }
+  .dlegend { display:flex; flex-wrap:wrap; gap:14px; font-family:var(--mono); font-size:10.5px; color:var(--muted); }
+  .dlegend span { display:inline-flex; align-items:center; gap:6px; }
+  .dlegend i { width:11px; height:11px; border-radius:3px; display:inline-block; }
+  .dlegend i.f { background:var(--fill); border:1px solid var(--line); }
+  .dlegend i.t { background:var(--tint); border:1px solid var(--accent); }
+  .dlegend i.m { background:var(--neg-bg); border:1.5px dashed var(--neg); }
+  @container (max-width: 720px) { .rail { flex-wrap:wrap; } .arw { transform:rotate(90deg); } }
+  .arw.down { transform:rotate(90deg); }
+  .db.small { flex:0 0 auto; }
+  .db.gate { border-color:color-mix(in srgb,var(--accent) 45%,var(--line)); background:var(--tint); }
+  .db.gate .dbk { color:var(--accent); }
+
+  /* layer-tap strip */
+  .taps { display:flex; flex-wrap:wrap; gap:3px; align-items:center; }
+  .taps .cell { width:14px; height:20px; border-radius:3px; background:var(--line-soft); border:1px solid var(--line); }
+  .taps .cell.tap { background:var(--accent); border-color:var(--accent); box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 22%,transparent); }
+  .taps .cell.tap.final { background:var(--accent-2); }
+
+  /* token-region / stage bar */
+  .tokbar { display:flex; height:30px; border-radius:8px; overflow:hidden; border:1px solid var(--line); font-family:var(--mono); font-size:10px; }
+  .tokbar > span { display:flex; align-items:center; justify-content:center; color:#fff; white-space:nowrap; padding:0 6px; overflow:hidden; }
+
+  /* real-example transcript */
+  .eg { font-family:var(--mono); font-size:11px; line-height:1.5; background:var(--fill); border:1px solid var(--line); border-radius:10px; padding:11px 13px; overflow:auto; }
+  .eg .role { display:block; font-size:9px; letter-spacing:.12em; text-transform:uppercase; color:var(--accent); font-weight:700; margin:9px 0 2px; }
+  .eg .role:first-child { margin-top:0; }
+  .eg .txt { color:var(--body); }
+  .eg .txt.dim { color:var(--muted); }
+
+  /* chips */
+  .chip { font-family:var(--mono); font-size:10.5px; padding:2px 8px; border-radius:6px; background:var(--fill); border:1px solid var(--line); color:var(--body); white-space:nowrap; }
+  .chip b { color:var(--ink); }
+
+  /* comparison bars (collapse / mismatch) */
+  .barrow { display:flex; align-items:center; gap:9px; font-family:var(--mono); font-size:11px; }
+  .barrow .lab { width:112px; color:var(--body); text-align:right; flex:0 0 auto; }
+  .barrow .track { flex:1; height:16px; background:var(--fill); border:1px solid var(--line); border-radius:5px; overflow:hidden; }
+  .barrow .fill { height:100%; border-radius:4px 0 0 4px; }
+  .barrow .fill.a { background:var(--accent); }
+  .barrow .fill.n { background:var(--neg); }
+  .barrow .num { width:64px; color:var(--ink); font-variant-numeric:tabular-nums; flex:0 0 auto; }
+
+  /* block-zoom panel */
+  .zoom { border:1.5px dashed var(--accent); border-radius:12px; padding:12px 14px; background:var(--tint); display:flex; flex-direction:column; gap:8px; }
+  .formula { font-family:var(--mono); font-size: clamp(10.5px,1.12cqw,13px); color:var(--ink); background:var(--card); border:1px solid var(--line); border-radius:8px; padding:8px 10px; overflow-x:auto; white-space:nowrap; }
+  .formula .t { color:var(--body); } .formula .v { color:var(--accent); font-weight:700; } .formula .g { color:var(--neg); font-weight:700; }
+
+  /* vertical architecture flow (Qwen-VL macro diagram) */
+  .vflow { display:flex; flex-direction:column; gap:5px; align-items:stretch; }
+  .arw.mini { font-size:13px; align-self:center; line-height:1; }
+  .abox { border:1px solid var(--line); background:var(--fill); border-radius:9px; padding:7px 10px; text-align:center; }
+  .abox .t1 { font-family:var(--mono); font-size:9px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); font-weight:700; }
+  .abox .t2 { color:var(--ink); font-weight:640; font-size: clamp(10.5px,1.06cqw,12.5px); }
+  .abox .t3 { font-family:var(--mono); font-size:9.5px; color:var(--muted); }
+  .abox.tapped { border:1.5px solid var(--accent); background:var(--tint); box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 12%,transparent); }
+  .abox.tapped .t1 { color:var(--accent); }
+  .abox.ghost { opacity:.62; border-style:dashed; }
+  /* decoder sub-layer rows (the detailed / tapped component) */
+  .sub { display:flex; align-items:center; justify-content:space-between; gap:8px; background:var(--card);
+    border:1px solid var(--line); border-left:3px solid var(--accent); border-radius:7px; padding:6px 10px;
+    font-family:var(--mono); font-size:11px; color:var(--ink); }
+  .sub .res { font-size:9.5px; color:var(--accent); font-weight:700; white-space:nowrap; }
+  .sub.norm { border-left-color:var(--muted); color:var(--body); }
+
+  .cite { font-family:var(--mono); font-size:11px; color:var(--muted); }
+  .cite b { color:var(--body); font-weight:600; }
+
+  .callout { border-left:3px solid var(--accent); background:var(--tint); border-radius:0 10px 10px 0; padding:10px 14px; font-size: clamp(11.5px,1.18cqw,13.5px); color:var(--body); }
+  .callout b { color:var(--ink); }
+  .callout.warn { border-left-color:var(--neg); background:var(--neg-bg); }
+
+  /* ---------- title slide ---------- */
+  .title-card { justify-content:center; }
+  .title-card .kicker { margin-bottom:20px; }
+  .t-main { font-size: clamp(30px,5.6cqw,66px); line-height:1.02; letter-spacing:-.035em; font-weight:800; color:var(--ink); margin:0; text-wrap:balance; }
+  .t-main .accent { color:var(--accent); }
+  .t-sub { font-size: clamp(14px,1.85cqw,22px); color:var(--body); margin:16px 0 0; max-width:60ch; font-weight:450; }
+  .t-meta { display:flex; flex-wrap:wrap; gap:10px 22px; margin-top:30px; font-family:var(--mono); font-size:13px; color:var(--muted); }
+  .t-meta span b { color:var(--ink); font-weight:600; }
+  .t-arxiv { margin-top:14px; font-family:var(--mono); font-size:12px; color:var(--accent); }
+
+  /* ---------- fixed HUD ---------- */
+  .hud { position:fixed; right:18px; bottom:16px; z-index:50; display:flex; align-items:center; gap:10px;
+    background:color-mix(in srgb, var(--card) 88%, transparent); backdrop-filter:blur(8px);
+    border:1px solid var(--line); border-radius:30px; padding:6px 8px 6px 14px; box-shadow:var(--shadow); }
+  .hud .count { font-family:var(--mono); font-size:12px; color:var(--body); font-variant-numeric:tabular-nums; letter-spacing:.04em; min-width:44px; }
+  .hud button { border:none; background:var(--fill); color:var(--ink); width:30px; height:30px; border-radius:50%;
+    font-size:15px; cursor:pointer; display:flex; align-items:center; justify-content:center; border:1px solid var(--line); }
+  .hud button:hover { background:var(--tint); color:var(--accent); }
+  .hud button:focus-visible, .slide:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .progress { position:fixed; top:0; left:0; height:3px; background:var(--accent); z-index:60; width:0; transition:width .18s ease; }
+  @media (prefers-reduced-motion: reduce) { .progress { transition:none; } }
+  .theme-btn { position:fixed; right:18px; top:14px; z-index:50; border:1px solid var(--line); background:color-mix(in srgb, var(--card) 88%, transparent);
+    backdrop-filter:blur(8px); border-radius:50%; width:34px; height:34px; cursor:pointer; font-size:15px; color:var(--ink); }
+  .theme-btn:hover { color:var(--accent); }
+
+  @container (max-width: 620px) {
+    .c2, .c3, .c2-3 { grid-template-columns:1fr; }
+    .flow { flex-direction:column; }
+    .flow .arrow { transform:rotate(90deg); }
+  }
+  @media (max-width: 640px) {
+    .card { aspect-ratio:auto; min-height: calc(100vh - 40px); }
+    .slide { padding:20px 12px; }
+  }
+</style>
+
+<div class="progress" id="progress"></div>
+<button class="theme-btn" id="themeBtn" title="Toggle theme" aria-label="Toggle color theme">◑</button>
+
+<main class="deck" id="deck">
+
+  <!-- 1 · TITLE -->
+  <section class="slide" tabindex="-1">
+    <div class="card title-card">
+      <div class="kicker">Research &amp; Engineering Update</div>
+      <h1 class="t-main">ThinkGen: <span class="accent">Video Reasoning</span><br>via Generation</h1>
+      <p class="t-sub">Adapting ThinkJEPA with WAN video models for pixel-based verification.</p>
+      <div class="t-arxiv">ThinkGen: Video Reasoning via Generation · arXiv:2603.22281</div>
+      <div class="t-meta">
+        <span>Author&nbsp; <b>Kuntal Kokate</b></span>
+        <span>Updated&nbsp; <b>June 28, 2026</b></span>
+        <span>Stage&nbsp; <b>VLM→WAN conditioning</b></span>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">01 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 2 · DATASET -->
+  <section class="slide" tabindex="-1">
+    <div class="card">
+      <div class="kicker">Dataset &amp; Curated Families</div>
+      <h2 class="s-title">VBVR-Dataset Composition</h2>
+      <p class="lede">The <b>VBVR-Dataset</b> (Video-Based Visual Reasoning) is <b>100k high-fidelity video samples</b> curated across diverse reasoning primitives with <b>Video-EvalKit</b>, ensuring high logical density for pixel-based verification.</p>
+      <div class="body-wrap">
+        <div class="cols c2">
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">In-Domain (ID)</span><span class="p-sub">50 curated tasks</span></div>
+            <ul class="ticks">
+              <li>Unseen maze configurations</li>
+              <li>Target-ID variations</li>
+              <li>Final-state accuracy validation</li>
+            </ul>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">Out-of-Domain (OOD)</span><span class="p-sub">50 novel task families</span></div>
+            <ul class="ticks">
+              <li>Zero-shot transfer testing</li>
+              <li>Complex multi-hop reasoning</li>
+              <li>Abstract spatial transformations</li>
+            </ul>
+          </div>
+        </div>
+        <div class="tags">
+          <span class="tag">100k samples</span><span class="tag">Video-EvalKit curated</span>
+          <span class="tag">pixel-based verification</span><span class="tag">high logical density</span>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">02 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 3 · EVAL METRIC -->
+  <section class="slide" tabindex="-1">
+    <div class="card">
+      <div class="kicker">Evaluation &amp; Benchmarking</div>
+      <h2 class="s-title">VBVR-Bench Evaluation Metric</h2>
+      <p class="lede">Performance is the <b>VBVR-Bench mean_score</b> via the VBVR-EvalKit — task-specific rule-based scorers (maze path validity, target-ID, final-state accuracy) with human alignment <span class="mono">ρ &gt; 0.9</span>.</p>
+      <div class="body-wrap">
+        <div class="cols c3 metrics">
+          <div class="metric good"><span class="k">Human baseline</span><span class="val">0.974</span><span class="sub">Upper bound</span></div>
+          <div class="metric hi"><span class="k">A14B full-data SOTA</span><span class="val">0.685</span><span class="sub">State-of-the-art</span></div>
+          <div class="metric"><span class="k">A14B base zero-shot</span><span class="val">0.371</span><span class="sub">Base performance</span></div>
+        </div>
+        <div class="cols c2">
+          <div class="panel flat"><div class="p-head"><span class="p-title">In-Domain</span></div><ul class="ticks"><li>50 tasks with <b>unseen configurations</b> · 250 samples</li></ul></div>
+          <div class="panel flat"><div class="p-head"><span class="p-title">Out-of-Domain</span></div><ul class="ticks"><li>50 <b>novel families</b> testing transfer · 250 samples</li></ul></div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">03 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 4 · ARCHITECTURE -->
+  <section class="slide" tabindex="-1">
+    <div class="card">
+      <div class="kicker">System Architecture</div>
+      <h2 class="s-title">Wan2.2-TI2V-5B System Architecture</h2>
+      <div class="body-wrap">
+        <div class="cols c2-3">
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">Model rationale &amp; training</span></div>
+            <ul class="ticks">
+              <li>Full fine-tuning feasible on <b>4×A100-80GB</b></li>
+              <li>Significantly lower operational cost vs. A14B</li>
+              <li>Shared base architecture with <b>VideoRLVR</b></li>
+              <li><b>384×384</b> training resolution; native-res evaluation</li>
+            </ul>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">Infrastructure</span></div>
+            <div class="tags" style="margin:2px 0 6px">
+              <span class="tag">WAN2.2-TI2V-5B</span><span class="tag">3072 dim</span><span class="tag">30 blocks</span>
+            </div>
+            <ul class="ticks">
+              <li><b>Nautilus cluster</b> · opportunistic A100s</li>
+              <li><b>DiffSynth-Studio</b> training stack</li>
+              <li>Shared PVC storage</li>
+            </ul>
+          </div>
+        </div>
+        <div class="callout"><b>Why 5B:</b> a full-parameter run that fits our cluster, keeps the VideoRLVR base architecture, and slashes cost versus A14B — without giving up native-resolution evaluation.</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">04 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 5 · RESULTS: 5B & A14B -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">Performance Results</div>
+      <h2 class="s-title">In-House Results: Wan2.2 <span class="accent">5B</span> &amp; <span class="accent">A14B</span></h2>
+      <div class="body-wrap">
+        <div class="cols metrics" style="grid-template-columns:repeat(4,1fr)">
+          <div class="metric"><span class="k">5B Base · zero-shot</span><span class="val">0.2955</span><span class="sub">Baseline score</span></div>
+          <div class="metric hi"><span class="k">5B Full-FT · 9.3 GB</span><span class="val">0.5636</span><span class="sub"><span class="pos">+90.7%</span></span></div>
+          <div class="metric hi"><span class="k">5B LoRA r32 · 161 MB</span><span class="val">0.5704</span><span class="sub"><span class="pos">+93.0%</span> · SFT base</span></div>
+          <div class="metric hi"><span class="k">A14B dual-LoRA · ours</span><span class="val">0.5739</span><span class="sub">ties 5B · <b style="color:var(--ink)">14B-active</b></span></div>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>Model (100k VBVR, native-res)</th><th>Params</th><th>In-Domain</th><th>Out-Domain</th><th>Overall</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">5B Base (zero-shot)</td><td class="m">—</td><td class="m">0.3339</td><td class="m">0.2572</td><td class="m">0.2955</td></tr>
+              <tr><td class="mono">5B Full-FT</td><td class="m">9.3 GB</td><td class="m">0.6594</td><td class="m">0.4677</td><td class="m">0.5636</td></tr>
+              <tr><td class="mono">5B LoRA r32</td><td class="m">161 MB</td><td class="m">0.6631</td><td class="m">0.4778</td><td class="m">0.5704</td></tr>
+              <tr class="ours"><td class="mono">A14B dual-LoRA (ours)</td><td class="m">14B-act</td><td class="m">0.6352</td><td class="m">0.5126</td><td class="m">0.5739</td></tr>
+              <tr><td class="mono">A14B-LoRA · paper @100k</td><td class="m">14B-act</td><td class="m">0.701</td><td class="m">0.545</td><td class="m">0.623</td></tr>
+              <tr><td class="mono">A14B full-data SOTA</td><td class="m">500k</td><td class="m">—</td><td class="m">—</td><td class="m">0.685</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="cite">500 samples (250 ID / 250 OOD) · step-24990 · <b>A14B (0.5739) ties 5B LoRA (0.5704)</b> — scale buys ~nothing at 100k; both ~7.9% below the paper's matched-100k 0.623</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">05 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 6 · EFFICIENCY & GENERALIZATION -->
+  <section class="slide" tabindex="-1">
+    <div class="card">
+      <div class="kicker">Efficiency &amp; Generalization</div>
+      <h2 class="s-title">Efficiency &amp; Generalization Analysis</h2>
+      <p class="lede">Evaluation against the A14B-LoRA baseline reveals key performance milestones and a critical architectural pivot point.</p>
+      <div class="body-wrap">
+        <div class="cols c2-3">
+          <div class="panel flat">
+            <ul class="ticks">
+              <li><b>Fair comparator:</b> A14B-LoRA at a 100k data budget scores <b>0.623</b>.</li>
+              <li><b>Scale buys ~nothing:</b> our in-house <b>A14B dual-LoRA = 0.5739</b> ties 5B LoRA (0.5704) despite ~3× active params.</li>
+              <li><b>Efficiency:</b> 5B reaches <b>~91%</b> of the paper's A14B-LoRA with <b>~3× fewer</b> parameters.</li>
+              <li><b>Strategic pivot:</b> data scaling plateaus at <b>~200k</b> samples — a new architectural lever is needed.</li>
+            </ul>
+          </div>
+          <div class="metric bad" style="justify-content:center">
+            <span class="k">Generalization gap</span>
+            <span class="val" style="color:var(--neg)">0.19</span>
+            <span class="sub">In-Domain <b style="color:var(--ink)">0.66</b> &nbsp;vs&nbsp; Out-of-Domain <b style="color:var(--ink)">0.47</b></span>
+          </div>
+        </div>
+        <div class="callout"><b>The pivot:</b> scaling data alone is exhausted — closing the ID→OOD gap needs an explicit reasoning signal, not more samples.</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">06 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 7 · VLM EXTRACTION I — INPUT/OUTPUT (real example) -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">VLM Feature Extraction · 1 / 3</div>
+      <h2 class="s-title">What We Feed the VLM &amp; What We Keep</h2>
+      <p class="lede">A frozen <b>Qwen3-VL-8B-Thinking</b> sees only the <b>first frame + task</b> (never the answer frame) and reasons a plan. We cache its <b>hidden states</b> — not the generated text. Real clip below (<span class="mono">G-11 · handle_object_reappearance</span>).</p>
+      <div class="body-wrap">
+        <div class="cols c2">
+          <div class="eg">
+            <span class="role">System (planning)</span>
+            <span class="txt">You are an expert visual-reasoning planner. You see the FIRST FRAME of a video and a task. Reason step by step about how the scene must evolve to solve it: identify the goal and the constraints (walls, rules, object identities), the ordered trajectory of motion and interactions, and the exact final configuration. Keep the scene layout and object identities consistent throughout.</span>
+            <span class="role">Input · first_frame (384²) + User</span>
+            <span class="txt">🟩 green triangle, centered on light-gray bg → <b>1024 image tokens</b></span>
+            <span class="txt">Task: <b>There is an object in the center. Move the object down off-screen, then return along the same path to the center.</b> Think through the full solution, then state (1) the ordered sequence of moves and (2) the final configuration.</span>
+          </div>
+          <div class="eg">
+            <span class="role">Output · &lt;think&gt; reasoning trace — 715 tokens</span>
+            <span class="txt dim">"Got it, let's tackle this problem. First, visualize the first frame: a green triangle centered… 'move down off-screen' → towards the bottom edge, exits the frame… then return along the same vertical line up to the center…"</span>
+            <span class="role">Output · answer — 190 tokens</span>
+            <span class="txt dim">"(1) center → move vertically down off-screen along a straight path → return up the exact same vertical line. (2) Final: triangle back in the center, identical to the first frame."</span>
+          </div>
+        </div>
+        <div class="tokbar" title="token regions of the encoded sequence">
+          <span style="flex:1024;background:var(--muted)">IMAGE · 1024</span>
+          <span style="flex:150;background:var(--accent)">INSTR</span>
+          <span style="flex:715;background:var(--accent-2)">THINK · 715</span>
+          <span style="flex:190;background:var(--pos)">ANSWER · 190</span>
+        </div>
+        <div class="callout"><b>Cache the reasoning, not the words:</b> we re-encode this full sequence and store the frozen hidden states. <code>&lt;/think&gt;</code> is forced at a 512-token budget → <b>100% closure</b>, ~12.3% answer-truncation across 100k clips.</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">07 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 8 · VLM EXTRACTION II — QWEN ARCHITECTURE + TAPS -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">VLM Feature Extraction · 2 / 3</div>
+      <h2 class="s-title">Qwen3-VL-8B-Thinking — <span class="accent">Where We Tap</span></h2>
+      <p class="lede">Standard Qwen3-VL stack. We treat the vision tower, merger and LM head as black boxes and tap only the <b>LLM decoder</b> — the component whose hidden states we cache.</p>
+      <div class="body-wrap">
+        <div class="dlegend"><span><i class="f"></i> frozen black box</span><span><i class="t"></i> tapped component (detailed →)</span><span>discarded: LM head &amp; generated text</span></div>
+        <div class="cols c2-3">
+          <!-- macro architecture (paper-style, boxes) -->
+          <div class="vflow">
+            <div class="rail" style="align-items:flex-end; gap:10px">
+              <div class="vflow" style="flex:1">
+                <div class="abox"><span class="t1">🖼 input</span><span class="t2">first frame 384²</span></div>
+                <span class="arw mini">↓</span>
+                <div class="abox"><span class="t1">🔒 vision encoder</span><span class="t2">ViT · native-res patches</span></div>
+                <span class="arw mini">↓</span>
+                <div class="abox"><span class="t1">🔒 vision–language merger</span><span class="t2">MLP · 2×2 patch merge</span><span class="t3">→ 1024 image tokens</span></div>
+              </div>
+              <div class="vflow" style="flex:1">
+                <div class="abox"><span class="t1">📝 input</span><span class="t2">system + task text</span></div>
+                <span class="arw mini">↓</span>
+                <div class="abox"><span class="t1">🔒 token embedding</span><span class="t2">→ text tokens</span></div>
+              </div>
+            </div>
+            <span class="arw mini">↓ &nbsp;concatenate: image ⧺ text tokens</span>
+            <div class="abox tapped"><span class="t1">🔒 Qwen3 LLM decoder × 36 · d = 4096</span><span class="t2">causal · autoregressive (think 715 + answer 190 tokens)</span><span class="t3">the tapped component — detailed at right</span></div>
+            <span class="arw mini">↓</span>
+            <div class="abox ghost"><span class="t1">🔒 LM head</span><span class="t2">→ generated text</span><span class="t3">discarded — we keep hidden states, not words</span></div>
+          </div>
+
+          <!-- detailed: one decoder layer + tap -->
+          <div class="zoom">
+            <div class="p-eyebrow" style="color:var(--accent)">Decoder layer ℓ &nbsp;— repeated ×36 (Qwen3 block)</div>
+            <div class="vflow" style="gap:5px">
+              <div class="sub norm">RMSNorm</div>
+              <div class="sub">Grouped-Query Attn · M-RoPE · QK-Norm <span class="res">⊕ residual</span></div>
+              <div class="sub norm">RMSNorm</div>
+              <div class="sub">SwiGLU MLP <span class="res">⊕ residual</span></div>
+              <span class="arw mini">↓</span>
+              <div class="abox tapped" style="padding:5px 10px"><span class="t2">hidden state h<sub>ℓ</sub> · [T, 4096]</span></div>
+            </div>
+            <div class="p-eyebrow" style="margin-top:2px">Tap 8 of 37 states → stack <code>[8, T, 4096]</code> · <code>multi_with_final</code> = [0,5,10,15,21,26,31,36]</div>
+            <div class="taps" id="tapstrip"></div>
+            <div class="cite">layer 0 = input embeddings · 36 = final (included per owner request) · shallow = perceptual, middle = decodable answer (logit-lens), deep = next-token</div>
+          </div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">08 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 9 · VLM EXTRACTION III — CACHE CONFIG -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">VLM Feature Extraction · 3 / 3</div>
+      <h2 class="s-title">The v2 Two-Stage Cache</h2>
+      <div class="body-wrap">
+        <div class="cols metrics" style="grid-template-columns:repeat(4,1fr)">
+          <div class="metric hi"><span class="k">Feature tensor</span><span class="val" style="font-size:clamp(15px,2cqw,22px)">[8, T, 4096]</span><span class="sub">bf16 · 8 tapped layers</span></div>
+          <div class="metric"><span class="k">Per clip / total</span><span class="val" style="font-size:clamp(15px,2cqw,22px)">~124 MB</span><span class="sub">→ ~12.7 TB (100k)</span></div>
+          <div class="metric"><span class="k">Cached clips</span><span class="val" style="font-size:clamp(17px,2.4cqw,26px)">99,901</span><span class="sub">of 99,958 · 8×A100 ~12.3 h</span></div>
+          <div class="metric good"><span class="k">&lt;/think&gt; closure</span><span class="val">100%</span><span class="sub">budget 512 · ~12.3% ans-trunc</span></div>
+        </div>
+        <div class="panel">
+          <div class="p-head"><span class="p-title">Two complementary views from ONE causal forward</span></div>
+          <div class="diagram" style="gap:7px">
+            <div class="rail">
+              <div class="db small" style="flex:0 0 auto"><span class="dbk">shared</span><span class="dbt">image + instruction</span><span class="dbd">stored once · stage_mask = 3</span></div>
+              <span class="arw">→</span>
+              <div class="db train"><span class="dbk">bit 0 · prefill view</span><span class="dbt">+ first-16 think tokens</span><span class="dbd">scene + goal (byte-identical regardless of conclusion)</span></div>
+              <div class="db train"><span class="dbk">bit 1 · post-gen view</span><span class="dbt">+ last-768 think tokens</span><span class="dbd">the committed plan / answer</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="cols c2">
+          <div class="panel flat"><div class="p-eyebrow"><code>token_region</code> [T] int8</div><div class="tags"><span class="chip">0 · other</span><span class="chip">1 · image</span><span class="chip">2 · instruction</span><span class="chip">3 · think</span></div></div>
+          <div class="panel flat"><div class="p-eyebrow"><code>stage_mask</code> [T] int8</div><div class="tags"><span class="chip">bit0 · prefill</span><span class="chip">bit1 · post-gen</span><span class="chip">3 · both (shared ctx)</span></div></div>
+        </div>
+        <div class="cite">Robustness: for the ~10–15% of clips whose reasoning truncates, the byte-identical prefill view stays intact → prefill-dominant conditioning is safe.</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">09 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 10 · CONDITIONING — THE ARCHITECTURE DIAGRAM -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">VLM→WAN Conditioning · Architecture</div>
+      <h2 class="s-title">Injecting the Frozen Plan into a Frozen WAN</h2>
+      <p class="lede"><b>Hypothesis:</b> a decoupled, per-channel-gated cross-attention branch over the 128 plan tokens, injected into WAN's <b>early DiT blocks</b>, adds reasoning without disturbing the video-diffusion prior — closing the OOD gap. Everything foundational stays frozen; only the connector, branches &amp; LoRA train.</p>
+      <div class="body-wrap">
+        <div class="dlegend"><span><i class="f"></i> frozen</span><span><i class="t"></i> trainable</span><span><i class="t"></i> per-channel LayerScale gate (init 0.01)</span></div>
+        <div class="diagram">
+          <div class="rail">
+            <div class="db frozen"><span class="dbk">🔒 cache</span><span class="dbt">VLM plan [8, T, 4096]</span></div>
+            <span class="arw">→</span>
+            <div class="db train"><span class="dbk">✎ connector ~403M</span><span class="dbt">mean-center → per-layer proj 4096→3072 → +layer/region/stage emb → RMSNorm → Perceiver (128 latents, depth-2 bidirectional refiner)</span><span class="dbd">→ 128 plan tokens × 3072</span></div>
+            <span class="arw">→</span>
+            <div class="db merge"><span class="dbk">↘ inject</span><span class="dbt">DiT blocks 0–9 (first ⅓ of 30)</span><span class="dbd">blocks 10–29 unchanged</span></div>
+          </div>
+          <div class="cols c2">
+            <div class="zoom">
+              <div class="p-eyebrow" style="color:var(--accent)">Inside an injected DiT block — decoupled dual cross-attention</div>
+              <div class="rail" style="gap:6px">
+                <div class="db frozen small" style="flex:1"><span class="dbk">🔒 umT5 text</span><span class="dbt">text_out = o( attn(q, k(y), v(y)) )</span></div>
+                <div class="db train small" style="flex:1"><span class="dbk">✎ VLM branch</span><span class="dbt">vlm_out = scale ⊙ out_vlm( attn(q, k_vlm(z), v_vlm(z)) )</span></div>
+              </div>
+              <div class="formula"><span class="v">block_out</span> = <span class="t">text_out</span> + <span class="g">scale</span> ⊙ out_vlm(attn_vlm)&nbsp;&nbsp;&nbsp;<span class="t">// shared q, norm_q, attn op</span></div>
+              <div class="cite">k_vlm/v_vlm warm-started from text k/v · <b>out_vlm zero-init → identity at step 0</b> · gate = per-channel LayerScale 0.01 (10 blocks)</div>
+            </div>
+            <div class="rail" style="flex-direction:column; gap:7px">
+              <div class="db frozen"><span class="dbk">🔒 Wan2.2-TI2V-5B DiT</span><span class="dbt">30 blocks · dim 3072 · 24 heads · ffn 14336</span><span class="dbd">base frozen · LoRA r32 on q,k,v,o,ffn.0,ffn.2</span></div>
+              <span class="arw down">↓</span>
+              <div class="db frozen"><span class="dbk">🔒 VAE decode</span><span class="dbt">stride 4×16×16 → generated video</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">10 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 11 · CONDITIONING — SETUP / HYPERPARAMS -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">VLM→WAN Conditioning · Setup</div>
+      <h2 class="s-title">Trainable Surface &amp; Training Recipe</h2>
+      <div class="body-wrap">
+        <div class="cols metrics" style="grid-template-columns:repeat(4,1fr)">
+          <div class="metric hi"><span class="k">Connector</span><span class="val">~403M</span><span class="sub">Perceiver + centering</span></div>
+          <div class="metric hi"><span class="k">Branches ×10</span><span class="val">~283M</span><span class="sub">k/v/out_vlm + scale</span></div>
+          <div class="metric hi"><span class="k">LoRA r32</span><span class="val" style="font-size:clamp(18px,2.6cqw,30px)">+small</span><span class="sub">on q,k,v,o,ffn.0,ffn.2</span></div>
+          <div class="metric"><span class="k">Total trainable</span><span class="val">~670M</span><span class="sub">vs ~5.6B + 8B + VAE frozen</span></div>
+        </div>
+        <div class="cols c2">
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">Training recipe (LoRA run)</span></div>
+            <div class="tags">
+              <span class="chip"><b>lr</b> 1e-4</span><span class="chip"><b>1 epoch</b> ~24,976 steps</span><span class="chip"><b>384²</b> · 209 frames</span>
+              <span class="chip">batch 1 · accum 1</span><span class="chip">ZeRO-2 · 4×A100</span><span class="chip"><b>N</b> = 128 latents</span>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">Integration &amp; anti-redundancy</span></div>
+            <ul class="ticks">
+              <li>Runtime <b>monkey-patch</b> — no DiffSynth fork (wrap <code>pipe.model_fn</code> + cross-attn of blocks 0–9).</li>
+              <li>Per-dim <b>mean-centering</b> fitted over 1000 caches; <code>find_unused_parameters</code>.</li>
+              <li><b>Text-dropout</b> arms: 0 (plumbing) vs 0.5 (force plan to carry semantics).</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">11 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 12 · TRAINING OBJECTIVE, DENOISING & HOW THE PLAN IS USED -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">VLM→WAN Conditioning · Training &amp; Inference</div>
+      <h2 class="s-title">Objective, Denoising &amp; <span class="accent">How the Plan Is Used</span></h2>
+      <p class="lede">Rectified-flow (flow-matching) SFT. The plan conditions the velocity field <b>v<sub>θ</sub></b> — it is never a separate loss term or a guidance axis; it enters only through the forward pass.</p>
+      <div class="body-wrap">
+        <div class="panel">
+          <div class="p-head"><span class="p-eyebrow">Training objective · FlowMatchSFTLoss (rectified flow)</span></div>
+          <div class="formula">x<sub>t</sub> = (1 − σ)·x<sub>0</sub> + σ·ε ,&nbsp;&nbsp; ε ~ 𝒩(0, I)&nbsp;&nbsp;&nbsp;<span class="t">// noised latent; σ from the shift-5 schedule</span></div>
+          <div class="formula"><span class="v">ℒ</span> = w(t) · ‖ v<sub>θ</sub>(x<sub>t</sub>, t, <span class="v">c</span>) − (ε − x<sub>0</sub>) ‖²&nbsp;&nbsp;&nbsp;<span class="t">// target velocity = ε − x<sub>0</sub></span></div>
+          <div class="cite"><span class="v" style="color:var(--accent)">c</span> = { first-frame latent ⊕ umT5 text ⊕ 128 VLM-plan tokens } &nbsp;·&nbsp; t ~ uniform over 1000 shifted steps &nbsp;·&nbsp; w(t) bell-shaped &nbsp;·&nbsp; first frame pinned in latent slot 0 &amp; excluded from the loss (only frames 1…N are diffused)</div>
+        </div>
+        <div class="cols c2">
+          <div class="panel">
+            <div class="p-head"><span class="p-title">Plan during training</span></div>
+            <ul class="ticks">
+              <li>Connector runs <b>once per step</b> → 128 tokens <span class="mono">[B,128,3072]</span>, stashed onto branches in <b>DiT blocks 0–9</b>.</li>
+              <li>Per block: <span class="mono">out = text_out + scale⊙out_vlm(attn_vlm)</span>.</li>
+              <li><b>Plan is always on</b> — no plan-dropout, no plan-CFG. <code>text_dropout</code> drops the umT5 <b>text only</b> (arm B = 0.5), forcing the plan to carry semantics.</li>
+            </ul>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-title">Inference · 50-step Euler</span></div>
+            <div class="formula">x<sub>σ'</sub> = x<sub>σ</sub> + v<sub>θ</sub>·(σ' − σ)&nbsp;&nbsp;<span class="t">// 50 steps · shift 5</span></div>
+            <ul class="ticks">
+              <li>Plan <b>primed once</b> (connector run once, tokens cached) → reused across all 50 steps.</li>
+              <li>CFG over <b>text only</b>: <span class="mono">v = v<sub>∅</sub> + s·(v<sub>c</sub> − v<sub>∅</sub>)</span>, s = 5.</li>
+              <li>The <b>plan stays on in BOTH</b> conditional &amp; unconditional passes (∅ = empty text) — not a guidance axis. First frame re-pinned each step.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">12 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 12 · RESULTS — FULL RUNS ONLY -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">Results · Full Runs Only</div>
+      <h2 class="s-title">Every Full Training Run to Date</h2>
+      <p class="lede">VBVR-Bench <span class="mono">mean_score</span>, 500 samples (250 ID / 250 OOD), native-res, step-24990. Diagnostic / triage half-runs are <b>excluded</b>.</p>
+      <div class="body-wrap">
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>Model (100k VBVR)</th><th>Params</th><th>In-Domain</th><th>Out-Domain</th><th>Overall</th><th>vs LoRA base</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">5B Base (zero-shot)</td><td class="m">—</td><td class="m">0.3339</td><td class="m">0.2572</td><td class="m">0.2955</td><td class="m">—</td></tr>
+              <tr><td class="mono">5B Full-FT</td><td class="m">9.3 GB</td><td class="m">0.6594</td><td class="m">0.4677</td><td class="m">0.5636</td><td class="m">−0.0068</td></tr>
+              <tr><td class="mono">5B LoRA r32 · SFT base</td><td class="m">161 MB</td><td class="m">0.6631</td><td class="m">0.4778</td><td class="m">0.5704</td><td class="m">—</td></tr>
+              <tr><td class="mono">A14B dual-LoRA (ours)</td><td class="m">14B-act</td><td class="m">0.6352</td><td class="m">0.5126</td><td class="m">0.5739</td><td class="m cell-pos">+0.0035</td></tr>
+              <tr class="ours"><td class="mono">5B VLM-cond LoRA (ours)</td><td class="m">~670M tr.</td><td class="m">0.6286</td><td class="m">0.4730</td><td class="m">0.5508</td><td class="m cell-neg">−0.0196</td></tr>
+              <tr><td class="mono">A14B-LoRA · paper @100k</td><td class="m">14B-act</td><td class="m">0.701</td><td class="m">0.545</td><td class="m">0.623</td><td class="m">ref</td></tr>
+              <tr><td class="mono">A14B full-data SOTA · Human</td><td class="m">500k</td><td class="m">—</td><td class="m">—</td><td class="m">0.685 · 0.974</td><td class="m">ref</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout warn"><b>The open problem:</b> VLM-conditioning <b>regressed −0.0196</b> vs the LoRA base — concentrated In-Domain (−0.0345), OOD essentially flat (−0.005). Fine-tuning ties across 5B↔A14B; the plan didn't help. Why?</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">13 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 13 · PROBLEM I — LOSS NEVER ASKS FOR THE PLAN -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">The Problem · 1 / 2</div>
+      <h2 class="s-title">The Loss Never Asks for the Plan</h2>
+      <div class="body-wrap">
+        <div class="cols c2">
+          <div class="panel">
+            <div class="p-head"><span class="p-title">① Signal redundancy</span></div>
+            <div class="diagram" style="gap:6px">
+              <div class="rail">
+                <div class="db frozen small" style="flex:1"><span class="dbk">first frame</span></div>
+                <div class="db frozen small" style="flex:1"><span class="dbk">umT5 text</span></div>
+                <span class="arw">→</span>
+                <div class="db merge small" style="flex:1"><span class="dbk">✓ target video</span><span class="dbd">already determined</span></div>
+              </div>
+              <div class="rail">
+                <div class="db muted" style="flex:2"><span class="dbk">⚠ VLM plan branch</span><span class="dbt">redundant w.r.t. the loss → output is noise → cheapest fix = silence it</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-title">② Gradient starvation (v1 gate)</span></div>
+            <div class="formula" style="white-space:normal">∂L/∂θ<sub>upstream</sub> ∝ <span class="g">gate</span> = 0&nbsp;&nbsp;→&nbsp;&nbsp;connector gets <b>zero</b> gradient</div>
+            <div class="tbl-wrap" style="margin-top:4px">
+              <table>
+                <thead><tr><th>gate init</th><th>grad k/v_vlm</th><th>grad connector</th></tr></thead>
+                <tbody>
+                  <tr><td class="mono">0.0</td><td class="m cell-neg">0.0</td><td class="m cell-neg">0.0</td></tr>
+                  <tr><td class="mono">0.1</td><td class="m cell-pos">0.86</td><td class="m cell-pos">2.04</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="cite">measured on the real TI2V-5B pipeline (pipe_probe)</div>
+          </div>
+        </div>
+        <div class="callout"><b>But the plan is good:</b> cached VLM tokens are task-identifiable at <b>90–100%</b> via kNN (chance 4.2%), including the reasoning region alone. <b>This is not a bad-plan problem.</b></div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">14 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 14 · PROBLEM II — ACTIVE MUTING -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">The Problem · 2 / 2</div>
+      <h2 class="s-title">The Optimizer <span style="color:var(--neg)">Actively Mutes</span> the Branch</h2>
+      <p class="lede">Adam turns the tiny-but-consistent "reduce injected noise" gradient into full-size steps — the only consistent direction for a redundant branch is <b>emit a constant</b>. Training didn't fail to open the path; it closed it.</p>
+      <div class="body-wrap">
+        <div class="cols c2">
+          <div class="panel">
+            <div class="p-head"><span class="p-title">Connector collapses to a constant emitter</span></div>
+            <div style="display:flex;flex-direction:column;gap:7px;margin-top:2px">
+              <div class="barrow"><span class="lab">random init</span><span class="track"><span class="fill a" style="width:92%"></span></span><span class="num">23.0%</span></div>
+              <div class="barrow"><span class="lab">trained</span><span class="track"><span class="fill n" style="width:1%"></span></span><span class="num">0.21%</span></div>
+            </div>
+            <div class="cite">per-clip output variation / token norm — ~100× MORE collapsed than random init</div>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-title">128 latents → 1 effective token</span></div>
+            <div class="rail" style="gap:5px;margin-top:2px">
+              <div class="db muted small" style="flex:3"><span class="dbk">128 near-identical latents</span><span class="dbd">within-clip cos = 1.0000</span></div>
+              <span class="arw">→</span>
+              <div class="db small" style="flex:1"><span class="dbk">1 token</span></div>
+            </div>
+            <div class="formula" style="margin-top:6px">attention entropy = <span class="v">ln(128) = 4.852</span> exactly → perfectly uniform</div>
+          </div>
+        </div>
+        <div class="panel flat">
+          <div class="p-head"><span class="p-eyebrow">③ Magnitude mismatch (the third compounding failure)</span></div>
+          <div class="barrow" style="margin-top:2px"><span class="lab">‖attn_vlm‖ / ‖attn_text‖</span><span class="track"><span class="fill n" style="width:100%"></span></span><span class="num" style="width:auto">76–364× pre-gate</span></div>
+          <div class="cite">the trained dose still injected a <b>1–23% constant-bias distractor</b> into all 10 blocks — a real distractor, plausibly part of the ID drop.</div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">15 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 15 · DIAGNOSIS -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">Diagnosis</div>
+      <h2 class="s-title">How We Pinned It Down</h2>
+      <p class="lede">Code audit + 4 literature sweeps (~25 sources) + <b>cluster forensics</b> on the real caches &amp; trained checkpoint, then instrumented triage probes (<b>not</b> full runs — excluded from results).</p>
+      <div class="body-wrap">
+        <div class="cols c2-3">
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">Instrumentation — 6 hard gates every 100 steps</span></div>
+            <div class="tags">
+              <span class="chip">dose ‖vlm‖/‖text‖</span><span class="chip">branch_scale</span><span class="chip">connector cosines</span>
+              <span class="chip">plan_util</span><span class="chip">grad norms</span><span class="chip" style="border-color:var(--accent);color:var(--accent)"><b>text_rescue</b></span>
+            </div>
+            <div class="formula" style="white-space:normal;margin-top:4px"><span class="v">text_rescue</span> = loss(∅text, plan) − loss(∅text, ∅plan)&nbsp;&nbsp;<span class="t">// &lt; 0 ⇒ the plan carries usable semantics</span></div>
+            <div class="cite">seeded fixed-probe: one clip forwarded twice under identical noise/timestep — plan vs plan-nulled</div>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">S1 triage — text_rescue trajectory (arm A)</span></div>
+            <div class="tbl-wrap">
+              <table>
+                <thead><tr><th>metric</th><th>step 100</th><th>~step 5000</th></tr></thead>
+                <tbody>
+                  <tr><td class="mono">text_rescue</td><td class="m cell-pos">−0.0016</td><td class="m">≈ 0</td></tr>
+                  <tr><td class="mono">branch_scale</td><td class="m">0.010</td><td class="m cell-neg">0.0056</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="cite">plan cuts null-text loss ~29% at init → decays to ~0 by <b>step ~500</b></div>
+          </div>
+        </div>
+        <div class="callout"><b>Verdict — NO-GO, but diagnostic gold:</b> the connector produces a genuinely useful plan at init and the optimizer discards it within ~500 steps. A <b>keep-the-good-plan-alive</b> problem, not a bad-plan problem. (Plumbing fixes — mean-centering, zero-init out_vlm, k/v warm-start, 0.01 LayerScale — resolved the June gradient starvation; muting persists.)</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">16 / 17</span></div>
+    </div>
+  </section>
+
+  <!-- 16 · SOLUTION PATH -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">Solution Path · Staged Remedy</div>
+      <h2 class="s-title">The Fix: <span class="accent">Remove the Competing Route First</span></h2>
+      <p class="lede">The NO-GO strengthens one staged remedy: the plan is useful but the optimizer has a <b>trainable bypass</b> (the task LoRA). Cut that route first — this does <b>not</b> justify declaring td50 ineffective or forcing LayerScale above a threshold.</p>
+      <div class="body-wrap">
+        <div style="display:flex; flex-direction:column; gap:8px">
+          <div class="flow node" style="flex-direction:row; align-items:flex-start; gap:12px">
+            <span class="n">1</span><div><div class="nt">Train bridge-only on the frozen 0.5704 LoRA</div><div class="nd">Freeze base DiT <b>and</b> the existing LoRA — only connector + VLM branches train. Removes the optimizer's trainable bypass.</div></div>
+          </div>
+          <div class="flow node" style="flex-direction:row; align-items:flex-start; gap:12px">
+            <span class="n">2</span><div><div class="nt">Use the intended condition mixture — not text-dropout alone</div>
+            <div class="tags" style="margin-top:6px"><span class="chip">45% text + plan</span><span class="chip">45% plan only</span><span class="chip">5% text only</span><span class="chip">5% neither</span></div></div>
+          </div>
+          <div class="flow node" style="flex-direction:row; align-items:flex-start; gap:12px">
+            <span class="n">3</span><div><div class="nt">Replace the scale gate with causal semantic gates</div>
+            <div class="formula" style="white-space:normal;margin-top:5px">loss(∅text, <b>correct</b> plan) &lt; loss(∅text, null plan)&nbsp; <b>and</b> &nbsp;&lt; loss(∅text, <b>wrong</b> plan)</div>
+            <div class="nd" style="margin-top:4px">Paired CIs; monitor effective gain <code>|scale_c|·‖W_out[c,:]‖</code> — don't fail on LayerScale magnitude alone.</div></div>
+          </div>
+          <div class="flow node" style="flex-direction:row; align-items:flex-start; gap:12px">
+            <span class="n">4</span><div><div class="nt">Staged-unfreezing causal test</div><div class="nd">Keep LoRA frozen 1–2k steps; unfreeze at a lower lr. Rescue collapsing right after unfreeze = confirmed <b>LoRA displacement</b>.</div></div>
+          </div>
+          <div class="flow node" style="flex-direction:row; align-items:flex-start; gap:12px">
+            <span class="n">5</span><div><div class="nt">Escalate only if bridge-only still fails</div><div class="nd">TimeNoise / first-frame corruption, or relational supervision — <b>VideoREPA</b> (arXiv:2505.23656) / <b>SARA</b> (arXiv:2605.07800).</div></div>
+          </div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">17 / 17</span></div>
+    </div>
+  </section>
+
+</main>
+
+<div class="hud">
+  <button id="prev" aria-label="Previous slide">&#8593;</button>
+  <span class="count" id="count">01 / 17</span>
+  <button id="next" aria-label="Next slide">&#8595;</button>
+</div>
+
+<script>
+  // build the 37-cell hidden-state tap strip (0..36; tapped = [0,5,10,15,21,26,31,36])
+  (function () {
+    const strip = document.getElementById('tapstrip');
+    if (!strip) return;
+    const taps = new Set([0, 5, 10, 15, 21, 26, 31, 36]);
+    for (let i = 0; i <= 36; i++) {
+      const c = document.createElement('div');
+      c.className = 'cell' + (taps.has(i) ? ' tap' : '') + (i === 36 ? ' final' : '');
+      c.title = i === 0 ? 'layer 0 · input embeddings' : (i === 36 ? 'layer 36 · final' : 'layer ' + i);
+      strip.appendChild(c);
+    }
+  })();
+
+  const slides = Array.from(document.querySelectorAll('.slide'));
+  const total = slides.length;
+  const countEl = document.getElementById('count');
+  const progress = document.getElementById('progress');
+  const pad = n => String(n).padStart(2, '0');
+  let current = 0;
+
+  const io = new IntersectionObserver((entries) => {
+    entries.forEach(e => {
+      if (e.isIntersecting && e.intersectionRatio > 0.5) {
+        current = slides.indexOf(e.target);
+        countEl.textContent = pad(current + 1) + ' / ' + pad(total);
+        progress.style.width = ((current + 1) / total * 100) + '%';
+      }
+    });
+  }, { threshold: [0.5] });
+  slides.forEach(s => io.observe(s));
+
+  const go = i => {
+    current = Math.max(0, Math.min(total - 1, i));
+    slides[current].scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  };
+  document.getElementById('next').onclick = () => go(current + 1);
+  document.getElementById('prev').onclick = () => go(current - 1);
+
+  addEventListener('keydown', e => {
+    if (e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) { e.preventDefault(); go(current + 1); }
+    else if (e.key === 'ArrowLeft' || e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) { e.preventDefault(); go(current - 1); }
+    else if (e.key === 'Home') { e.preventDefault(); go(0); }
+    else if (e.key === 'End') { e.preventDefault(); go(total - 1); }
+  });
+
+  // theme toggle
+  const root = document.documentElement;
+  const btn = document.getElementById('themeBtn');
+  btn.onclick = () => {
+    const isDark = matchMedia('(prefers-color-scheme: dark)').matches;
+    const cur = root.getAttribute('data-theme') || (isDark ? 'dark' : 'light');
+    root.setAttribute('data-theme', cur === 'dark' ? 'light' : 'dark');
+  };
+</script>
