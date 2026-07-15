@@ -35,6 +35,7 @@ htmlcov/
 
 # Project guidance — kept local, not committed
 CLAUDE.md
+AGENTS.md
 
 # Internal research docs — kept local, not committed
 docs/
