@@ -20,7 +20,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:  # torch is import-light-guarded: type hints only, never at runtime
+    import torch
 
 # --------------------------------------------------------------------------- #
 # 1. The planning prompt (and ablation variants)
@@ -223,6 +226,47 @@ class TokenRegion(int, Enum):
     IMAGE = 1  # vision tokens (image placeholder positions)
     INSTRUCTION = 2  # the user task text
     THINK = 3  # the generated reasoning trace
+
+
+# Which region codes count as "reasoning" hidden states for the reasoning-only
+# connector. The extractor tags EVERY generated position (index >= prompt_len) as
+# THINK — that is the reasoning trace AND the committed answer tail (see
+# extract_vlm_features.py: `regions[prompt_len:] = THINK  # generated reasoning +
+# answer tail`, tail-capped to the last max_think_tokens). `answer_text` is an
+# extra decoded-string convenience, NOT evidence the answer hiddens are absent:
+# they ARE tapped, tagged THINK (code 3, the terminal ~38% of tokens). A
+# reasoning-only mask therefore keeps THINK (late reasoning + answer) and drops
+# IMAGE(1) + INSTRUCTION(2) (and OTHER(0), which never actually appears here).
+REASONING_REGIONS: tuple[TokenRegion, ...] = (TokenRegion.THINK,)
+
+
+def reasoning_token_mask(
+    token_region: "torch.Tensor",
+    regions: tuple[TokenRegion, ...] = REASONING_REGIONS,
+) -> "torch.Tensor":
+    """Boolean keep-mask selecting only the reasoning-region tokens.
+
+    ``True`` = KEEP (a reasoning token), ``False`` = drop. Works on any shape
+    (``[T]`` un-batched or ``[B, T]`` batched) since the comparison is elementwise.
+
+    Dependency-light by design: no ``torch`` import — it uses only the passed
+    tensor's own operators, so this module stays laptop-importable. The
+    ``token_region != token_region`` seed is an all-``False`` bool tensor matching
+    the input's shape/device (integer region codes never hold NaN), which also
+    makes an empty ``regions`` correctly keep nothing.
+
+    Args:
+        token_region: integer :class:`TokenRegion` codes per position.
+        regions: region codes to KEEP (default: the reasoning set = THINK).
+
+    Returns:
+        A bool tensor, same shape as ``token_region``, ``True`` where the token's
+        region is in ``regions``.
+    """
+    keep = token_region != token_region  # all-False bool, same shape/device
+    for r in regions:
+        keep = keep | (token_region == int(r))
+    return keep
 
 
 # Qwen3-VL special-token ids (verified from the HF config/tokenizer for the

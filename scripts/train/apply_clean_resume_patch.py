@@ -12,11 +12,17 @@ recipe:
 
 * ``set_seed`` **before** ``accelerator.prepare`` so the per-epoch shuffle is
   reproducible across process restarts.
-* ``accelerator.save_state`` / ``load_state`` at the ``save_steps`` cadence — saves
-  model + optimizer + scheduler + RNG (DeepSpeed-aware: sharded optimizer state).
+* resume at the ``save_steps`` cadence, selected by ``THINKGEN_RESUME_MODE``:
+    - ``bitexact`` (default): ``accelerator.save_state``/``load_state`` with
+      ``exclude_frozen_parameters=True`` — keeps model+optimizer+scheduler+RNG for the
+      TRAINABLE params but DROPS the frozen-base fp32 master (the ~30-80GB blob whose
+      cephfs read deadlocked the old full save_state). Bit-exact.
+    - ``lora``: no ``save_state``; weights resume from the newest ``step-N.safetensors``
+      ModelLogger already writes (the adapter), optimizer restarts fresh. LoRA-only.
+    - ``off``: no resume; always start from step 0.
 * a persisted ``global_step`` (``global_step.json``) → on resume compute
   ``start_epoch`` and ``resume_in_epoch`` and use ``dataloader.set_epoch`` +
-  ``accelerator.skip_first_batches`` to fast-forward to the exact spot.
+  ``accelerator.skip_first_batches`` to fast-forward to the exact spot (bitexact & lora).
 
 The stock weights-only ``step-N.safetensors`` saves are kept (eval loads those).
 
@@ -79,26 +85,66 @@ LOOP_REPLACEMENT = (
     _tg_gstep_file = _tg_os.path.join(model_logger.output_path, "global_step.json")
     _tg_steps_per_epoch = max(1, len(dataloader))
     _tg_global_step = 0
-    if _tg_os.path.isdir(_tg_state_dir) and _tg_os.path.exists(_tg_gstep_file):
+    # THINKGEN_RESUME_MODE picks how a preempted run resumes (default bitexact):
+    #   bitexact - save_state/load_state with exclude_frozen_parameters=True: keeps
+    #              model+optimizer+scheduler+RNG for the TRAINABLE params but DROPS the
+    #              frozen-base fp32 master (the ~30-80GB blob whose cephfs read
+    #              deadlocked the old full save_state). Bit-exact.
+    #   lora     - no save_state; weights resume from the newest step-N.safetensors that
+    #              on_step_end already writes (the adapter), optimizer restarts fresh.
+    #   off      - no resume; always start at step 0.
+    # global_step.json is persisted for bitexact AND lora so data position (set_epoch +
+    # skip_first_batches) is restored either way.
+    _tg_resume_mode = _tg_os.environ.get("THINKGEN_RESUME_MODE", "bitexact").strip().lower()
+    _tg_can_resume = _tg_os.path.exists(_tg_gstep_file)
+    if _tg_resume_mode == "bitexact" and _tg_can_resume and _tg_os.path.isdir(_tg_state_dir):
         try:
-            accelerator.load_state(_tg_state_dir)
+            # SMOKE-VALIDATE: confirm the installed accelerate forwards load_module_strict
+            # (and exclude_frozen_parameters on save) to the DeepSpeed engine; if it
+            # raises TypeError, fall back to engine.load_checkpoint/save_checkpoint.
+            accelerator.load_state(_tg_state_dir, load_module_strict=False)
             with open(_tg_gstep_file) as _f:
                 _tg_global_step = int(_tg_json.load(_f)["global_step"])
             model_logger.num_steps = _tg_global_step
             if accelerator.is_main_process:
-                print(f"[clean-resume] RESUMED state from {_tg_state_dir}: "
-                      f"global_step={_tg_global_step} "
-                      f"(epoch {_tg_global_step // _tg_steps_per_epoch}, "
-                      f"batch {_tg_global_step % _tg_steps_per_epoch} of {_tg_steps_per_epoch})",
-                      flush=True)
+                print(f"[clean-resume] bitexact RESUMED: global_step={_tg_global_step} "
+                      f"(of {_tg_steps_per_epoch}/epoch)", flush=True)
         except Exception as _e:
             if accelerator.is_main_process:
-                print(f"[clean-resume] load_state failed ({_e!r}); starting fresh", flush=True)
+                print(f"[clean-resume] bitexact load failed ({_e!r}); fresh start",
+                      flush=True)
+            _tg_global_step = 0
+    elif _tg_resume_mode == "lora" and _tg_can_resume:
+        try:
+            import glob as _tg_glob, re as _tg_re
+            from safetensors.torch import load_file as _tg_load_file
+            _tg_pat = _tg_os.path.join(model_logger.output_path, "step-*.safetensors")
+            _tg_cands = []
+            for _tg_p in _tg_glob.glob(_tg_pat):
+                _tg_m = _tg_re.fullmatch(r"step-(\\d+)\\.safetensors", _tg_os.path.basename(_tg_p))
+                if _tg_m:
+                    _tg_cands.append((int(_tg_m.group(1)), _tg_p))
+            if not _tg_cands:
+                raise FileNotFoundError("no step-N.safetensors adapter to resume from")
+            _tg_ckpt_step, _tg_ckpt_path = max(_tg_cands)
+            _tg_sd = _tg_load_file(_tg_ckpt_path)
+            accelerator.unwrap_model(model).load_state_dict(_tg_sd, strict=False)
+            with open(_tg_gstep_file) as _f:
+                _tg_global_step = int(_tg_json.load(_f)["global_step"])
+            model_logger.num_steps = _tg_global_step
+            if accelerator.is_main_process:
+                print(f"[clean-resume] lora RESUMED {_tg_ckpt_path} (step {_tg_ckpt_step}); "
+                      f"global_step={_tg_global_step}; fresh optimizer", flush=True)
+        except Exception as _e:
+            if accelerator.is_main_process:
+                print(f"[clean-resume] lora resume failed ({_e!r}); starting fresh", flush=True)
             _tg_global_step = 0
     else:
         if accelerator.is_main_process:
-            print(f"[clean-resume] fresh start (no state at {_tg_state_dir}); "
-                  f"steps_per_epoch={_tg_steps_per_epoch}", flush=True)
+            _tg_reason = ("resume DISABLED (THINKGEN_RESUME_MODE=off); starting from step 0"
+                          if _tg_resume_mode == "off"
+                          else f"fresh start (mode={_tg_resume_mode}, no resume state)")
+            print(f"[clean-resume] {_tg_reason}; steps_per_epoch={_tg_steps_per_epoch}", flush=True)
     _tg_start_epoch = _tg_global_step // _tg_steps_per_epoch
     for epoch_id in range(_tg_start_epoch, num_epochs):
         # Deterministic per-epoch shuffle so skip_first_batches resumes the exact
@@ -130,26 +176,29 @@ LOOP_REPLACEMENT = (
                 optimizer.zero_grad()
                 model_logger.on_step_end(accelerator, model, save_steps, loss=loss)
                 _tg_global_step = model_logger.num_steps
-                if save_steps is not None and _tg_global_step % save_steps == 0:
-                    # Full state for resume (DeepSpeed-aware: all ranks must call
-                    # save_state collectively). Clear the dir first so the ~80GB
-                    # DeepSpeed state OVERWRITES (bounded disk) instead of piling up
-                    # per-step tag subdirs. The global_step.json is written only
-                    # after the save completes, so it never points to a partial dir.
-                    accelerator.wait_for_everyone()
-                    if accelerator.is_main_process:
-                        import shutil as _tg_shutil
-                        _tg_shutil.rmtree(_tg_state_dir, ignore_errors=True)
-                    accelerator.wait_for_everyone()
-                    accelerator.save_state(_tg_state_dir)
-                    # Force the ~80GB checkpoint to FLUSH to cephfs before resuming
-                    # decode. save_state returns while writeback is still async, which
-                    # saturates cephfs for ~3min and stalls the next video's ffmpeg
-                    # open -> imageio times out and kills ffmpeg ("Could not load meta
-                    # information") -> crash. os.sync() blocks until the flush completes
-                    # so decode resumes on a quiet filesystem. (Measured cephfs write
-                    # ~500 MB/s -> ~180s to flush 80GB; root-caused from training.log.)
-                    _tg_os.sync()
+                if (save_steps is not None and _tg_global_step % save_steps == 0
+                        and _tg_resume_mode != "off"):
+                    # bitexact: write the TRAINABLE DeepSpeed state (exclude_frozen drops
+                    # the ~30-80GB frozen-base fp32 master that deadlocked cephfs). lora:
+                    # write nothing here (step-N.safetensors already saved by on_step_end).
+                    # Both then persist global_step.json (after the save completes, so it
+                    # never points at a partial dir) for data-position resume.
+                    if _tg_resume_mode == "bitexact":
+                        # Clear the dir first so the trainable state OVERWRITES (bounded
+                        # disk) instead of piling up per-step tag subdirs.
+                        accelerator.wait_for_everyone()
+                        if accelerator.is_main_process:
+                            import shutil as _tg_shutil
+                            _tg_shutil.rmtree(_tg_state_dir, ignore_errors=True)
+                        accelerator.wait_for_everyone()
+                        # SMOKE-VALIDATE: exclude_frozen_parameters must reach the DeepSpeed
+                        # engine; if accelerate raises TypeError, call engine.save_checkpoint.
+                        accelerator.save_state(_tg_state_dir, exclude_frozen_parameters=True)
+                        # Flush to cephfs before decode resumes: save_state returns while
+                        # writeback is still async, which saturates cephfs and stalls the
+                        # next video's ffmpeg open -> imageio timeout -> crash. os.sync()
+                        # blocks until the flush completes so decode resumes on a quiet fs.
+                        _tg_os.sync()
                     accelerator.wait_for_everyone()
                     if accelerator.is_main_process:
                         with open(_tg_gstep_file, "w") as _f:

@@ -5,15 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import torch
 
 from think_gen.conditioning import (
     CACHE_SCHEMA_VERSION,
+    REASONING_REGIONS,
     PromptVariant,
     TapConfig,
     TapPolicy,
     TokenRegion,
     build_messages,
     cache_path_for,
+    reasoning_token_mask,
     resolve_tap_layers,
 )
 
@@ -116,3 +119,46 @@ def test_token_region_values_are_stable() -> None:
         2,
         3,
     )
+
+
+# --------------------------------------------------------------------------- #
+# reasoning-only token mask
+# --------------------------------------------------------------------------- #
+def test_reasoning_regions_default_is_think_only() -> None:
+    # Cache forensics: the answer's hiddens are NOT tapped, so THINK is the whole
+    # reasoning set. Guard the default so the connector's masking stays correct.
+    assert REASONING_REGIONS == (TokenRegion.THINK,)
+
+
+def test_reasoning_token_mask_keeps_think_drops_image_instruction() -> None:
+    region = torch.tensor([0, 1, 2, 3, 1, 3, 2])  # OTHER/IMAGE/INSTRUCTION/THINK mix
+    m = reasoning_token_mask(region)
+    assert m.dtype == torch.bool
+    assert m.tolist() == [False, False, False, True, False, True, False]
+
+
+def test_reasoning_token_mask_1d_shape_preserved() -> None:
+    region = torch.tensor([3, 3, 3])
+    m = reasoning_token_mask(region)
+    assert m.shape == (3,)
+    assert bool(m.all())  # every token is THINK → all kept
+
+
+def test_reasoning_token_mask_batched_shape_preserved() -> None:
+    region = torch.tensor([[3, 1, 2], [1, 3, 3]])
+    m = reasoning_token_mask(region)
+    assert m.shape == (2, 3)
+    assert m.tolist() == [[True, False, False], [False, True, True]]
+
+
+def test_reasoning_token_mask_custom_regions() -> None:
+    region = torch.tensor([0, 1, 2, 3])
+    m = reasoning_token_mask(region, regions=(TokenRegion.IMAGE, TokenRegion.THINK))
+    assert m.tolist() == [False, True, False, True]
+
+
+def test_reasoning_token_mask_empty_regions_keeps_nothing() -> None:
+    region = torch.tensor([0, 1, 2, 3])
+    m = reasoning_token_mask(region, regions=())
+    assert m.dtype == torch.bool
+    assert not bool(m.any())

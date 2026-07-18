@@ -1,0 +1,42 @@
+# CPU-only forensics pod for offline checkpoint/cache analysis (torch on CPU).
+# Bigger sibling of pod-monitor.yaml: 8 CPU / 32Gi, training image (torch +
+# safetensors preinstalled), NO GPU, NO taint tolerations (compliance), no
+# priorityClassName. Delete when the analysis is done.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: think-gen-forensics
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: forensics
+spec:
+  restartPolicy: Never
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: kubernetes.io/hostname
+            operator: NotIn
+            values: ["alveo.sdsu.edu"]
+  containers:
+  - name: forensics
+    image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+    command: ["sleep", "infinity"]
+    resources:
+      requests:
+        cpu: "8"
+        memory: "32Gi"
+        ephemeral-storage: "10Gi"
+      limits:
+        cpu: "8"
+        memory: "32Gi"
+        ephemeral-storage: "10Gi"
+    volumeMounts:
+    - name: outputs
+      mountPath: /outputs
+  volumes:
+  - name: outputs
+    persistentVolumeClaim:
+      claimName: think-gen-outputs-pvc

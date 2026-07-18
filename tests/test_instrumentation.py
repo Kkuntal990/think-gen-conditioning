@@ -19,6 +19,7 @@ from think_gen.connector import VLMWanConnector
 from think_gen.instrumentation import (
     METRICS_FILENAME,
     ConditioningMonitor,
+    effective_rank,
     evaluate_gates,
     pairwise_cos_mean,
 )
@@ -43,6 +44,17 @@ def test_pairwise_cos_extremes() -> None:
     assert abs(pairwise_cos_mean(ortho)) < 1e-6
 
 
+def test_effective_rank_extremes() -> None:
+    # rank-1: every token on one direction (varying magnitudes) -> effrank ~1
+    u = torch.randn(8)
+    rank1 = torch.arange(1.0, 5.0)[:, None] * u[None, :]
+    assert abs(effective_rank(rank1) - 1.0) < 1e-4
+    # orthonormal rows -> effrank ~N
+    assert abs(effective_rank(torch.eye(4, 8)) - 4.0) < 1e-4
+    # single row -> undefined
+    assert effective_rank(torch.ones(1, 8)) != effective_rank(torch.ones(1, 8))  # NaN
+
+
 def test_monitor_connector_metrics(tmp_path) -> None:
     mon = ConditioningMonitor(str(tmp_path), every=1)
     # identical tokens across clips -> between-clip cos ~1; identical within -> ~1
@@ -51,12 +63,36 @@ def test_monitor_connector_metrics(tmp_path) -> None:
     mon.record_connector(tok.clone())
     assert mon._pending["within_clip_token_cos"] > 0.999
     assert mon._pending["connector_between_clip_cos"] > 0.999
+    assert mon._pending["connector_token_effrank"] < 1.001  # genuine rank-1
     # distinct random clips -> between-clip cos well below 1
     mon2 = ConditioningMonitor(str(tmp_path / "b"), every=1)
     for seed in range(4):
         g = torch.Generator().manual_seed(seed)
         mon2.record_connector(torch.randn(1, 5, DIM, generator=g))
     assert mon2._pending["connector_between_clip_cos"] < 0.9
+
+
+def test_monitor_centered_cos_separates_cone_from_rank1(tmp_path) -> None:
+    """A shared-direction cone must read high on the raw within-cos but low on the
+    centered variant (residual structure intact); a true rank-1 clip reads high on
+    both and effrank ~1."""
+    g = torch.Generator().manual_seed(0)
+    shared = torch.randn(DIM, generator=g) * 10.0
+    cone = shared[None, :] + 0.1 * torch.randn(6, DIM, generator=g)  # big cone, rich residual
+    mon = ConditioningMonitor(str(tmp_path), every=1)
+    mon.record_connector(cone.unsqueeze(0))
+    assert mon._pending["within_clip_token_cos"] > 0.99
+    assert mon._pending["within_clip_token_cos_centered"] < 0.5
+    assert mon._pending["connector_token_effrank"] < 2.0  # raw matrix is ~rank-1 dominated
+    # true rank-1: same direction, varying magnitudes. The centered residuals all
+    # lie on ±u (they flip sign around the mean), so |pairwise cos| is 1 per pair
+    # while the MEAN centered cos is not ~1 — effrank is the rank-1 discriminator.
+    u = torch.randn(DIM, generator=g)
+    rank1 = torch.linspace(0.5, 2.0, 6)[:, None] * u[None, :]
+    mon2 = ConditioningMonitor(str(tmp_path / "b"), every=1)
+    mon2.record_connector(rank1.unsqueeze(0))
+    assert mon2._pending["within_clip_token_cos"] > 0.999
+    assert mon2._pending["connector_token_effrank"] < 1.001
 
 
 def test_monitor_flushes_jsonl(tmp_path) -> None:
@@ -80,8 +116,14 @@ def test_dose_detail_percentiles_and_tbins(tmp_path) -> None:
     mon = ConditioningMonitor(str(tmp_path), every=1, n_tbins=2)
     for t, vn in [(100.0, 2.0), (200.0, 4.0), (800.0, 6.0), (900.0, 8.0)]:
         mon.record_branch(
-            0, text_out_norm=1.0, vlm_out_norm=vn, scale=0.05, raw_ratio=10.0,
-            timestep=t, tok_p50=vn, tok_p95=vn * 2,
+            0,
+            text_out_norm=1.0,
+            vlm_out_norm=vn,
+            scale=0.05,
+            raw_ratio=10.0,
+            timestep=t,
+            tok_p50=vn,
+            tok_p95=vn * 2,
         )
     mon.tick()  # every=1 -> step 0 measuring -> flush all 4 samples
     rec = json.loads((tmp_path / METRICS_FILENAME).read_text().strip().splitlines()[-1])
@@ -104,8 +146,11 @@ def test_dose_recorded_once_per_forward(tmp_path) -> None:
     patch_wan_pipeline(pipe, _connector(), inject_layers=[0], monitor=mon)
     torch.nn.init.normal_(pipe.dit.blocks[0].cross_attn.out_vlm.weight, std=0.1)  # dose != 0
     pipe.model_fn(
-        dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM),
-        timestep=torch.tensor([500.0]), vlm_feature=_feat(),
+        dit=pipe.dit,
+        x=torch.randn(1, 6, DIM),
+        context=torch.randn(1, 5, DIM),
+        timestep=torch.tensor([500.0]),
+        vlm_feature=_feat(),
     )
     assert mon._in_forward is False  # reset after the forward
     rec = json.loads((tmp_path / METRICS_FILENAME).read_text().strip().splitlines()[-1])
@@ -139,6 +184,81 @@ def test_grad_group_norms(tmp_path) -> None:
     assert g["proj_w"] and g["proj_w"] > 0
     assert g["k_vlm"] and g["v_vlm"] and g["out_vlm"] and g["scale"]
     assert "orig" not in g
+
+
+# --------------------------------------------------------------------------- #
+# run-config self-documentation
+# --------------------------------------------------------------------------- #
+def test_record_run_config_writes_parseable_line(tmp_path) -> None:
+    mon = ConditioningMonitor(str(tmp_path), every=100)
+    cfg = {
+        "train_mode": "bridge",
+        "reasoning_only": True,
+        "dropout_table": "plan_only",
+        "cells": [[1, 1, 1], [1, 1, 0]],
+    }
+    mon.record_run_config(cfg)
+    lines = (tmp_path / METRICS_FILENAME).read_text().strip().splitlines()
+    assert len(lines) == 1
+    rec = json.loads(lines[0])
+    assert rec["step"] == 0  # written at current step, does not advance it
+    assert rec["run_config"] == cfg
+    assert mon.step_count == 0  # record_run_config never ticks
+    # standalone: does not disturb _pending, and is safe to call again (append-only)
+    assert mon._pending == {}
+    mon.record_run_config({"note": "second call"})
+    lines = (tmp_path / METRICS_FILENAME).read_text().strip().splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[1])["run_config"] == {"note": "second call"}
+
+
+# --------------------------------------------------------------------------- #
+# per-cell dose stratification
+# --------------------------------------------------------------------------- #
+def test_dose_by_cell_aggregates(tmp_path) -> None:
+    mon = ConditioningMonitor(str(tmp_path), every=1)
+    # text_out_norm=1.0 -> dose == vlm_out_norm, so doses are exactly {2,4} and {6,8,10}
+    mon.set_current_cell((1, 0, 1))  # "101"
+    for vn in (2.0, 4.0):
+        mon.record_branch(0, text_out_norm=1.0, vlm_out_norm=vn, scale=0.05)
+    mon.set_current_cell((1, 1, 1))  # "111"
+    for vn in (6.0, 8.0, 10.0):
+        mon.record_branch(0, text_out_norm=1.0, vlm_out_norm=vn, scale=0.05)
+    mon.tick()  # every=1 -> flush
+    rec = json.loads((tmp_path / METRICS_FILENAME).read_text().strip().splitlines()[-1])
+    by_cell = rec["dose_by_cell"]
+    assert set(by_cell) == {"101", "111"}
+    assert by_cell["101"] == {"n": 2, "p50": 3.0, "p95": 3.9}
+    assert by_cell["111"] == {"n": 3, "p50": 8.0, "p95": 9.8}
+    assert mon._dose_by_cell == {}  # cleared after flush
+
+
+def test_set_current_cell_none_stops_tagging(tmp_path) -> None:
+    mon = ConditioningMonitor(str(tmp_path), every=1)
+    mon.set_current_cell((1, 1, 1))
+    mon.record_branch(0, text_out_norm=1.0, vlm_out_norm=4.0, scale=0.05)
+    mon.set_current_cell(None)  # clear -> subsequent samples are untagged
+    mon.record_branch(0, text_out_norm=1.0, vlm_out_norm=8.0, scale=0.05)
+    mon.tick()
+    rec = json.loads((tmp_path / METRICS_FILENAME).read_text().strip().splitlines()[-1])
+    assert rec["dose_by_cell"] == {"111": {"n": 1, "p50": 4.0, "p95": 4.0}}
+
+
+def test_no_cell_set_leaves_record_unchanged(tmp_path) -> None:
+    """Regression guard: a run that never sets a cell must omit dose_by_cell and be
+    byte-for-byte identical to the pre-feature record."""
+    mon = ConditioningMonitor(str(tmp_path), every=1, n_tbins=2)
+    for t, vn in [(100.0, 2.0), (900.0, 8.0)]:
+        mon.record_branch(
+            0, text_out_norm=1.0, vlm_out_norm=vn, scale=0.05, timestep=t, tok_p50=vn, tok_p95=vn
+        )
+    mon.tick()
+    rec = json.loads((tmp_path / METRICS_FILENAME).read_text().strip().splitlines()[-1])
+    assert "dose_by_cell" not in rec
+    assert mon._dose_by_cell == {}
+    # the rest of the dose record is still present and unaffected
+    assert rec["dose_detail"]["0"]["n"] == 2
+    assert rec["dose_ratio_mean"] == 8.0
 
 
 # --------------------------------------------------------------------------- #
@@ -200,7 +320,6 @@ def test_evaluate_gates_dead_run_signature() -> None:
             "within_clip_token_cos": 1.0,
             "dose_ratio_mean": 0.00005,
             "utilization": 0.0001,
-            "text_rescue": 0.001,  # positive: plan does NOT rescue null-text loss
             "branch_scale_max": 0.0012,
             "grad_norms": {"proj_w": 0.0, "resampler": 0.0},
         }
@@ -211,7 +330,6 @@ def test_evaluate_gates_dead_run_signature() -> None:
     assert gates["dose_ratio_mean"]["passed"] is None  # monitor-only: never a fail
     assert gates["dose_ratio_mean"]["value"] == 0.00005  # but still reported
     assert gates["utilization"]["passed"] is False
-    assert gates["text_rescue"]["passed"] is False
     assert gates["branch_scale_max"]["passed"] is False
     assert gates["grad_norms"]["passed"] is False
 
@@ -224,7 +342,6 @@ def test_evaluate_gates_healthy_run() -> None:
             "within_clip_token_cos": 0.7,
             "dose_ratio_mean": 0.05,
             "utilization": 0.02,
-            "text_rescue": -0.008,  # negative: plan reduces null-text loss
             "branch_scale_max": 0.02,
             "grad_norms": {"proj_w": 0.5, "resampler": 2.0, "v_vlm": 0.9},
         }
@@ -274,8 +391,7 @@ def test_kill_profile_rejects_broken_plumbing() -> None:
 
 
 def test_evaluate_gates_early_steps_not_applicable() -> None:
-    records = [{"step": 500, "utilization": 0.0, "text_rescue": 0.0, "branch_scale_max": 0.0}]
+    records = [{"step": 500, "utilization": 0.0, "branch_scale_max": 0.0}]
     gates = evaluate_gates(records, profile="triage")
     assert gates["utilization"]["passed"] is None  # too early to judge
-    assert gates["text_rescue"]["passed"] is None
     assert gates["branch_scale_max"]["passed"] is None

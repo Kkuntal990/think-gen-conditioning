@@ -21,6 +21,13 @@
 #     --gt-base PATH     Bench root (default /outputs/vbvr-bench).
 #     --model-dir PATH   HF-prefetched base weights (default /outputs/models/Wan2.2-TI2V-5B).
 #     --vlm-model-id ID  Frozen VLM (default Qwen/Qwen3-VL-8B-Thinking).
+#     --plan-cfg MODE    nested (default; Form A plan-marginal guidance, 3 forwards/step)
+#                        | legacy (plan in both CFG passes — the old protocol; A/B arm).
+#     --plan-cfg-scale S s_P for nested mode (script default 1.5; 0 = exact baseline
+#                        text-CFG; sweep {1.0,1.5,2.0}). Invalid with --plan-cfg legacy.
+#     --cfg-scale S      s_T text CFG scale (script default 5.0 = Wan TI2V default).
+#     --refit-feature-mean N  Old-ckpt fallback: refit connector.feature_mean from N
+#                        caches (requires --vlm-cache-root). Default: hard-exit if zero.
 #     --max-wait SECONDS Scorer's wait for gen (default 43200 = 12h).
 #     --gen-only         Apply only the gen Job. --score-only: only the score Job.
 #     --no-stage         Skip re-staging source. --dry-run: render + validate only.
@@ -34,6 +41,7 @@ GT_BASE="/outputs/vbvr-bench"
 MODEL_DIR="/outputs/models/Wan2.2-TI2V-5B"
 VLM_MODEL_ID="Qwen/Qwen3-VL-8B-Thinking"
 VLM_CACHE_ROOT=""   # if set, eval reads pre-extracted features from here (no VLM loaded)
+PLAN_CFG="nested" PLAN_CFG_SCALE="" CFG_SCALE="" REFIT_FEATURE_MEAN=""   # plan-direction CFG knobs
 MAX_WAIT_SECONDS="43200"
 MODE="all" STAGE=1 DRY_RUN=""
 STAGER="think-gen-jupyter"   # persistent helper pod (mounts /outputs); vlmcond-stager is gone
@@ -53,12 +61,16 @@ while [ $# -gt 0 ]; do
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
     --vlm-model-id) VLM_MODEL_ID="$2"; shift 2 ;;
     --vlm-cache-root) VLM_CACHE_ROOT="$2"; shift 2 ;;   # pre-extracted features dir (parity, no VLM at eval)
+    --plan-cfg) PLAN_CFG="$2"; shift 2 ;;
+    --plan-cfg-scale) PLAN_CFG_SCALE="$2"; shift 2 ;;
+    --cfg-scale) CFG_SCALE="$2"; shift 2 ;;
+    --refit-feature-mean) REFIT_FEATURE_MEAN="$2"; shift 2 ;;
     --max-wait) MAX_WAIT_SECONDS="$2"; shift 2 ;;
     --gen-only) MODE="gen"; shift ;;
     --score-only) MODE="score"; shift ;;
     --no-stage) STAGE=0; shift ;;
     --dry-run) DRY_RUN="--dry-run=client"; shift ;;
-    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;   # header comment block (lines 2-33)
     *) echo "ERROR: unknown arg '$1'" >&2; exit 2 ;;
   esac
 done
@@ -73,11 +85,35 @@ case "$GPU" in
   a100)     PRIORITY="" ;;   # priority-0: <=8 A100 via a100-limit quota (no opportunistic)
   *) echo "ERROR: --gpu must be rtxa6000 or a100" >&2; exit 2 ;;
 esac
+case "$PLAN_CFG" in
+  nested|legacy) ;;
+  *) echo "ERROR: --plan-cfg must be nested or legacy" >&2; exit 2 ;;
+esac
+if [ "$PLAN_CFG" = "legacy" ] && [ -n "$PLAN_CFG_SCALE" ]; then
+  echo "ERROR: --plan-cfg-scale only applies to --plan-cfg nested (legacy has no plan scale)" >&2
+  exit 2
+fi
+if [ -n "$REFIT_FEATURE_MEAN" ] && [ "$REFIT_FEATURE_MEAN" != "0" ] && [ -z "$VLM_CACHE_ROOT" ]; then
+  echo "ERROR: --refit-feature-mean needs --vlm-cache-root (the training cache dir)" >&2
+  exit 2
+fi
+
+# Plan-CFG args are injected into the rendered gen command at an exact template
+# anchor ('--limit @@LIMIT@@'); refuse to render if the template drifted.
+PLAN_ARGS="--plan-cfg $PLAN_CFG"
+if [ -n "$PLAN_CFG_SCALE" ]; then PLAN_ARGS="$PLAN_ARGS --plan-cfg-scale $PLAN_CFG_SCALE"; fi
+if [ -n "$CFG_SCALE" ]; then PLAN_ARGS="$PLAN_ARGS --cfg-scale $CFG_SCALE"; fi
+if [ -n "$REFIT_FEATURE_MEAN" ]; then PLAN_ARGS="$PLAN_ARGS --refit-feature-mean $REFIT_FEATURE_MEAN"; fi
 
 : "${TOTAL_SHARDS:=$NUM_SHARDS}"   # default global shard count = this job's pod count
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 K8S_DIR="$ROOT/k8s"
 SRC_DEST="/outputs/think-gen-vlmcond-src"
+
+grep -qF -- '--limit @@LIMIT@@' "$K8S_DIR/job-vbvr-eval-gen-vlmcond.yaml" || {
+  echo "ERROR: gen template lost the '--limit @@LIMIT@@' anchor; cannot inject plan-CFG args" >&2
+  exit 2
+}
 
 if [ "$STAGE" = 1 ] && [ -z "$DRY_RUN" ]; then
   echo "=== stage source -> PVC:$SRC_DEST (via $STAGER) ==="
@@ -88,7 +124,10 @@ if [ "$STAGE" = 1 ] && [ -z "$DRY_RUN" ]; then
 fi
 
 render_gen() {
-  sed -e "s|@@RUN_NAME@@|$RUN_NAME|g" -e "s|@@NUM_SHARDS@@|$NUM_SHARDS|g" \
+  # First expression rides on the exact '--limit @@LIMIT@@' anchor (checked above)
+  # to append the plan-CFG args; the later @@LIMIT@@ substitution then fills both.
+  sed -e "s|--limit @@LIMIT@@|--limit @@LIMIT@@ $PLAN_ARGS|" \
+      -e "s|@@RUN_NAME@@|$RUN_NAME|g" -e "s|@@NUM_SHARDS@@|$NUM_SHARDS|g" \
       -e "s|@@CKPT@@|$CKPT|g" -e "s|@@VLM_MODEL_ID@@|$VLM_MODEL_ID|g" \
       -e "s|@@VLM_CACHE_ROOT@@|$VLM_CACHE_ROOT|g" \
       -e "s|@@NAME_SUFFIX@@|$NAME_SUFFIX|g" -e "s|@@SHARD_OFFSET@@|$SHARD_OFFSET|g" -e "s|@@TOTAL_SHARDS@@|$TOTAL_SHARDS|g" \
@@ -103,7 +142,7 @@ render_score() {
       "$K8S_DIR/job-vbvr-eval-score.yaml"
 }
 
-echo "=== eval-vlmcond run='$RUN_NAME' ckpt='$CKPT' gpu=$GPU shards=$NUM_SHARDS limit=$LIMIT ==="
+echo "=== eval-vlmcond run='$RUN_NAME' ckpt='$CKPT' gpu=$GPU shards=$NUM_SHARDS limit=$LIMIT plan-cfg: $PLAN_ARGS ==="
 case "$MODE" in
   all)   render_gen | kubectl apply -n "$NS" $DRY_RUN -f -
          render_score | kubectl apply -n "$NS" $DRY_RUN -f - ;;

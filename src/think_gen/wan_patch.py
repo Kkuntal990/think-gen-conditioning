@@ -33,6 +33,7 @@ import torch
 from torch import nn
 
 from think_gen.connector import VLMWanConnector
+from think_gen.plan_cfg import PlanCFGDriftError
 
 # DiffSynth column key (metadata.csv) → loaded by LoadTorchPickle → arrives in
 # model_fn kwargs under this name (see scripts/train wiring).
@@ -78,6 +79,10 @@ class DecoupledVLMCrossAttn(nn.Module):
         self.scale = nn.Parameter(torch.full((dim,), 0.01))  # per-channel LayerScale dose
         self._warm_start_and_zero_init()
         self.vlm_tokens: torch.Tensor | None = None
+        # Legacy CFG compat: [1,N,d] tokens silently broadcast to a batched query
+        # (how the plan leaks into a batched cond+uncond pass). Nested plan-CFG
+        # eval sets this False so any batched plan-on pass fails loudly instead.
+        self.allow_broadcast: bool = True
         self.monitor = None  # ConditioningMonitor (main rank only); plain attr, not a submodule
         self.block_index: int = -1  # set by attach_vlm_branches (for metric labelling)
         self.timestep: float | None = None  # diffusion t of the current forward (set by model_fn)
@@ -109,6 +114,13 @@ class DecoupledVLMCrossAttn(nn.Module):
             # Training is batch-1; inference may batch CFG (cond+uncond) into [2,…].
             # Broadcast the single-clip VLM tokens to the denoising batch. (Identity
             # when q is batch-1, so training behaviour is unchanged.)
+            if not self.allow_broadcast:
+                raise PlanCFGDriftError(
+                    f"refusing to broadcast [1,N,d] VLM tokens to a batch-{q.shape[0]} "
+                    "query: nested plan-CFG runs plan-on passes strictly at batch 1; a "
+                    "batched pass (cfg_merge?) would leak the plan into the CFG uncond "
+                    "row. Use --plan-cfg legacy for the old broadcast behaviour."
+                )
             tokens = tokens.expand(q.shape[0], -1, -1)
         k_vlm = self.norm_k_vlm(self.k_vlm(tokens))
         v_vlm = self.v_vlm(tokens)
@@ -181,6 +193,21 @@ class VLMConditioner(nn.Module):
         self.monitor = None  # ConditioningMonitor (main rank only); shared with branches
         self.disabled = False  # no-VLM control: force tokens=None while KEEPING the
         # vlm_feature kwarg present (deleting it breaks DiffSynth's parse_extra_inputs)
+        # S2 Fix A: an optional AnchorLosses module (registered as a submodule so its
+        # head params move with the pipe and are optimized/checkpointed). When set, an
+        # anchor loss is computed on the connector output every REAL training forward
+        # (grad enabled, features present, monitor not suspended), stashed here, and
+        # popped+added to the flow-matching loss by wrap_forward_with_aux — compute
+        # once, add once. Runs on EVERY rank (ZeRO-2 replicates params).
+        self.anchor: Any = None  # AnchorLosses | None (duck-typed: has .compute/.last)
+        self._aux_loss: torch.Tensor | None = None
+        self._anchor_step = 0  # local step counter (one aux compute per training step)
+
+    def pop_aux_loss(self) -> torch.Tensor | None:
+        """Return the stashed anchor loss and clear it (compute-once, add-once)."""
+        aux = self._aux_loss
+        self._aux_loss = None
+        return aux
 
     def set_features(
         self,
@@ -207,11 +234,46 @@ class VLMConditioner(nn.Module):
             if token_mask is not None and token_mask.dim() == 1:
                 token_mask = token_mask.unsqueeze(0)
             tokens = self.connector(hidden, token_region, stage_mask, token_mask)
+            self._maybe_compute_aux(tokens, hidden, token_region)
         if tokens is not None and self.monitor is not None and self.monitor.measuring:
             self.monitor.record_connector(tokens)
         for branch in self.branches:
             branch.vlm_tokens = tokens
         return tokens
+
+    def _maybe_compute_aux(
+        self,
+        tokens: torch.Tensor,
+        hidden: torch.Tensor,
+        token_region: torch.Tensor | None = None,
+    ) -> None:
+        """Compute + stash the anchor (aux) loss on the connector output (S2 Fix A).
+
+        Only on a REAL training forward: ``self.anchor`` is set, grad is enabled and
+        the connector output requires grad, the monitor is not suspended (text-rescue
+        probe), and no aux value is already stashed for this step (the utilization
+        counterfactual RE-STASHES features under grad — this guard makes the compute
+        happen exactly once per step). The target is the clip's pooled centered VLM
+        feature (frozen); ``token_region`` is threaded through so a reasoning-only
+        connector pools the target over reasoning tokens only (matched to its input).
+        Attaching here — outside the checkpointed ``dit.blocks`` — avoids the
+        grad-checkpointing trap that would silently zero a per-block loss.
+        """
+        if self.anchor is None or self._aux_loss is not None:
+            return
+        if not (torch.is_grad_enabled() and getattr(tokens, "requires_grad", False)):
+            return
+        if self.monitor is not None and getattr(self.monitor, "_suspended", False):
+            return
+        assert tokens.requires_grad, (
+            "connector output must require grad when the anchor loss is active "
+            "(grad-checkpointing attach-point check)"
+        )
+        target = self.connector.pooled_input_target(hidden, token_region).detach()
+        self._aux_loss = self.anchor.compute(tokens, target, self._anchor_step)
+        self._anchor_step += 1
+        if self.monitor is not None and self.monitor.measuring:
+            self.monitor.record_anchor(getattr(self.anchor, "last", None))
 
 
 def _extract_timestep(kwargs: dict[str, Any]) -> float | None:
@@ -298,6 +360,12 @@ def patch_wan_pipeline(
 
     def model_fn(*args: Any, **kwargs: Any) -> Any:
         feat = kwargs.pop(feature_key, None)
+        # Per-sample plan dropout (condition-dropout table §2): the dataset wrapper
+        # tags the feature dict with __drop_plan__ but KEEPS its tensors (so
+        # DiffSynth's transfer_data_to_device still moves them). Treat it as the same
+        # null-plan bypass as the probe below — the branch falls back to baseline.
+        if isinstance(feat, dict) and feat.get("__drop_plan__"):
+            feat = None
         # Null the plan for the probe's null-plan forward WITHOUT dropping the key
         # upstream (parse_extra_inputs indexes data[feature_key]); the branch then
         # bypasses to baseline exactly as the utilization counterfactual does.

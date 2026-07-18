@@ -65,80 +65,10 @@ import datetime
 import functools
 import logging
 import os
-import random
 import sys
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
-
-
-class _TextDropoutDataset:
-    """Wrap a dataset so each item's ``prompt`` is emptied with probability ``p``.
-
-    ControlNet-style text dropout (the S1 sweep axis): on a dropped sample the umT5
-    prompt becomes ``""`` (the empty/negative embedding, same as CFG uncond), so the
-    ONLY route to the semantics is the VLM branch — the pressure that stops the
-    redundant branch from being muted. Emptying the string (not deleting the key)
-    keeps DiffSynth's ``parse_extra_inputs`` happy. Module-level + picklable for the
-    clean-resume spawn DataLoader workers; each worker's RNG diverges naturally.
-    """
-
-    def __init__(self, base: object, p: float) -> None:
-        self.base = base
-        self.p = p
-
-    def __len__(self) -> int:
-        return len(self.base)
-
-    def __getitem__(self, i: int):
-        d = self.base[i]
-        if self.p > 0 and isinstance(d, dict) and "prompt" in d and random.random() < self.p:
-            d = dict(d)
-            d["prompt"] = ""
-        return d
-
-    def __getattr__(self, name: str):
-        # Delegate anything we don't define to the wrapped dataset — DiffSynth's
-        # runner reads ``dataset.load_from_cache`` (a bool flag), and any other
-        # dataset-protocol attribute must pass through too. Iteration still goes
-        # via the DataLoader -> our __getitem__, so text-dropout is preserved.
-        # Read base from __dict__ to avoid recursing through __getattr__ before it
-        # is set (e.g. while a spawn worker unpickles this wrapper).
-        try:
-            base = self.__dict__["base"]
-        except KeyError:  # pragma: no cover - only during half-built unpickle
-            raise AttributeError(name) from None
-        return getattr(base, name)
-
-
-def _run_text_rescue_probe(net, probe: dict, monitor, seed: int = 20260710) -> tuple:
-    """Two seeded no-grad forwards of a fixed sample with the text dropped.
-
-    Returns ``(loss_null_text_plan, loss_null_text_null_plan)``. Both forwards drop
-    the text (``prompt=""``) and use the SAME noise + timestep (``FlowMatchSFTLoss``
-    draws both from torch's global RNG, so re-seeding before each call aligns them),
-    leaving the plan the ONLY difference — the decisive semantic test. The plan is
-    nulled via ``monitor._null_plan`` (model_fn stashes None) rather than by popping
-    the feature key, because DiffSynth's parse_extra_inputs indexes the data dict.
-    ``net`` must be the UNWRAPPED module (not the DeepSpeed engine) so the extra
-    forwards raise no engine-level collectives; ZeRO-2 keeps params replicated, so a
-    main-rank-only forward is safe (same as the utilization counterfactual). The
-    caller suspends the monitor (no dose/util/tick) and saves/restores RNG state.
-    """
-    import torch
-
-    d = dict(probe)
-    d["prompt"] = ""  # null text for both forwards
-    try:
-        monitor._null_plan = False  # plan present
-        torch.manual_seed(seed)
-        loss_plan = float(net(d))
-        monitor._null_plan = True  # plan nulled (key kept for parse_extra_inputs)
-        torch.manual_seed(seed)
-        loss_null = float(net(dict(d)))
-    finally:
-        monitor._null_plan = False
-    return loss_plan, loss_null
 
 
 def _read_first_vlm_feature(metadata_path: str) -> str:
@@ -184,7 +114,18 @@ def main() -> None:
     import torch
     import train as ds_train  # DiffSynth example module (import does not run __main__)
 
+    from think_gen.conditioning import reasoning_token_mask
     from think_gen.connector import VLMWanConnector
+    from think_gen.train_support import (
+        COND_DROPOUT_TABLES,
+        CondDropoutDataset,
+        _infer_cell,
+        build_param_groups,
+        describe_cond_dropout_table,
+        install_image_dropout,
+        validate_cond_dropout_table,
+        wrap_forward_with_aux,
+    )
     from think_gen.wan_patch import (
         default_inject_layers,
         patch_wan_pipeline,
@@ -249,27 +190,72 @@ def main() -> None:
         "their calib shards at different times on uneven nodes.",
     )
     parser.add_argument(
-        "--text_dropout",
-        type=float,
-        default=0.0,
-        help="Prob. of emptying the umT5 prompt per sample (ControlNet-style; the S1 "
-        "sweep axis). 0 = arm A (plumbing only); 0.5 = arm B (force the plan to carry "
-        "semantics when text is dropped).",
+        "--cond_dropout",
+        action="store_true",
+        help="Enable the condition-dropout table (S2 §2, the DEFAULT recipe): per-sample "
+        "null text/image/plan across 8 cells incl. the plan-only forcing cell that is "
+        "the only source of demand for the plan.",
     )
     parser.add_argument(
-        "--text_rescue_every",
-        type=int,
-        default=0,
-        help="Cadence (steps) of the DECISIVE text-rescue probe on the main rank: a "
-        "fixed sample forwarded twice under no_grad with the text dropped — once with "
-        "the plan, once with the plan nulled — same seeded noise/timestep. Records "
-        "text_rescue = loss(null_text, plan) - loss(null_text, null_plan); NEGATIVE "
-        "means the plan carries usable semantics. 0 disables. Rounded UP to a multiple "
-        "of --metrics_every so every flushed record carries a fresh value.",
+        "--cond_dropout_table",
+        default="default",
+        help="Named condition-dropout table (only used with --cond_dropout). "
+        "'default' = the running-baseline recipe (byte-identical to today); "
+        "'rv1' = the recalibrated reasoning-only table (marginals text/image/plan = "
+        "0.65/0.65/0.70; plan-forcing cell 0.10). Pairs with --reasoning_only.",
+    )
+    parser.add_argument(
+        "--reasoning_only",
+        action="store_true",
+        help="Mask the VLM features to the reasoning (THINK) tokens only: the connector "
+        "attends solely to the plan's reasoning hidden states (dropping the image + "
+        "instruction regions), and the calibration mean is fit over the SAME tokens. "
+        "Default off = every token attended (byte-identical to today). Round-trips to "
+        "eval via a registered buffer in the checkpoint.",
+    )
+    parser.add_argument(
+        "--anchor",
+        action="store_true",
+        help="Enable the S2 Fix A anchor losses (align + dispersive-vs-queue + VICReg "
+        "belt) on the connector output, upstream of the per-block gate.",
+    )
+    parser.add_argument("--anchor_warmup", type=int, default=1000)
+    parser.add_argument("--anchor_lambda_align", type=float, default=0.5)
+    parser.add_argument("--anchor_lambda_disp", type=float, default=0.5)
+    parser.add_argument("--anchor_tau", type=float, default=1.0)
+    parser.add_argument("--anchor_vicreg_gamma", type=float, default=1.0)
+    parser.add_argument("--anchor_vicreg_weight", type=float, default=0.16)
+    parser.add_argument("--anchor_queue", type=int, default=2048)
+    parser.add_argument(
+        "--fixed_scale",
+        type=float,
+        default=None,
+        help="Freeze the per-block LayerScale gate at this constant (not trained) instead "
+        "of learning it. Removes the gate as a mute pathway and pins the branch's effective "
+        "learning rate; the branch still grows via out_vlm/v_vlm. E.g. 0.01 = the init value.",
+    )
+    parser.add_argument(
+        "--anchor_disp_normalize",
+        action="store_true",
+        help="S2 fix A1: ℓ2-normalize pooled output + queue before the dispersive "
+        "distance (angular repulsion), removing the norm-growth shortcut that pays for "
+        "within-clip token collapse. A2 (disp off) = --anchor_lambda_disp 0.",
     )
     args = parser.parse_args()
     if args.task not in ("sft", "sft:train"):
         raise SystemExit(f"VLM-cond wrapper supports task=sft, got {args.task!r}")
+
+    # Resolve + validate the condition-dropout table by name (fail loudly at launch on
+    # a bad name/table, not silently mid-run). 'default' aliases the running-baseline
+    # table object, so CondDropoutDataset(dataset, cond_dropout_table) is byte-identical
+    # to the pre-flag CondDropoutDataset(dataset) call.
+    if args.cond_dropout_table not in COND_DROPOUT_TABLES:
+        raise SystemExit(
+            f"--cond_dropout_table {args.cond_dropout_table!r} unknown; "
+            f"valid names: {sorted(COND_DROPOUT_TABLES)}"
+        )
+    cond_dropout_table = COND_DROPOUT_TABLES[args.cond_dropout_table]
+    validate_cond_dropout_table(cond_dropout_table)
 
     vlm_base = args.vlm_cache_base or args.dataset_base_path
 
@@ -316,9 +302,13 @@ def main() -> None:
             "vlm_feature": functools.partial(_load_vlm_feature, vlm_base=vlm_base)
         },
     )
-    if args.text_dropout > 0:  # S1 arm B: force the plan to carry semantics
-        dataset = _TextDropoutDataset(dataset, args.text_dropout)
-        logger.info("text dropout enabled: p=%.2f (prompt -> '' per sample)", args.text_dropout)
+    if args.cond_dropout:  # S2 §2 default recipe: the condition-dropout table
+        dataset = CondDropoutDataset(dataset, cond_dropout_table)
+        logger.info(
+            "condition-dropout table enabled (S2 §2), name=%s: per-sample text/image/plan "
+            "nulling across 8 cells incl. the plan-only forcing cell",
+            args.cond_dropout_table,
+        )
 
     # --- Model: identical WanTrainingModule construction ---
     model = ds_train.WanTrainingModule(
@@ -366,7 +356,11 @@ def main() -> None:
         two_stage,
     )
     connector = VLMWanConnector(
-        d_vlm=d_vlm, n_tap_layers=n_tap, d_dit=pipe.dit.dim, num_latents=args.vlm_num_latents
+        d_vlm=d_vlm,
+        n_tap_layers=n_tap,
+        d_dit=pipe.dit.dim,
+        num_latents=args.vlm_num_latents,
+        reasoning_only=args.reasoning_only,
     ).to(dev, dt)
 
     # Fit the per-dim calibration mean (centering) over a sample of caches BEFORE
@@ -395,9 +389,15 @@ def main() -> None:
 
         def _stream_shard():
             for r in shard:
-                yield torch.load(
-                    os.path.join(vlm_base, r), map_location="cpu", weights_only=False
-                )["hidden"]
+                rec = torch.load(os.path.join(vlm_base, r), map_location="cpu", weights_only=False)
+                h = rec["hidden"]  # [L, T, d_vlm]
+                if args.reasoning_only:
+                    # Fit centering over the SAME tokens the connector attends: SELECT
+                    # (not zero) the reasoning columns so partial_feature_sum's
+                    # n_tokens (h.shape[1]) counts only kept tokens → correct mean.
+                    keep = reasoning_token_mask(rec["token_region"])  # [T] bool
+                    h = h[:, keep, :]
+                yield h
 
         total, n_tokens, n_caches = connector.partial_feature_sum(_stream_shard())
         if accelerator.num_processes > 1:
@@ -405,9 +405,9 @@ def main() -> None:
 
             # Pack [sum.flatten(), n_tokens] into one fp64 tensor for a single
             # all-reduce on the default PG (raised timeout absorbs node skew).
-            packed = torch.cat(
-                [total.reshape(-1), total.new_tensor([float(n_tokens)])]
-            ).to(accelerator.device)
+            packed = torch.cat([total.reshape(-1), total.new_tensor([float(n_tokens)])]).to(
+                accelerator.device
+            )
             dist.all_reduce(packed, op=dist.ReduceOp.SUM)
             total = packed[:-1].reshape(total.shape).cpu()
             n_tokens = int(packed[-1].item())
@@ -441,6 +441,38 @@ def main() -> None:
     for i in pipe.vlm_inject_layers:  # newly-added branch params start on CPU/fp32
         pipe.dit.blocks[i].cross_attn.to(dev, dt)
 
+    # S2 Fix A: attach the anchor losses to the conditioner (registered submodule →
+    # head params move with the pipe and are optimized/checkpointed). Kept fp32
+    # (compute is fp32 internally). Runs on EVERY rank (ZeRO-2 replicates params).
+    if args.anchor:
+        from think_gen.anchor_losses import AnchorLosses
+
+        anchor = AnchorLosses(
+            d_dit=pipe.dit.dim,
+            d_vlm=d_vlm,
+            lambda_align=args.anchor_lambda_align,
+            lambda_disp=args.anchor_lambda_disp,
+            tau=args.anchor_tau,
+            vicreg_gamma=args.anchor_vicreg_gamma,
+            vicreg_weight=args.anchor_vicreg_weight,
+            warmup_steps=args.anchor_warmup,
+            queue_size=args.anchor_queue,
+            normalize_disp=args.anchor_disp_normalize,
+        ).to(dev)
+        pipe.vlm_conditioner.anchor = anchor
+        if accelerator.is_main_process:
+            logger.info(
+                "anchor losses enabled: align=%.2f disp=%.2f(warmup %d, queue %d, "
+                "normalize=%s) vicreg=%.3f(gamma %.2f)",
+                args.anchor_lambda_align,
+                args.anchor_lambda_disp,
+                args.anchor_warmup,
+                args.anchor_queue,
+                args.anchor_disp_normalize,
+                args.anchor_vicreg_weight,
+                args.anchor_vicreg_gamma,
+            )
+
     if args.vlm_train_mode == "bridge":
         set_vlm_conditioning_trainable(model)  # freeze DiT; train connector + branches only
     elif args.vlm_train_mode == "lora":
@@ -460,6 +492,80 @@ def main() -> None:
         for p in connector.parameters():  # DiT already trainable (trainable_models=dit)
             p.requires_grad_(True)
 
+    # Optional: pin the per-block LayerScale gate to a constant (IP-Adapter-style fixed
+    # injection strength) instead of learning it. Runs AFTER the trainable-mode setup so
+    # it overrides the requires_grad_(True) set there. A frozen scale is then skipped by
+    # build_param_groups / the optimizer and by the keepalive requires_grad filter; it is
+    # still exported (export_trainable_state_dict keeps ".cross_attn.scale") so the eval
+    # loader reconstructs the exact value.
+    if args.fixed_scale is not None:
+        for i in pipe.vlm_inject_layers:
+            br = pipe.dit.blocks[i].cross_attn
+            with torch.no_grad():
+                br.scale.fill_(args.fixed_scale)
+            br.scale.requires_grad_(False)
+        if accelerator.is_main_process:
+            logger.info("branch LayerScale FROZEN at %.5f (not trained)", args.fixed_scale)
+
+    # Anchor head params are trainable in every mode (bridge already re-enabled them
+    # by the "vlm_conditioner." name match; full/lora need it explicit).
+    if args.anchor:
+        for p in pipe.vlm_conditioner.anchor.parameters():
+            p.requires_grad_(True)
+
+    # Forward-wrap: add the anchor aux loss (if any) AND a zero keep-alive over the
+    # VLM-side trainable params. The keep-alive is load-bearing for cond_dropout: on a
+    # plan-null sample the connector is bypassed and no aux runs, so in bridge mode
+    # (frozen DiT) the loss would depend on NO trainable param -> requires_grad=False
+    # -> backward() crashes within the first steps (~25% of samples null the plan).
+    # Installed AFTER the trainable-mode setup so it captures the final param set.
+    # Runs for every arm whenever the plan can be dropped or an anchor is attached.
+    if args.cond_dropout or args.anchor:
+        keepalive = list(connector.parameters())
+        for i in pipe.vlm_inject_layers:
+            br = pipe.dit.blocks[i].cross_attn
+            for m in (br.k_vlm, br.v_vlm, br.norm_k_vlm, br.out_vlm):
+                keepalive += list(m.parameters())
+            keepalive.append(br.scale)
+        if args.anchor:
+            keepalive += list(pipe.vlm_conditioner.anchor.parameters())
+        wrap_forward_with_aux(
+            model,
+            pipe.vlm_conditioner if args.anchor else None,
+            keepalive_params=keepalive,
+        )
+
+    # Image-null seam for the condition-dropout table: bind a parse_extra_inputs
+    # override that omits input_image when _drop_image is set (in-distribution
+    # pure-T2V for TI2V-5B). Also records the (T,I,P) cell.
+    if args.cond_dropout:
+        install_image_dropout(model, monitor=monitor)
+
+    # Per-cell dose stratification (build C): tag every branch dose sample with the
+    # (keep_text, keep_image, keep_plan) cell active in its forward, so the monitor can
+    # emit dose_by_cell. ONLY wired under --cond_dropout (the only recipe where cells
+    # vary) so a run without it never calls set_current_cell → dose_by_cell is omitted
+    # and the metrics record stays byte-identical. Outermost forward wrap: set the cell
+    # from the data dict before the inner forward (its model_fn records the dose), clear
+    # to None after so no stale cell leaks into the suspended rescue/util forwards. The
+    # grad-ckpt recompute + util counterfactual do not record tagged samples (record_
+    # branch runs only while monitor._in_forward is True and the plan is present).
+    if monitor is not None and args.cond_dropout:
+        _cell_inner_forward = model.forward
+
+        def _forward_with_cell(data, *a, **k):
+            if isinstance(data, dict):
+                try:
+                    monitor.set_current_cell(_infer_cell(data))
+                except Exception:  # pragma: no cover - stratification must never crash
+                    monitor.set_current_cell(None)
+            try:
+                return _cell_inner_forward(data, *a, **k)
+            finally:
+                monitor.set_current_cell(None)
+
+        model.forward = _forward_with_cell
+
     # Grad-norm capture without owning DiffSynth's runner loop (E0b path): hooks
     # accumulate per-group grad norms into the monitor, flushed on the next tick.
     # Exact under DDP/ZeRO-1 (unpartitioned grads); n/a under ZeRO-2.
@@ -472,11 +578,32 @@ def main() -> None:
     # scans so the connector (registered after DiffSynth's trainable-tracking) and the
     # new branch params are optimized AND checkpointed. Keep full key names so the
     # eval loader can rebuild the patched structure.
-    model.trainable_modules = lambda: [p for p in model.parameters() if p.requires_grad]
+    #
+    # trainable_modules now returns AdamW PARAM GROUPS (list of dicts): the runner's
+    # AdamW(model.trainable_modules(), lr, weight_decay=0.01) then excludes the
+    # LayerScale scale, all norm gains, and biases from weight decay (S2 §0 hygiene —
+    # wd is the only remaining force on the gate once the connector collapses).
+    model.trainable_modules = lambda: build_param_groups(model)
 
     def export_trainable_state_dict(state_dict, remove_prefix=None):
         want = {n for n, p in model.named_parameters() if p.requires_grad}
-        out = {k: v for k, v in state_dict.items() if k in want}
+        # feature_mean is a BUFFER, not a parameter, so the requires_grad filter drops
+        # it — but it is load-bearing preprocessing (the massive-activation centering,
+        # connector.py §feature_mean). The conditioned-eval loader rebuilds via
+        # load_state_dict(strict=False), so a missing feature_mean silently defaults to
+        # ZEROS = wrong inference (centering skipped). Keep it explicitly. (The anchor's
+        # queue buffers are deliberately NOT kept — they rebuild fresh on restart.)
+        # The connector's reasoning_only flag is a BUFFER (not a param) that the eval
+        # loader restores via load_state_dict to reproduce the exact train-time masking,
+        # so keep it too (self-describing checkpoint; missing → defaults to 0 = off).
+        out = {
+            k: v
+            for k, v in state_dict.items()
+            if k in want
+            or k.endswith(".feature_mean")
+            or k.endswith(".cross_attn.scale")
+            or k.endswith(".reasoning_only")
+        }
         if remove_prefix:
             out = {
                 (k[len(remove_prefix) :] if k.startswith(remove_prefix) else k): v
@@ -501,6 +628,40 @@ def main() -> None:
             n_train / 1e6,
         )
 
+    # Durable run self-documentation: the resolved dropout table + the key S2 knobs.
+    # Built on every rank (cheap dict; the wandb closure below reads it), logged +
+    # persisted only on the main rank. cfg = the table describe (name/cells/marginals)
+    # plus reasoning_only / train_mode / fixed_scale / disp mode.
+    cfg = describe_cond_dropout_table(cond_dropout_table, args.cond_dropout_table)
+    cfg["reasoning_only"] = bool(args.reasoning_only)
+    cfg["train_mode"] = args.vlm_train_mode
+    cfg["cond_dropout"] = bool(args.cond_dropout)
+    if args.fixed_scale is not None:
+        cfg["fixed_scale"] = args.fixed_scale
+    if args.anchor:
+        cfg["disp_mode"] = (
+            "angular"
+            if args.anchor_disp_normalize
+            else "off"
+            if args.anchor_lambda_disp == 0
+            else "raw"
+        )
+    if accelerator.is_main_process:
+        m = cfg["marginals"]
+        logger.info(
+            "run config: cond_dropout_table=%s (active=%s | marginals text=%.2f image=%.2f "
+            "plan=%.2f) reasoning_only=%s train_mode=%s",
+            args.cond_dropout_table,
+            args.cond_dropout,
+            m["text_present"],
+            m["image_present"],
+            m["plan_present"],
+            args.reasoning_only,
+            args.vlm_train_mode,
+        )
+        if monitor is not None:  # sink (b): durable in the metrics JSONL
+            monitor.record_run_config(cfg)
+
     # --- Logger + launch (the clean-resume-patched runner) ---
     model_logger = ds_train.ModelLogger(
         args.output_path,
@@ -511,44 +672,30 @@ def main() -> None:
         enable_wandb_log=args.enable_wandb_log,
         wandb_project=args.wandb_project,
     )
-    # Decisive text-rescue probe (main rank): wrap the logger's per-step hook so
-    # every `tr_every` steps a FIXED sample is forwarded twice with the text
-    # dropped — plan vs null-plan — logging text_rescue. tr_every is rounded up to
-    # a multiple of metrics_every so a probe always lands on a flush step (its
-    # value then appears in the next flushed record). Monitor suspended (no dose/
-    # util/tick) and RNG saved+restored so the training noise stream is untouched;
-    # runs on the unwrapped module (no DeepSpeed collectives) and never crashes
-    # training. metrics_every>0 here (monitor is not None), so no div-by-zero.
-    if monitor is not None and args.text_rescue_every > 0:
-        tr_every = args.metrics_every * max(1, -(-args.text_rescue_every // args.metrics_every))
-        probe_batch = dataset[0] if accelerator.is_main_process else None
-        _orig_on_step_end = model_logger.on_step_end
+    # Sink (c): push the run config to the wandb run's config once, on the FIRST
+    # on_step_end (wandb.init runs lazily inside the runner, so wandb.run is None here).
+    # Nested over whatever on_step_end currently is (original OR the rescue-probe wrap)
+    # so both fire; a logging failure must NEVER crash training (guarded try/except).
+    if accelerator.is_main_process and args.enable_wandb_log:
+        _prev_on_step_end = model_logger.on_step_end
+        _wandb_cfg_pushed = {"done": False}
 
-        def _on_step_end(acc, mdl, save_steps=None, **kwargs):
-            _orig_on_step_end(acc, mdl, save_steps=save_steps, **kwargs)
-            if not (acc.is_main_process and model_logger.num_steps % tr_every == 0):
-                return
-            cpu_rng = torch.get_rng_state()
-            cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
-            monitor._suspended = True
-            try:
-                lp, ln = _run_text_rescue_probe(acc.unwrap_model(mdl), probe_batch, monitor)
-                monitor.record_text_rescue(lp, ln)
-            except Exception as exc:  # aux probe must NEVER crash training
-                logger.warning(
-                    "text-rescue probe failed @ step %d: %r", model_logger.num_steps, exc
-                )
-            finally:
-                monitor._suspended = False
-                torch.set_rng_state(cpu_rng)
-                if cuda_rng is not None:
-                    torch.cuda.set_rng_state_all(cuda_rng)
+        def _on_step_end_wandb(acc, mdl, save_steps=None, **kwargs):
+            _prev_on_step_end(acc, mdl, save_steps=save_steps, **kwargs)
+            if not _wandb_cfg_pushed["done"]:
+                _wandb_cfg_pushed["done"] = True
+                try:
+                    import wandb
 
-        model_logger.on_step_end = _on_step_end
-        if accelerator.is_main_process:
-            logger.info(
-                "text-rescue probe: every %d steps (fixed sample, null-text +/- plan)", tr_every
-            )
+                    if wandb.run is not None:
+                        wandb.run.config.update(
+                            {"cond_dropout": cfg, "reasoning_only": bool(args.reasoning_only)},
+                            allow_val_change=True,
+                        )
+                except Exception:  # config logging must never crash training
+                    logger.warning("wandb run-config update failed (non-fatal)", exc_info=True)
+
+        model_logger.on_step_end = _on_step_end_wandb
 
     ds_train.launch_training_task(accelerator, dataset, model, model_logger, args=args)
 

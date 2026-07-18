@@ -23,12 +23,36 @@ TI2V-5B (d_dit 3072). The real d_vlm/n_tap are inferred from the cache at train 
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from pathlib import Path
 
 import torch
 from torch import nn
 
-from think_gen.conditioning import TokenRegion
+from think_gen.conditioning import TokenRegion, reasoning_token_mask
+
+
+def iter_cache_hidden(cache_root: Path, limit: int) -> Iterator[torch.Tensor]:
+    """Stream ``hidden`` ``[L, T, d_vlm]`` from up to ``limit`` extractor caches.
+
+    The generator counterpart to :meth:`VLMWanConnector.partial_feature_sum` /
+    :meth:`VLMWanConnector.fit_feature_mean`: caches (``.pt`` files under
+    ``cache_root``, the extractor's mirrored-layout output) are loaded **one at
+    a time** on CPU, so peak RAM stays one cache. File order is ``sorted`` so
+    the resulting calibration set — and thus the refitted ``feature_mean`` — is
+    deterministic across runs.
+
+    Args:
+        cache_root: extraction output root (e.g. ``/outputs/vbvr/vlm_cache``).
+        limit: maximum number of caches to yield (must be > 0).
+    """
+    count = 0
+    for path in sorted(cache_root.rglob("*.pt")):
+        if count >= limit:
+            return
+        rec = torch.load(path, map_location="cpu", weights_only=False)
+        yield rec["hidden"]
+        count += 1
 
 
 class _ResamplerBlock(nn.Module):
@@ -77,6 +101,12 @@ class VLMWanConnector(nn.Module):
             a bitmask 0..3 — bit0 prefill view, bit1 post-gen view, 3 = shared
             context — so 4 covers every value; index 0 is unused (no column is
             tagged 0). Ignored when ``stage_mask`` is absent (v1 caches).
+        reasoning_only: when ``True``, the resampler cross-attention (and the
+            anchor-loss pooled target) attend ONLY reasoning-region tokens
+            (:data:`~think_gen.conditioning.REASONING_REGIONS` = THINK), dropping
+            image/instruction context. Persisted as a registered buffer so the
+            eval loader reconstructs the exact masking from the checkpoint alone.
+            Defaults to ``False`` → byte-for-byte identical to the all-token path.
     """
 
     def __init__(
@@ -90,6 +120,7 @@ class VLMWanConnector(nn.Module):
         ffn_mult: int = 4,
         num_regions: int = len(TokenRegion),
         num_stages: int = 4,
+        reasoning_only: bool = False,
     ) -> None:
         super().__init__()
         if d_dit % num_heads != 0:
@@ -98,6 +129,14 @@ class VLMWanConnector(nn.Module):
         self.n_tap_layers = n_tap_layers
         self.d_dit = d_dit
         self.num_latents = num_latents
+
+        # Reasoning-only masking flag, stored as a 0-dim long BUFFER (not a plain
+        # attribute) so it round-trips through the checkpoint: the conditioned-eval
+        # loader rebuilds the connector and restores this via load_state_dict,
+        # reproducing the exact train-time masking with no extra wiring. 0 (default)
+        # keeps every token → identical to the pre-flag behavior; 1 keeps only the
+        # reasoning-region tokens (see forward / pooled_input_target).
+        self.register_buffer("reasoning_only", torch.tensor(int(reasoning_only), dtype=torch.long))
 
         # Per-layer per-dim CALIBRATION MEAN of the raw VLM features, subtracted
         # BEFORE the projection. This is the load-bearing preprocessing (probe-
@@ -204,6 +243,39 @@ class VLMWanConnector(nn.Module):
         self.set_feature_mean_from_sum(total, n_tokens)
         return n_caches, n_tokens
 
+    def pooled_input_target(
+        self, hidden: torch.Tensor, token_region: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Pooled centered VLM feature per clip → the anchor-loss target.
+
+        Centers the raw features with the fitted :attr:`feature_mean` (same as
+        :meth:`forward`), then pools over layers ``L`` and tokens ``T``:
+        ``[B, L, T, d_vlm] → [B, d_vlm]``. This pooled feature is verifiably
+        discriminative (kNN 90-100%), so aligning the connector output toward it
+        makes a clip-invariant constant output strictly suboptimal (S2 Fix A). The
+        target is meant to be used detached (a frozen regression target).
+
+        When :attr:`reasoning_only` is set AND ``token_region`` is supplied, the
+        pool is restricted to reasoning-region tokens only (masked mean over the
+        VALID ``(L, T)`` positions), so the align target matches the reasoning-only
+        cross-attention input. Otherwise (flag 0, or no ``token_region``) the exact
+        all-token mean is preserved — byte-identical to the pre-flag numerics.
+        """
+        feature_mean = self.get_buffer("feature_mean")
+        hidden = hidden - feature_mean.to(hidden.dtype)[None, :, None, :]
+        if bool(self.reasoning_only) and token_region is not None:
+            # True = keep; mask over tokens, then mean over VALID (L, T) positions
+            # only (do not average in the masked-out tokens).
+            keep = reasoning_token_mask(token_region).to(hidden.dtype)  # [B, T]
+            w = keep[:, None, :, None]  # [B, 1, T, 1] → broadcasts over L and d
+            num = (hidden * w).sum(dim=(1, 2))  # [B, d_vlm]
+            # valid position count = n_valid tokens × L layers
+            count = (keep.sum(dim=1) * hidden.shape[1]).clamp_min(1.0)  # [B]
+            pooled: torch.Tensor = num / count[:, None]
+        else:
+            pooled = hidden.mean(dim=(1, 2))
+        return pooled
+
     def forward(
         self,
         hidden: torch.Tensor,
@@ -224,6 +296,9 @@ class VLMWanConnector(nn.Module):
             token_mask: optional ``[B, T]`` bool, ``True`` = valid (for padded
                 batches, or to ablate a view — e.g. hide post-gen-only columns).
                 With DiffSynth's per-GPU batch of 1 this is otherwise unneeded.
+                When :attr:`reasoning_only` is set and this is ``None``, it is
+                synthesized as the reasoning keep-mask; an explicitly passed
+                ``token_mask`` always wins (caller override).
 
         Returns:
             ``[B, num_latents, d_dit]`` conditioning tokens.
@@ -231,6 +306,13 @@ class VLMWanConnector(nn.Module):
         b, layers, t, _ = hidden.shape
         if layers != self.n_tap_layers:
             raise ValueError(f"expected L={self.n_tap_layers} tapped layers, got {layers}")
+
+        # Reasoning-only: attend ONLY reasoning-region tokens by feeding the
+        # resampler cross-attention a keep-mask. Only when no explicit token_mask
+        # was passed (the caller override wins) and the flag is set → flag 0 keeps
+        # token_mask None and the path below is byte-identical to before.
+        if token_mask is None and bool(self.reasoning_only):
+            token_mask = reasoning_token_mask(token_region)
 
         # Center raw features per-layer per-dim (kills the massive-activation
         # constant) BEFORE projecting. No-op until feature_mean is fitted.

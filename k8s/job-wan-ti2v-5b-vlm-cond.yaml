@@ -43,7 +43,7 @@ spec:
         - |
           set -e
           set -o pipefail
-          SRC=/outputs/think-gen-vlmcond-src
+          SRC=@@SRC_DEST@@
           export PYTHONPATH="${SRC}/src"
           echo "=== GPU ==="; nvidia-smi -L
           apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
@@ -68,7 +68,7 @@ spec:
           # === Metadata CSV (video, prompt, vlm_feature) — REUSE if already built ===
           # The build stat-checks every base clip's cache on cephfs (~45 min for 100k,
           # GPUs idle meanwhile). Its content depends ONLY on (base_metadata,
-          # cache_root, limit) — not the arm/mode/text_dropout — so a prior run's CSV
+          # cache_root, limit) — not the arm/mode — so a prior run's CSV
           # is reusable and the launcher points arms at ONE shared canonical path.
           # Build to a temp path + atomic mv so a concurrent arm never reads a
           # half-written file, and a partial/aborted build is never mistaken for a
@@ -145,9 +145,8 @@ spec:
             --vlm_train_mode ${VLM_TRAIN_MODE} \
             --vlm_num_latents ${VLM_NUM_LATENTS} \
             --metrics_every ${METRICS_EVERY:-100} \
-            --metrics_util_every ${METRICS_UTIL_EVERY:-500} \
-            --text_rescue_every ${TEXT_RESCUE_EVERY:-${METRICS_EVERY:-100}} \
-            --text_dropout ${TEXT_DROPOUT:-0} \
+            --metrics_util_every ${METRICS_EVERY:-100} \
+            ${EXTRA_ARGS} \
             --find_unused_parameters \
             --enable_wandb_log --wandb_project "${WANDB_PROJECT}" \
             --output_path "${OUTPUT_PATH}" 2>&1 | tee -a "${OUTPUT_PATH}/training.log"
@@ -201,10 +200,16 @@ spec:
           value: "@@ZERO_STAGE@@"
         - name: METRICS_EVERY
           value: "@@METRICS_EVERY@@"
-        - name: METRICS_UTIL_EVERY
-          value: "@@METRICS_UTIL_EVERY@@"
-        - name: TEXT_DROPOUT
-          value: "@@TEXT_DROPOUT@@"
+        # THINKGEN_RESUME_MODE selects the resume path (see apply_clean_resume_patch.py):
+        #   bitexact (default) = trainable DeepSpeed save/load (exclude_frozen, no 30-80GB
+        #   base blob); lora = adapter warm-start, fresh optimizer; off = restart from 0.
+        - name: THINKGEN_RESUME_MODE
+          value: "@@RESUME_MODE@@"
+        # Extra train args assembled by the launcher (A1 recipe): --anchor
+        # --anchor_disp_normalize --fixed_scale V [--cond_dropout --cond_dropout_table N]
+        # [--reasoning_only]. All four instrumentation cadences come from METRICS_EVERY.
+        - name: EXTRA_ARGS
+          value: "@@EXTRA_ARGS@@"
         - name: OUTPUT_PATH
           value: "@@OUTPUT_PATH@@"
         - name: HF_TOKEN
@@ -249,6 +254,15 @@ spec:
           mountPath: /localdata
         - name: dev-shm
           mountPath: /dev/shm
+      # Reservation toleration REMOVED (owner directive 2026-07-15): the free A100-80GB
+      # capacity is on UNRESERVED, untainted PCIe nodes (nautilus-it-gpu07/08), reached
+      # via the broadened affinity below — no toleration needed there. The hardware=
+      # large-gpu toleration is admission-STRIPPED (we lack that group auth), so it is
+      # inert; kept only to document intent if authorization is ever granted.
+      tolerations:
+      - key: nautilus.io/hardware
+        operator: Equal
+        value: large-gpu
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -258,6 +272,7 @@ spec:
                 operator: In
                 values:
                 - NVIDIA-A100-SXM4-80GB
+                - NVIDIA-A100-80GB-PCIe   # unreserved, untainted; 8 free (nautilus-it-gpu07/08)
       volumes:
       - name: outputs
         persistentVolumeClaim:

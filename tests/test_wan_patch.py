@@ -145,6 +145,25 @@ def test_none_tokens_falls_back_to_original() -> None:
         assert torch.allclose(wrap(x, y), orig(x, y), atol=1e-6)
 
 
+def test_broadcast_to_batched_query_default_on_strict_off() -> None:
+    # Default (legacy/training) behaviour: [1,N,d] tokens broadcast to a batched
+    # query. With allow_broadcast=False (nested plan-CFG eval) the same forward
+    # must fail LOUDLY — that broadcast is exactly how the plan leaks into a
+    # batched cond+uncond pass.
+    from think_gen.plan_cfg import PlanCFGDriftError
+
+    wrap = DecoupledVLMCrossAttn(_CrossAttn(DIM, HEADS)).eval()
+    wrap.vlm_tokens = torch.randn(1, 4, DIM)
+    x, y = torch.randn(2, 6, DIM), torch.randn(2, 5, DIM)
+    with torch.no_grad():
+        assert wrap(x, y).shape == (2, 6, DIM)  # default: silent broadcast (legacy)
+        wrap.allow_broadcast = False
+        with pytest.raises(PlanCFGDriftError):
+            wrap(x, y)
+        # batch-1 plan-on passes (the nested router's third forward) still run
+        assert wrap(x[:1], y[:1]).shape == (1, 6, DIM)
+
+
 # --------------------------------------------------------------------------- #
 # wiring: branches, conditioner, pipeline
 # --------------------------------------------------------------------------- #
@@ -247,6 +266,72 @@ def test_null_plan_flag_bypasses_plan_without_dropping_key(tmp_path) -> None:
         mon._null_plan = False
         out_nofeat = pipe.model_fn(dit=pipe.dit, x=x, context=context)  # no plan at all
     assert torch.allclose(out_nulled, out_nofeat, atol=1e-6)
+
+
+def test_drop_plan_flag_bypasses_plan_keeping_tensors() -> None:
+    # The condition-dropout table nulls the plan by tagging the feature dict with
+    # __drop_plan__ (KEEPING the tensors so DiffSynth's device transfer still works);
+    # model_fn must treat that exactly like having no feature at all.
+    pipe = _PipeStub(DIM, num_blocks=3, num_heads=HEADS)
+    patch_wan_pipeline(pipe, _connector(), inject_layers=[0, 1])
+    feat = {"hidden": torch.randn(3, 8, 16), "token_region": torch.randint(0, 4, (8,))}
+    x, context = torch.randn(1, 6, DIM), torch.randn(1, 5, DIM)
+    with torch.no_grad():
+        out_drop = pipe.model_fn(
+            dit=pipe.dit, x=x, context=context, vlm_feature={**feat, "__drop_plan__": True}
+        )
+        out_nofeat = pipe.model_fn(dit=pipe.dit, x=x, context=context)
+    assert torch.allclose(out_drop, out_nofeat, atol=1e-6)
+    assert pipe.dit.blocks[0].cross_attn.vlm_tokens is None  # branch fell back to baseline
+
+
+class _FakeAnchor:
+    """Minimal AnchorLosses stand-in: returns a grad-tracked scalar from the tokens."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.last = {"total": 0.0}
+
+    def compute(self, tokens, target_pooled, step):
+        self.calls += 1
+        return tokens.float().pow(2).mean()
+
+
+def test_aux_loss_computed_once_and_popped() -> None:
+    pipe = _PipeStub(DIM, num_blocks=2, num_heads=HEADS)
+    patch_wan_pipeline(pipe, _connector(), inject_layers=[0])
+    set_vlm_conditioning_trainable(pipe)
+    cond = pipe.vlm_conditioner
+    cond.anchor = _FakeAnchor()
+    feat = {"hidden": torch.randn(3, 8, 16), "token_region": torch.randint(0, 4, (8,))}
+    pipe.model_fn(
+        dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM), vlm_feature=feat
+    )
+    aux = cond.pop_aux_loss()
+    assert aux is not None and aux.requires_grad  # attached at the connector output
+    assert cond.anchor.calls == 1
+    assert cond.pop_aux_loss() is None  # cleared after pop (add-once)
+
+
+def test_aux_loss_not_computed_under_no_grad_or_suspended(tmp_path) -> None:
+    from think_gen.instrumentation import ConditioningMonitor
+
+    pipe = _PipeStub(DIM, num_blocks=2, num_heads=HEADS)
+    mon = ConditioningMonitor(str(tmp_path), every=1, util_every=10_000)
+    patch_wan_pipeline(pipe, _connector(), inject_layers=[0], monitor=mon)
+    set_vlm_conditioning_trainable(pipe)
+    cond = pipe.vlm_conditioner
+    cond.anchor = _FakeAnchor()
+    feat = {"hidden": torch.randn(3, 8, 16), "token_region": torch.randint(0, 4, (8,))}
+    kw = dict(dit=pipe.dit, x=torch.randn(1, 6, DIM), context=torch.randn(1, 5, DIM))
+
+    with torch.no_grad():  # eval / probe forward -> no aux
+        pipe.model_fn(vlm_feature=dict(feat), **kw)
+    assert cond.pop_aux_loss() is None and cond.anchor.calls == 0
+
+    mon._suspended = True  # rescue probe forward -> no aux
+    pipe.model_fn(vlm_feature=dict(feat), **kw)
+    assert cond.pop_aux_loss() is None and cond.anchor.calls == 0
 
 
 def test_width_mismatch_raises() -> None:

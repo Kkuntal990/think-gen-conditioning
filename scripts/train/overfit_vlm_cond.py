@@ -69,6 +69,20 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--tag", default="vlm", help="Label for logs/metrics (e.g. vlm vs control).")
     p.add_argument("--max-clips", type=int, default=0, help="Cap discovered caches (0 = all).")
+    p.add_argument(
+        "--anchor",
+        action="store_true",
+        help="Enable the S2 anchor losses (align+disp+vicreg) on the connector output "
+        "and wrap forward to add the aux loss — validates it backprops before A100s.",
+    )
+    p.add_argument(
+        "--anchor-warmup", type=int, default=5, help="Disp warmup steps (small for overfit)."
+    )
+    p.add_argument(
+        "--cond-dropout",
+        action="store_true",
+        help="Exercise the S2 condition-dropout table on the handful of overfit clips.",
+    )
     return p.parse_args()
 
 
@@ -148,7 +162,35 @@ def main() -> None:
     patch_wan_pipeline(pipe, connector, inject_layers=inject, monitor=monitor)
     for i in pipe.vlm_inject_layers:  # move freshly-added branch params to device/dtype
         pipe.dit.blocks[i].cross_attn.to(dev, dt)
+    # S2 Fix A: attach anchor losses (BEFORE set_vlm_conditioning_trainable so its
+    # "vlm_conditioner." name match makes the head params trainable).
+    anchor = None
+    if args.anchor:
+        from think_gen.anchor_losses import AnchorLosses
+
+        anchor = AnchorLosses(d_dit=pipe.dit.dim, d_vlm=d_vlm, warmup_steps=args.anchor_warmup).to(
+            dev
+        )
+        pipe.vlm_conditioner.anchor = anchor
+        logger.info("anchor losses enabled (warmup=%d)", args.anchor_warmup)
     trainable = set_vlm_conditioning_trainable(module)
+    # Image-null seam (parse_extra_inputs override): needed by the condition-dropout
+    # table; harmless otherwise (only acts on _drop_image).
+    from think_gen.train_support import install_image_dropout, wrap_forward_with_aux
+
+    install_image_dropout(module, monitor=monitor)
+    # Forward-wrap: aux loss (if anchor) + zero keep-alive over the VLM-side trainable
+    # params. Keep-alive is mandatory when cond_dropout can null the plan: a plan-null
+    # bridge sample bypasses the connector, so the loss would depend on no trainable
+    # param -> requires_grad=False -> backward() crashes. Mirrors the real run so this
+    # harness validates the exact deploy path.
+    if args.cond_dropout or args.anchor:
+        keepalive = [p for p in module.parameters() if p.requires_grad]
+        wrap_forward_with_aux(
+            module,
+            pipe.vlm_conditioner if args.anchor else None,
+            keepalive_params=keepalive,
+        )
     n_params = sum(p.numel() for p in module.parameters() if p.requires_grad)
     logger.info("Inject %s; %d trainable tensors, %.1fM", inject, len(trainable), n_params / 1e6)
 
@@ -194,6 +236,11 @@ def main() -> None:
         ),
         special_operator_map={"vlm_feature": load_feat},
     )
+    if args.cond_dropout:  # exercise the S2 §2 table on the overfit clips
+        from think_gen.train_support import CondDropoutDataset
+
+        dataset = CondDropoutDataset(dataset)
+        logger.info("condition-dropout table enabled for overfit")
 
     # --- overfit loop ---
     opt = torch.optim.AdamW((p for p in module.parameters() if p.requires_grad), lr=args.lr)
@@ -209,6 +256,12 @@ def main() -> None:
             torch.manual_seed(1234 + (step % len(dataset)))
             torch.cuda.manual_seed_all(1234 + (step % len(dataset)))
         loss = module.forward(data)
+        if step == 0 and args.anchor and not args.disable_vlm:  # grad-ckpt attach-point check
+            assert pipe.vlm_conditioner._anchor_step > 0, (
+                "anchor active but no aux loss was computed at step 0 — the connector "
+                "output did not require grad (grad-checkpointing attach-point failure)"
+            )
+            logger.info("anchor aux backprops (step-0 assert passed): last=%s", anchor.last)
         opt.zero_grad()
         loss.backward()
         monitor.record_grad_groups(connector, branches)  # exact: we own the loop
@@ -216,12 +269,13 @@ def main() -> None:
         losses.append(float(loss.item()))
         if step % 5 == 0:
             logger.info(
-                "[%s] step %3d  loss %.4f  |scale0|=%.4f  dose=%s",
+                "[%s] step %3d  loss %.4f  |scale0|=%.4f  dose=%s  aux=%s",
                 args.tag,
                 step,
                 losses[-1],
                 float(scale0.detach().abs().mean()),
                 monitor._branch.get(inject[0], {}).get("dose_ratio"),
+                anchor.last.get("total") if args.anchor else None,
             )
         monitor.tick()
 

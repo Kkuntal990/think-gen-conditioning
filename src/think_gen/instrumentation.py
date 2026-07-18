@@ -56,6 +56,17 @@ def pairwise_cos_mean(x: torch.Tensor) -> float:
     return float((c.sum() - c.diag().sum()) / (n * (n - 1)))
 
 
+def effective_rank(x: torch.Tensor) -> float:
+    """RankMe effective rank of ``x`` ``[N, d]``: exp(entropy of the singular-value
+    energy distribution). 1.0 = rank-1 (all tokens on one direction), up to
+    min(N, d) for isotropic tokens. NaN when fewer than 2 rows."""
+    if x.shape[0] < 2:
+        return float("nan")
+    energy = torch.linalg.svdvals(x.float()).square()
+    probs = energy / energy.sum().clamp_min(1e-20)
+    return float(torch.exp(-(probs * probs.clamp_min(1e-20).log()).sum()))
+
+
 def _percentiles(values: list[float], ps: list[float]) -> list[float]:
     """Linear-interpolated percentiles of ``values`` (pure Python, no numpy).
 
@@ -115,16 +126,29 @@ class ConditioningMonitor:
         # the branch records ONE sample per step and the gradient-checkpoint
         # recompute + the null-plan counterfactual forward are excluded.
         self._in_forward = False
-        # True while the text-rescue probe runs its own forwards: the patched
-        # model_fn then skips ALL monitor side effects (no dose, no utilization
-        # counterfactual, no tick), so the probe cannot advance the step counter
-        # or pollute the metrics of the surrounding training step.
+        # Honored by the patched model_fn (wan_patch): when True it skips ALL monitor
+        # side effects (no dose, no utilization counterfactual, no tick) so an
+        # externally-driven extra forward can't advance the step counter or pollute
+        # the surrounding training step's metrics. Currently no probe sets it; the
+        # guard is kept for any future aux forward.
         self._suspended = False
         # True to force the plan off for the probe's null-plan forward: model_fn
         # stashes None instead of the cached features, WITHOUT removing the key
         # from the data dict (DiffSynth's parse_extra_inputs indexes data[
         # "vlm_feature"] and would KeyError if it were popped).
         self._null_plan = False
+        # Per-(T,I,P) condition-dropout cell counts since the last flush (S2 §2), so
+        # the collapse metrics can be stratified by which conditions were present.
+        self._dropout_cells: dict[str, int] = {}
+        # The (keep_text, keep_image, keep_plan) dropout cell active in the CURRENT
+        # forward, set by the caller (model_fn) via :meth:`set_current_cell` so
+        # :meth:`record_branch` can attribute each dose sample to it. None (the
+        # default) means NO stratification: ``dose_by_cell`` is omitted from the
+        # record, so a run that never sets a cell is byte-for-byte identical to before.
+        self._current_cell: str | None = None
+        # cell_key -> list of dose_ratio samples since the last flush (only populated
+        # while a current cell is set); summarised into ``dose_by_cell`` on tick.
+        self._dose_by_cell: dict[str, list[float]] = {}
 
     # ------------------------------------------------------------- cadence --
     @property
@@ -149,6 +173,15 @@ class ConditioningMonitor:
             self._clip_means.append(t[b].mean(dim=0).cpu())
         tok = t[0]
         self._pending["within_clip_token_cos"] = round(pairwise_cos_mean(tok), 4)
+        # Centered variant + effective rank (2026-07-15 collapse forensics): the raw
+        # pairwise cosine is inflated by any direction shared across the N tokens
+        # (it read 0.996 at init from the shared-context cone), so also measure the
+        # residual structure after removing the per-clip token mean, and the RankMe
+        # effective rank of the raw token matrix (1.0 = genuine rank-1 collapse).
+        self._pending["within_clip_token_cos_centered"] = round(
+            pairwise_cos_mean(tok - tok.mean(dim=0, keepdim=True)), 4
+        )
+        self._pending["connector_token_effrank"] = round(effective_rank(tok), 2)
         self._pending["connector_token_norm"] = round(float(tok.norm(dim=-1).mean()), 3)
         if len(self._clip_means) >= 2:
             stack = torch.stack(list(self._clip_means))
@@ -190,32 +223,66 @@ class ConditioningMonitor:
             "raw_ratio": round(raw_ratio, 4),
             "scale": round(scale, 6),
         }
-        self._dose_samples.setdefault(idx, []).append(
-            (timestep, dose, tok_p50, tok_p95, scale)
-        )
+        self._dose_samples.setdefault(idx, []).append((timestep, dose, tok_p50, tok_p95, scale))
+        if self._current_cell is not None:
+            self._dose_by_cell.setdefault(self._current_cell, []).append(dose)
 
     def record_utilization(self, rel_diff: float) -> None:
         """Record ``||v(text,plan) - v(text,null)|| / ||v(text,plan)||`` (plan_util).
 
         Necessary-but-not-sufficient: the output CHANGES with the plan, but a
-        random branch also changes it. :meth:`record_text_rescue` is the decisive
-        semantic test.
+        random branch also changes it (it does not prove the change is useful).
         """
         self._pending["utilization"] = round(rel_diff, 6)
 
-    def record_text_rescue(
-        self, loss_null_text_plan: float, loss_null_text_null_plan: float
-    ) -> None:
-        """Record ``loss(null_text, plan) - loss(null_text, null_plan)`` (NEGATIVE = good).
+    def record_anchor(self, last: dict | None) -> None:
+        """Record the anchor-loss component values (S2 Fix A) for this measure step."""
+        if last:
+            self._pending["anchor"] = {k: round(float(v), 6) for k, v in last.items()}
 
-        Emitted by the fixed-probe eval loop (not the training forward): with the
-        text dropped, does the plan reduce the flow-matching loss? This directly
-        answers whether the plan carries usable semantics. Also stores both raw
-        losses for provenance.
+    def record_dropout_cell(self, cell: tuple) -> None:
+        """Tally one sample's ``(keep_text, keep_image, keep_plan)`` dropout cell."""
+        key = "".join(str(int(x)) for x in cell)
+        self._dropout_cells[key] = self._dropout_cells.get(key, 0) + 1
+
+    def set_current_cell(self, cell: tuple | None) -> None:
+        """Set the ``(keep_text, keep_image, keep_plan)`` dropout cell of the CURRENT
+        forward, so :meth:`record_branch` can attribute its dose sample to that cell.
+
+        The caller (the patched ``model_fn``) sets this once per forward; pass ``None``
+        to clear it. When it is never set, dose stratification is a pure no-op and
+        ``dose_by_cell`` is omitted from the record (byte-for-byte back-compat).
         """
-        self._pending["text_rescue"] = round(loss_null_text_plan - loss_null_text_null_plan, 6)
-        self._pending["loss_null_text_plan"] = round(loss_null_text_plan, 6)
-        self._pending["loss_null_text_null_plan"] = round(loss_null_text_null_plan, 6)
+        self._current_cell = None if cell is None else "".join(str(int(x)) for x in cell)
+
+    def record_run_config(self, cfg: dict) -> None:
+        """Append a standalone ``{"step", "run_config"}`` record to the metrics file.
+
+        Call once at run start to durably self-document the run's key settings
+        (dropout table, reasoning_only, train mode, ...) inside its own
+        ``conditioning_metrics.jsonl``, so the metrics file is fully interpretable on
+        its own. Written immediately (like :meth:`flush_now`), independent of the
+        measure cadence; does not touch ``_pending`` or advance the step, so it is
+        safe to call once (or more) at any point.
+        """
+        rec = {"step": self._step, "run_config": cfg}
+        with open(self.path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+    def flush_now(self) -> None:
+        """Persist the current ``_pending`` immediately and clear it.
+
+        For any out-of-band value recorded into ``_pending`` AFTER the step's own
+        ``tick`` already flushed: writes a small standalone record tagged
+        ``probe=True`` so the value is durable without waiting for the next measure
+        step; the next ``tick`` is unaffected.
+        """
+        if not self._pending:
+            return
+        rec = {"step": self._step, "probe": True, **self._pending}
+        with open(self.path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        self._pending = {}
 
     def record_grad_groups(
         self, connector: torch.nn.Module, branches: list[torch.nn.Module]
@@ -343,6 +410,16 @@ class ConditioningMonitor:
         t_hi = max(all_t) if all_t else None
         return detail, round(p95_max, 6), t_lo, t_hi
 
+    def _summarize_dose_by_cell(self) -> dict[str, dict[str, Any]]:
+        """Reduce the window's dose samples grouped by active dropout cell into
+        per-cell ``{n, p50, p95}`` — attributing dose to which conditions
+        (text/image/plan) were present that forward. Empty when no cell was set."""
+        out: dict[str, dict[str, Any]] = {}
+        for cell, doses in sorted(self._dose_by_cell.items()):
+            p50, p95 = _percentiles(doses, [50.0, 95.0])
+            out[cell] = {"n": len(doses), "p50": round(p50, 6), "p95": round(p95, 6)}
+        return out
+
     def tick(self) -> None:
         """Advance one training step; flush a JSONL record on measure steps."""
         # Fold hook-captured grad norms (E0b path) into the pending record, unless
@@ -352,8 +429,12 @@ class ConditioningMonitor:
             self._pending["grad_norms"] = {k: round(v, 8) for k, v in hook_grads.items() if v > 0}
         if hook_grads is not None:
             self._hook_groups = {}  # reset each step (norms are per-backward)
-        if self.measuring and (self._pending or self._branch or self._dose_samples):
+        if self.measuring and (
+            self._pending or self._branch or self._dose_samples or self._dropout_cells
+        ):
             rec: dict[str, Any] = {"step": self._step, **self._pending}
+            if self._dropout_cells:
+                rec["dropout_cells"] = dict(sorted(self._dropout_cells.items()))
             if self._branch:
                 rec["blocks"] = {str(k): v for k, v in sorted(self._branch.items())}
                 doses = [v["dose_ratio"] for v in self._branch.values()]
@@ -367,14 +448,19 @@ class ConditioningMonitor:
                 rec["dose_p95_max"] = p95_max
                 if t_lo is not None:
                     rec["dose_t_range"] = [round(t_lo, 2), round(t_hi, 2)]
+            if self._dose_by_cell:  # per-dropout-cell dose stratification (no-op if unset)
+                rec["dose_by_cell"] = self._summarize_dose_by_cell()
             with open(self.path, "a") as f:
                 f.write(json.dumps(rec) + "\n")
             logger.info(
-                "[cond-metrics] step=%d between_cos=%s within_cos=%s dose_mean=%s "
+                "[cond-metrics] step=%d between_cos=%s within_cos=%s "
+                "within_cos_centered=%s effrank=%s dose_mean=%s "
                 "dose_p95max=%s scale_max=%s util=%s",
                 self._step,
                 rec.get("connector_between_clip_cos"),
                 rec.get("within_clip_token_cos"),
+                rec.get("within_clip_token_cos_centered"),
+                rec.get("connector_token_effrank"),
                 rec.get("dose_ratio_mean"),
                 rec.get("dose_p95_max"),
                 rec.get("branch_scale_max"),
@@ -383,6 +469,8 @@ class ConditioningMonitor:
             self._pending = {}
             self._branch = {}
             self._dose_samples = {}
+            self._dropout_cells = {}
+            self._dose_by_cell = {}
         self._step += 1
 
 
@@ -395,17 +483,11 @@ class ConditioningMonitor:
 #              plumbing (zero grads, immediate collapse). Loose on liveness (the
 #              branch has barely trained yet). Dose is observed, never a kill reason.
 #   "triage" — the 5k winner rule. The branch must be LIVE, STABLE, NON-COLLAPSED
-#              and UTILIZED: input-sensitive connector, rising plan_util, and
-#              (decisive) text_rescue < 0 — the plan reduces loss when the text is
-#              dropped, i.e. it carries real semantics. Dose is MONITORED (its
-#              per-block × per-timestep distribution), not gated.
-#
-# text_rescue = loss(null_text, plan) - loss(null_text, null_plan); NEGATIVE is
-# good. It is produced by the fixed-probe eval loop (not the training-forward
-# monitor) and is the single most important 5k gate.
+#              and UTILIZED: input-sensitive connector and rising plan_util. Dose is
+#              MONITORED (its per-block × per-timestep distribution), not gated.
 
 # step after which a "must be rising/live" gate starts being enforced
-_WARMUP = {"branch_scale_max": 1000, "utilization": 2000, "text_rescue": 2000}
+_WARMUP = {"branch_scale_max": 1000, "utilization": 2000}
 
 
 def _spec(profile: str) -> dict[str, tuple]:
@@ -427,12 +509,10 @@ def _spec(profile: str) -> dict[str, tuple]:
             "connector_between_clip_cos": ("< 0.98 & not stuck", lambda v: v < 0.98),
             "within_clip_token_cos": ("< 0.995", lambda v: v < 0.995),
             # dose is OBSERVED, not gated (owner: monitor, don't kill on a high dose).
-            # Liveness/utility is decided by utilization + text_rescue below; dose
-            # magnitude/where/when is tracked in dose_detail / dose_p95_max.
+            # Liveness/utility is decided by utilization below; dose magnitude/where/
+            # when is tracked in dose_detail / dose_p95_max.
             "dose_ratio_mean": ("monitor only (observed, not gated)", None),
             "utilization": ("> 1e-2 after 2k (plan_util rising)", lambda v: v > 1e-2),
-            # DECISIVE: plan reduces loss when text is dropped
-            "text_rescue": ("< 0 after 2k (plan rescues null-text loss)", lambda v: v < 0),
             "branch_scale_max": ("> 5e-3 after 1k (dead run peaked 1.24e-3)", lambda v: v > 5e-3),
             "grad_norms": ("connector groups all > 0", None),
         }
