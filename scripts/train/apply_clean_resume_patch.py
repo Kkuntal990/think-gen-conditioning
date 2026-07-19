@@ -176,6 +176,32 @@ LOOP_REPLACEMENT = (
                 optimizer.zero_grad()
                 model_logger.on_step_end(accelerator, model, save_steps, loss=loss)
                 _tg_global_step = model_logger.num_steps
+                # FINAL checkpoint, saved IN-LOOP the instant the last optimizer step
+                # finishes -> on disk before any post-loop teardown or preemption. Do NOT
+                # rely on the post-loop on_training_end (it never runs under a node/GPU
+                # kill, and a kill mid-write there left a full-size all-zeros temp once).
+                # Reuses the exact compact export the periodic step-N saves use, + a
+                # sync() so it is flushed to cephfs (not left unwritten). Guarded so a
+                # save hiccup can't crash the final step.
+                if _tg_global_step >= num_epochs * _tg_steps_per_epoch:
+                    accelerator.wait_for_everyone()
+                    if accelerator.is_main_process:
+                        try:
+                            from safetensors.torch import save_file as _tg_save_file
+                            _tg_mod = accelerator.unwrap_model(model)
+                            _tg_final_path = _tg_os.path.join(
+                                model_logger.output_path,
+                                f"step-{_tg_global_step}.safetensors")
+                            _tg_save_file(
+                                _tg_mod.export_trainable_state_dict(_tg_mod.state_dict()),
+                                _tg_final_path)
+                            _tg_os.sync()
+                            print(f"[clean-resume] FINAL checkpoint saved in-loop: "
+                                  f"{_tg_final_path}", flush=True)
+                        except Exception as _tg_e:
+                            print(f"[clean-resume] in-loop final save FAILED ({_tg_e!r}); "
+                                  f"post-loop on_training_end is the fallback", flush=True)
+                    accelerator.wait_for_everyone()
                 if (save_steps is not None and _tg_global_step % save_steps == 0
                         and _tg_resume_mode != "off"):
                     # bitexact: write the TRAINABLE DeepSpeed state (exclude_frozen drops
