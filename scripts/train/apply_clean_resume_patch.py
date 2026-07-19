@@ -177,31 +177,26 @@ LOOP_REPLACEMENT = (
                 model_logger.on_step_end(accelerator, model, save_steps, loss=loss)
                 _tg_global_step = model_logger.num_steps
                 # FINAL checkpoint, saved IN-LOOP the instant the last optimizer step
-                # finishes -> on disk before any post-loop teardown or preemption. Do NOT
-                # rely on the post-loop on_training_end (it never runs under a node/GPU
-                # kill, and a kill mid-write there left a full-size all-zeros temp once).
-                # Reuses the exact compact export the periodic step-N saves use, + a
-                # sync() so it is flushed to cephfs (not left unwritten). Guarded so a
-                # save hiccup can't crash the final step.
+                # finishes -> on disk before any post-loop teardown or preemption (do NOT
+                # rely on the post-loop on_training_end, which never runs under a node/GPU
+                # kill). Routed through the SAME ModelLogger.save_model the periodic step-N
+                # saves use (its own wait_for_everyone + stage-aware accelerator.get_state_dict
+                # + export_trainable_state_dict + safetensors-with-metadata), so the final
+                # checkpoint is the same kind of file as every intermediate save (ZeRO-3 safe,
+                # shared-tensor safe, metadata-tagged). Idempotent if the last step also lands
+                # on a save_steps boundary. Guarded so a save hiccup can't crash the run.
                 if _tg_global_step >= num_epochs * _tg_steps_per_epoch:
-                    accelerator.wait_for_everyone()
-                    if accelerator.is_main_process:
-                        try:
-                            from safetensors.torch import save_file as _tg_save_file
-                            _tg_mod = accelerator.unwrap_model(model)
-                            _tg_final_path = _tg_os.path.join(
-                                model_logger.output_path,
-                                f"step-{_tg_global_step}.safetensors")
-                            _tg_save_file(
-                                _tg_mod.export_trainable_state_dict(_tg_mod.state_dict()),
-                                _tg_final_path)
-                            _tg_os.sync()
-                            print(f"[clean-resume] FINAL checkpoint saved in-loop: "
-                                  f"{_tg_final_path}", flush=True)
-                        except Exception as _tg_e:
-                            print(f"[clean-resume] in-loop final save FAILED ({_tg_e!r}); "
-                                  f"post-loop on_training_end is the fallback", flush=True)
-                    accelerator.wait_for_everyone()
+                    try:
+                        model_logger.save_model(
+                            accelerator, model, f"step-{_tg_global_step}.safetensors")
+                        if accelerator.is_main_process:
+                            print(f"[clean-resume] FINAL checkpoint saved in-loop "
+                                  f"(step {_tg_global_step}, via ModelLogger.save_model)",
+                                  flush=True)
+                    except Exception as _tg_e:
+                        if accelerator.is_main_process:
+                            print(f"[clean-resume] in-loop final save FAILED ({_tg_e!r})",
+                                  flush=True)
                 if (save_steps is not None and _tg_global_step % save_steps == 0
                         and _tg_resume_mode != "off"):
                     # bitexact: write the TRAINABLE DeepSpeed state (exclude_frozen drops
@@ -217,9 +212,21 @@ LOOP_REPLACEMENT = (
                             import shutil as _tg_shutil
                             _tg_shutil.rmtree(_tg_state_dir, ignore_errors=True)
                         accelerator.wait_for_everyone()
-                        # SMOKE-VALIDATE: exclude_frozen_parameters must reach the DeepSpeed
-                        # engine; if accelerate raises TypeError, call engine.save_checkpoint.
-                        accelerator.save_state(_tg_state_dir, exclude_frozen_parameters=True)
+                        # exclude_frozen_parameters drops the frozen-base fp32 master (the
+                        # ~30-80GB blob that deadlocked cephfs). If the installed accelerate
+                        # doesn't forward the kwarg it raises TypeError identically on every
+                        # rank (checked before any collective op), so fall back to a full
+                        # save_state -- bigger, but the job keeps running instead of the whole
+                        # thing crashing at the first save boundary.
+                        try:
+                            accelerator.save_state(
+                                _tg_state_dir, exclude_frozen_parameters=True)
+                        except TypeError:
+                            if accelerator.is_main_process:
+                                print("[clean-resume] exclude_frozen_parameters unsupported "
+                                      "by this accelerate; full save_state fallback "
+                                      "(larger checkpoint)", flush=True)
+                            accelerator.save_state(_tg_state_dir)
                         # Flush to cephfs before decode resumes: save_state returns while
                         # writeback is still async, which saturates cephfs and stalls the
                         # next video's ffmpeg open -> imageio timeout -> crash. os.sync()
