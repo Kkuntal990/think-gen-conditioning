@@ -14,7 +14,6 @@ dataset wrapper pickles for the clean-resume spawn DataLoader workers.
 
 from __future__ import annotations
 
-import random
 from typing import Any
 
 # Condition-dropout table (docs/s2-fix-probes-plan.md §2). Each row is
@@ -214,17 +213,23 @@ class CondDropoutDataset:
     * image null → ``d["_drop_image"] = True`` (the parse_extra_inputs override then
       omits ``input_image`` → an in-distribution pure-T2V sample for TI2V-5B).
 
-    Module-level + picklable for the spawn DataLoader workers; each worker's RNG
-    diverges naturally. Non-dict items pass through untouched.
+    Sampling is a pure function of ``(seed, epoch, item index)``. That is important
+    for exact checkpoint resume: skipping the already-consumed prefix must reproduce
+    the same masks for the remaining samples regardless of worker count, prefetch
+    timing, or unrelated RNG draws. Module-level + picklable for spawn DataLoader
+    workers. Non-dict items pass through untouched.
     """
 
     def __init__(
         self,
         base: Any,
         table: list[tuple[tuple[int, int, int], float]] | None = None,
+        seed: int = 42,
     ) -> None:
         self.base = base
         self.table = list(table) if table is not None else list(DEFAULT_COND_DROPOUT_TABLE)
+        self.seed = int(seed)
+        self.epoch = 0
         # Precompute cumulative thresholds for O(cells) sampling.
         self._cum: list[float] = []
         acc = 0.0
@@ -235,8 +240,32 @@ class CondDropoutDataset:
     def __len__(self) -> int:
         return len(self.base)
 
-    def _sample_cell(self) -> tuple[int, int, int]:
-        r = random.random() * self._cum[-1]
+    @staticmethod
+    def _splitmix64(value: int) -> int:
+        """Return a stable 64-bit mix (unlike Python's process-randomized hash)."""
+        mask = (1 << 64) - 1
+        value = (value + 0x9E3779B97F4A7C15) & mask
+        value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & mask
+        return (value ^ (value >> 31)) & mask
+
+    def set_epoch(self, epoch: int) -> None:
+        """Select the deterministic mask stream for an epoch."""
+        self.epoch = int(epoch)
+        set_base_epoch = getattr(self.base, "set_epoch", None)
+        if set_base_epoch is not None:
+            set_base_epoch(epoch)
+
+    def _sample_cell(self, index: int) -> tuple[int, int, int]:
+        # Distinct odd constants keep seed/epoch/index from collapsing into the same
+        # stream. Use the top 53 bits so the conversion has exactly float64 precision.
+        key = (
+            (self.seed & ((1 << 64) - 1))
+            ^ ((self.epoch + 1) * 0xD1B54A32D192ED03)
+            ^ ((int(index) + 1) * 0x94D049BB133111EB)
+        )
+        unit = (self._splitmix64(key) >> 11) * (1.0 / (1 << 53))
+        r = unit * self._cum[-1]
         for (cell, _), cum in zip(self.table, self._cum):
             if r < cum:
                 return cell
@@ -246,7 +275,7 @@ class CondDropoutDataset:
         d = self.base[i]
         if not isinstance(d, dict):
             return d
-        keep_text, keep_image, keep_plan = self._sample_cell()
+        keep_text, keep_image, keep_plan = self._sample_cell(i)
         d = dict(d)
         if not keep_text and "prompt" in d:
             d["prompt"] = ""

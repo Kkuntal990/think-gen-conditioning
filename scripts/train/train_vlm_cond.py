@@ -37,8 +37,9 @@ patch renames the injected blocks' cross-attn to ``cross_attn.orig.*`` and adds
 ``cross_attn.{k_vlm,v_vlm,norm_k_vlm,gate}`` + ``vlm_conditioner.connector.*``;
 the conditioned-eval loader rebuilds that exact structure (base pipe →
 ``patch_wan_pipeline`` → ``load_state_dict(strict=False)``) and runs the VLM in
-the loop. The clean-resume patch's ``accelerate_state`` separately holds the full
-model+optimizer for preemption resume.
+the loop. The clean-resume patch's versioned ``accelerate_checkpoints/step-N``
+directories separately hold trainable model, optimizer, scheduler, and per-rank RNG
+state for preemption resume.
 
 Launch exactly like the baseline (accelerate + the same DeepSpeed config):
     accelerate launch --num_processes 4 --config_file <zero2.yaml> \\
@@ -276,7 +277,12 @@ def main() -> None:
         # matching number never seen per resume, over a 1-epoch run). Seedable makes the
         # order a pure fn of (seed, epoch), independent of the restored RNG. See
         # scripts/train/train_vlm_cond.py resume path + tests/test_resume_mode.py.
-        dataloader_config=accelerate.DataLoaderConfiguration(use_seedable_sampler=True),
+        dataloader_config=accelerate.DataLoaderConfiguration(
+            use_seedable_sampler=True,
+            data_seed=int(
+                os.environ.get("THINKGEN_DATA_SEED", os.environ.get("THINKGEN_SEED", "42"))
+            ),
+        ),
         kwargs_handlers=[
             accelerate.DistributedDataParallelKwargs(
                 find_unused_parameters=args.find_unused_parameters
@@ -314,11 +320,15 @@ def main() -> None:
         },
     )
     if args.cond_dropout:  # S2 §2 default recipe: the condition-dropout table
-        dataset = CondDropoutDataset(dataset, cond_dropout_table)
+        dropout_seed = int(
+            os.environ.get("THINKGEN_DATA_SEED", os.environ.get("THINKGEN_SEED", "42"))
+        )
+        dataset = CondDropoutDataset(dataset, cond_dropout_table, seed=dropout_seed)
         logger.info(
-            "condition-dropout table enabled (S2 §2), name=%s: per-sample text/image/plan "
-            "nulling across 8 cells incl. the plan-only forcing cell",
+            "condition-dropout table enabled (S2 §2), name=%s seed=%d: deterministic "
+            "per-sample text/image/plan nulling across 8 cells incl. the plan-only forcing cell",
             args.cond_dropout_table,
+            dropout_seed,
         )
 
     # --- Model: identical WanTrainingModule construction ---

@@ -72,8 +72,13 @@ def main() -> None:
         collate_fn=operator.itemgetter(0),
         num_workers=NUM_WORKERS,
         multiprocessing_context=mp.get_context("spawn"),
-        persistent_workers=True,
+        # Recreated each epoch so dataset.set_epoch() reaches worker copies exactly as
+        # it does in the clean-resume path.
+        persistent_workers=False,
         prefetch_factor=2,
+        generator=torch.Generator().manual_seed(
+            int(os.environ.get("THINKGEN_DATA_SEED", os.environ.get("THINKGEN_SEED", "42")))
+        ),
     )
     it = iter(dl)
     for i in range(3):

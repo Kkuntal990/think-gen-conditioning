@@ -113,8 +113,8 @@ spec:
           sed -i "s/^  zero3_init_flag: true$/  zero3_init_flag: false/" "${ACCEL_CFG}"
           echo "=== accelerate config ==="; cat "${ACCEL_CFG}"
 
-          # Checkpoint pruner: keep newest KEEP_CKPTS step-*.safetensors (full state for
-          # resume lives in accelerate_state, overwritten each save).
+          # Checkpoint pruner: keep newest KEEP_CKPTS eval weights. Exact resume state
+          # is versioned separately under accelerate_checkpoints/ (two committed steps).
           if [ "${KEEP_CKPTS:-0}" -gt 0 ]; then
             ( while sleep 120; do
                 ls -t "${OUTPUT_PATH}"/step-*.safetensors 2>/dev/null | tail -n +$((KEEP_CKPTS+1)) | xargs -r rm -f

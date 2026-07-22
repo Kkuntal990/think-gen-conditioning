@@ -116,14 +116,11 @@ def test_does_not_mutate_base_item() -> None:
 
 
 def test_cell_sampling_matches_table_marginals() -> None:
-    import random
-
-    random.seed(1234)
-    ds = CondDropoutDataset(_FakeBase())
+    ds = CondDropoutDataset(_FakeBase(), seed=1234)
     counts: dict[tuple[int, int, int], int] = {}
     draws = 40000
-    for _ in range(draws):
-        cell = ds._sample_cell()
+    for index in range(draws):
+        cell = ds._sample_cell(index)
         counts[cell] = counts.get(cell, 0) + 1
     for cell, p in DEFAULT_COND_DROPOUT_TABLE:
         emp = counts.get(cell, 0) / draws
@@ -140,11 +137,43 @@ def test_infer_cell_roundtrips_through_getitem() -> None:
 
 def test_delegates_attrs_and_picklable() -> None:
     ds = CondDropoutDataset(_FakeBase())
+    ds.set_epoch(7)
     assert ds.load_from_cache is False
     assert len(ds) == 100
     rt = pickle.loads(pickle.dumps(ds))  # spawn workers pickle the dataset
     assert rt.load_from_cache is False
     assert len(rt) == 100
+    assert rt.epoch == 7
+
+
+def test_sampling_is_restart_exact_and_independent_of_global_rng() -> None:
+    import random
+
+    uninterrupted = CondDropoutDataset(_FakeBase(), seed=90210)
+    uninterrupted.set_epoch(3)
+    expected = [uninterrupted._sample_cell(index) for index in range(100)]
+
+    # Simulate arbitrary model/worker RNG use followed by process reconstruction.
+    random.seed(1)
+    for _ in range(1000):
+        random.random()
+    resumed = CondDropoutDataset(_FakeBase(), seed=90210)
+    resumed.set_epoch(3)
+    actual_suffix = [resumed._sample_cell(index) for index in range(37, 100)]
+    assert actual_suffix == expected[37:]
+
+
+def test_sampling_changes_deterministically_between_epochs() -> None:
+    ds = CondDropoutDataset(_FakeBase(), seed=17)
+    ds.set_epoch(0)
+    first = [ds._sample_cell(index) for index in range(100)]
+    ds.set_epoch(1)
+    second = [ds._sample_cell(index) for index in range(100)]
+    assert first != second
+
+    reconstructed = CondDropoutDataset(_FakeBase(), seed=17)
+    reconstructed.set_epoch(1)
+    assert [reconstructed._sample_cell(index) for index in range(100)] == second
 
 
 # --------------------------------------------------------------------------- #
