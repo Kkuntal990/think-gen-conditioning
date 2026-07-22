@@ -238,12 +238,12 @@ spec:
               optional: true
         resources:
           limits:
-            nvidia.com/a100: "@@NUM_GPUS@@"
+            @@GPU_RESOURCE@@: "@@NUM_GPUS@@"
             memory: "164Gi"
             cpu: "24"
             ephemeral-storage: "120Gi"
           requests:
-            nvidia.com/a100: "@@NUM_GPUS@@"
+            @@GPU_RESOURCE@@: "@@NUM_GPUS@@"
             memory: "128Gi"
             cpu: "24"
             ephemeral-storage: "120Gi"
@@ -254,11 +254,12 @@ spec:
           mountPath: /localdata
         - name: dev-shm
           mountPath: /dev/shm
-      # Reservation toleration REMOVED (owner directive 2026-07-15): the free A100-80GB
-      # capacity is on UNRESERVED, untainted PCIe nodes (nautilus-it-gpu07/08), reached
-      # via the broadened affinity below — no toleration needed there. The hardware=
-      # large-gpu toleration is admission-STRIPPED (we lack that group auth), so it is
-      # inert; kept only to document intent if authorization is ever granted.
+      # GPU target is templated by --gpu-type (launcher): affinity pins the exact product
+      # (@@GPU_PRODUCT@@) and resources request the matching per-product key (@@GPU_RESOURCE@@).
+      #   A100 -> NVIDIA-A100-SXM4-80GB ONLY (no PCIe; owner directive 2026-07-22); priority-0.
+      #   H100 -> NVIDIA-H100-80GB-HBM3 + priorityClassName: opportunistic (H100-ONLY rule).
+      # NO issue/reservation tolerations (policy). The hardware=large-gpu toleration below is
+      # admission-STRIPPED (we lack that group auth) -> inert; kept only to document intent.
       tolerations:
       - key: nautilus.io/hardware
         operator: Equal
@@ -271,8 +272,7 @@ spec:
               - key: nvidia.com/gpu.product
                 operator: In
                 values:
-                - NVIDIA-A100-SXM4-80GB
-                - NVIDIA-A100-80GB-PCIe   # unreserved, untainted; 8 free (nautilus-it-gpu07/08)
+                - @@GPU_PRODUCT@@
       volumes:
       - name: outputs
         persistentVolumeClaim:

@@ -56,13 +56,33 @@ REASONING_V1_COND_DROPOUT_TABLE: list[tuple[tuple[int, int, int], float]] = [
     ((0, 0, 0), 0.05),  # drop-all: unconditional prior
 ]
 
+# Inference-aligned table (docs/failure-analysis-vlmcond-2026-07.md). The conditioned
+# eval runs a 2-axis nested plan-CFG over (text, plan) with the IMAGE pinned in every
+# forward (Wan TI2V has no image-absent inference mode). So the sampler only ever
+# evaluates three condition cells: (1,1,1) [text+image+plan], (1,1,0) [the plan-delta
+# base], and (0,1,0) [the CFG negative/uncond anchor, image-only]. This table puts mass
+# ONLY on those three — image is NEVER dropped, and there are no plan-without-image or
+# forcing cells (the never-visited modes that diluted the rv1/default budget and never
+# helped at deployment). It is deliberately WITHOUT an anti-mute forcing cell: paired
+# with the trainable LoRA backbone this is a clean test of whether cell-alignment alone
+# (no dilution) avoids the regression, accepting the redundancy-driven mute risk.
+# Weighted toward keep-all (deployment + plan-present) with a minimal negative-control
+# anchor. Marginals: text 0.95, image 1.00, plan 0.60.
+ALIGNED_COND_DROPOUT_TABLE: list[tuple[tuple[int, int, int], float]] = [
+    ((1, 1, 1), 0.60),  # keep-all: deployment task + the v(T,I,P) plan term
+    ((1, 1, 0), 0.35),  # text+image, no plan: the v(T,I,∅P) base of the plan-delta
+    ((0, 1, 0), 0.05),  # image-only: the CFG negative/unconditional anchor (minimal)
+]
+
 # Named registry of condition-dropout tables. 'default' is the running-baseline
 # behavior (aliases DEFAULT_COND_DROPOUT_TABLE — do NOT change its values);
-# 'rv1' is the recalibrated reasoning-only table. Callers select by name
-# and fall back to 'default' so a run passing no table flag stays byte-identical.
+# 'rv1' is the recalibrated reasoning-only table; 'aligned' is the inference-aligned
+# table (image never dropped, only the three sampler-visited cells). Callers select by
+# name and fall back to 'default' so a run passing no table flag stays byte-identical.
 COND_DROPOUT_TABLES: dict[str, list[tuple[tuple[int, int, int], float]]] = {
     "default": DEFAULT_COND_DROPOUT_TABLE,
     "rv1": REASONING_V1_COND_DROPOUT_TABLE,
+    "aligned": ALIGNED_COND_DROPOUT_TABLE,
 }
 
 

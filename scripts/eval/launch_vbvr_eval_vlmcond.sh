@@ -13,8 +13,8 @@
 #   scripts/eval/launch_vbvr_eval_vlmcond.sh --name <run> --ckpt PATH [opts]
 #     --name NAME        DNS-1123 run id (<=40 chars). REQUIRED.
 #     --ckpt PATH        Conditioned checkpoint (.safetensors on the PVC). REQUIRED.
-#     --gpu TYPE         rtxa6000 | a100 (default rtxa6000; a100 = priority-0 lane +
-#                        more headroom for VLM-resident native-res gen).
+#     --gpu TYPE         rtxa6000 | a40 | a100 (default rtxa6000; a40 = 48GB opportunistic
+#                        lane via nvidia.com/a40; a100 = priority-0 lane, native-res headroom).
 #     --shards N         Indexed-Job parallelism (default 8).
 #     --max-pixels P     Resolution cap (default 0 = native, authors' protocol).
 #     --limit N          Cap samples (0 = all 500; small N for an eval smoke).
@@ -42,6 +42,7 @@ MODEL_DIR="/outputs/models/Wan2.2-TI2V-5B"
 VLM_MODEL_ID="Qwen/Qwen3-VL-8B-Thinking"
 VLM_CACHE_ROOT=""   # if set, eval reads pre-extracted features from here (no VLM loaded)
 PLAN_CFG="nested" PLAN_CFG_SCALE="" CFG_SCALE="" REFIT_FEATURE_MEAN=""   # plan-direction CFG knobs
+DOMAIN="all"   # clip-split filter: all | in (In-Domain_50) | out (Out-of-Domain_50)
 MAX_WAIT_SECONDS="43200"
 MODE="all" STAGE=1 DRY_RUN=""
 STAGER="think-gen-jupyter"   # persistent helper pod (mounts /outputs); vlmcond-stager is gone
@@ -64,6 +65,7 @@ while [ $# -gt 0 ]; do
     --plan-cfg) PLAN_CFG="$2"; shift 2 ;;
     --plan-cfg-scale) PLAN_CFG_SCALE="$2"; shift 2 ;;
     --cfg-scale) CFG_SCALE="$2"; shift 2 ;;
+    --domain) DOMAIN="$2"; shift 2 ;;   # all | in | out (split clips across GPU pools)
     --refit-feature-mean) REFIT_FEATURE_MEAN="$2"; shift 2 ;;
     --max-wait) MAX_WAIT_SECONDS="$2"; shift 2 ;;
     --gen-only) MODE="gen"; shift ;;
@@ -80,10 +82,13 @@ done
 printf '%s' "$RUN_NAME" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$' \
   || { echo "ERROR: --name must be DNS-1123 (lowercase a-z 0-9 '-')" >&2; exit 2; }
 [ "${#RUN_NAME}" -le 40 ] || { echo "ERROR: --name too long (<=40)" >&2; exit 2; }
+# OFFLOAD is GPU-derived: 48GB cards (a6000/a40) need DiffSynth CPU-offload to fit the
+# 5B DiT + 8B VLM at native res; the 80GB A100 fits resident -> drop offload for speed.
 case "$GPU" in
-  rtxa6000) PRIORITY="" ;;
-  a100)     PRIORITY="" ;;   # priority-0: <=8 A100 via a100-limit quota (no opportunistic)
-  *) echo "ERROR: --gpu must be rtxa6000 or a100" >&2; exit 2 ;;
+  rtxa6000) PRIORITY="" ; OFFLOAD="--offload" ;;
+  a40)      PRIORITY="" ; OFFLOAD="--offload" ;;   # 48GB; nvidia.com/a40 dedicated resource
+  a100)     PRIORITY="" ; OFFLOAD="" ;;            # 80GB: no offload (faster); <=8 via a100-limit
+  *) echo "ERROR: --gpu must be rtxa6000, a40, or a100" >&2; exit 2 ;;
 esac
 case "$PLAN_CFG" in
   nested|legacy) ;;
@@ -104,6 +109,7 @@ PLAN_ARGS="--plan-cfg $PLAN_CFG"
 if [ -n "$PLAN_CFG_SCALE" ]; then PLAN_ARGS="$PLAN_ARGS --plan-cfg-scale $PLAN_CFG_SCALE"; fi
 if [ -n "$CFG_SCALE" ]; then PLAN_ARGS="$PLAN_ARGS --cfg-scale $CFG_SCALE"; fi
 if [ -n "$REFIT_FEATURE_MEAN" ]; then PLAN_ARGS="$PLAN_ARGS --refit-feature-mean $REFIT_FEATURE_MEAN"; fi
+if [ "$DOMAIN" != "all" ]; then PLAN_ARGS="$PLAN_ARGS --domain $DOMAIN"; fi
 
 : "${TOTAL_SHARDS:=$NUM_SHARDS}"   # default global shard count = this job's pod count
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -134,6 +140,7 @@ render_gen() {
       -e "s|@@MAX_PIXELS@@|$MAX_PIXELS|g" -e "s|@@LIMIT@@|$LIMIT|g" \
       -e "s|@@GT_BASE@@|$GT_BASE|g" -e "s|@@MODEL_DIR@@|$MODEL_DIR|g" \
       -e "s|@@GPU@@|$GPU|g" -e "s|@@PRIORITY@@|$PRIORITY|g" \
+      -e "s|@@OFFLOAD@@|$OFFLOAD|g" \
       "$K8S_DIR/job-vbvr-eval-gen-vlmcond.yaml"
 }
 render_score() {

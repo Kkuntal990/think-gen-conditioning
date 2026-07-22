@@ -161,6 +161,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num-shards", type=int, default=1)
     p.add_argument("--shard", type=int, default=0)
     p.add_argument("--limit", type=int, default=0, help="Cap total samples (0 = all).")
+    p.add_argument(
+        "--domain",
+        choices=["all", "in", "out"],
+        default="all",
+        help="Filter clips by VBVR-Bench split before sharding: 'in'=In-Domain_50, "
+        "'out'=Out-of-Domain_50, 'all'=both (default). Lets a pool cover one split "
+        "(e.g. long OOD clips on A100, short ID clips on A6000).",
+    )
     # --- VLM extraction (MUST match training; defaults = the extraction defaults) ---
     p.add_argument("--vlm-model-id", default="Qwen/Qwen3-VL-8B-Thinking")
     p.add_argument("--vlm-dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
@@ -383,6 +391,10 @@ def main() -> None:
         plan_scale = PLAN_CFG_SCALE_DEFAULT if args.plan_cfg_scale is None else args.plan_cfg_scale
 
     samples = list_samples(gt_base)
+    if args.domain == "in":
+        samples = [s for s in samples if s[0] == "In-Domain_50"]
+    elif args.domain == "out":
+        samples = [s for s in samples if s[0] == "Out-of-Domain_50"]
     if args.limit:
         samples = samples[: args.limit]
     shard = [s for i, s in enumerate(samples) if i % args.num_shards == args.shard]

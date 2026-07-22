@@ -48,6 +48,7 @@ NS="svcl-self-improve"
 MODE="full"
 TRAIN_MODE="full"
 GPUS="" NUM_LATENTS="128" FRAMES="" LIMIT="" SAVE_STEPS=""
+GPU_TYPE="a100"          # a100 | h100 — selects per-product resource key, nodeAffinity product, priority class
 ZERO_STAGE="2" METRICS_EVERY="100"
 STAGE=1
 DRY=""
@@ -61,6 +62,8 @@ LORA_TARGET_MODULES="q,k,v,o,ffn.0,ffn.2"
 COND_DROPOUT_TABLE="default"   # default | rv1 | off (off = no condition-dropout table)
 REASONING_ONLY=0               # mask VLM features to reasoning (THINK) tokens only
 FIXED_SCALE="0.01"             # frozen LayerScale gate constant (A1 default)
+NAME_SUFFIX=""                 # extra tag appended to JOB_NAME + OUTPUT_PATH (e.g. probe20k)
+                               # so a capped probe cannot collide with a later full run
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -68,6 +71,7 @@ while [ $# -gt 0 ]; do
     --train-mode) TRAIN_MODE="$2"; shift 2 ;;
     --resume-mode) RESUME_MODE="$2"; shift 2 ;;
     --gpus) GPUS="$2"; shift 2 ;;
+    --gpu-type) GPU_TYPE="$2"; shift 2 ;;
     --num-latents) NUM_LATENTS="$2"; shift 2 ;;
     --frames) FRAMES="$2"; shift 2 ;;
     --limit) LIMIT="$2"; shift 2 ;;
@@ -76,6 +80,7 @@ while [ $# -gt 0 ]; do
     --metrics-every) METRICS_EVERY="$2"; shift 2 ;;
     --reasoning-only) REASONING_ONLY=1; shift ;;
     --cond-dropout-table) COND_DROPOUT_TABLE="$2"; shift 2 ;;
+    --name-suffix) NAME_SUFFIX="$2"; shift 2 ;;
     --fixed-scale) FIXED_SCALE="$2"; shift 2 ;;
     --src-dest) SRC_DEST_ARG="$2"; shift 2 ;;
     --no-stage) STAGE=0; shift ;;
@@ -90,8 +95,21 @@ case "$RESUME_MODE" in
   *) echo "ERROR: --resume-mode must be bitexact|lora|off" >&2; exit 2 ;;
 esac
 case "$COND_DROPOUT_TABLE" in
-  default|rv1|off) : ;;
-  *) echo "ERROR: --cond-dropout-table must be default|rv1|off" >&2; exit 2 ;;
+  default|rv1|aligned|off) : ;;
+  *) echo "ERROR: --cond-dropout-table must be default|rv1|aligned|off" >&2; exit 2 ;;
+esac
+
+# GPU target: the SINGLE place the H100/A100 rules live — per-product resource key, the exact
+# nodeAffinity product, and the priority class. Two standing RULES enforced here:
+#   1. priorityClassName=opportunistic is H100-ONLY (Nautilus gates general H100 use to it).
+#      A100 (and anything else) stays priority-0 — empty @@PRIORITY@@. NEVER add a priority
+#      class on any other GPU type or in any other manifest.
+#   2. A100 targets NVIDIA-A100-SXM4-80GB ONLY (no PCIe; owner directive 2026-07-22).
+# NO issue/reservation tolerations either way (policy) — targeting is by affinity only.
+case "$GPU_TYPE" in
+  a100) GPU_RESOURCE="nvidia.com/a100"; GPU_PRODUCT="NVIDIA-A100-SXM4-80GB"; PRIORITY="" ;;
+  h100) GPU_RESOURCE="nvidia.com/h100"; GPU_PRODUCT="NVIDIA-H100-80GB-HBM3"; PRIORITY="priorityClassName: opportunistic" ;;
+  *) echo "ERROR: --gpu-type must be a100|h100" >&2; exit 2 ;;
 esac
 
 # Trainable surface + matched LR per mode. LoRA uses lr 1e-4 (10x full-FT's 1e-5); the
@@ -124,6 +142,9 @@ if [ "$REASONING_ONLY" = 1 ]; then EXTRA_ARGS="$EXTRA_ARGS --reasoning_only"; fi
 if [ "$REASONING_ONLY" = 1 ]; then TAG="${TAG}-ro"; fi
 if [ "$COND_DROPOUT_TABLE" != "default" ]; then TAG="${TAG}-${COND_DROPOUT_TABLE}"; fi
 if [ "$FIXED_SCALE" != "0.01" ]; then TAG="${TAG}-fs${FIXED_SCALE//./p}"; fi
+# A run-scoping suffix (e.g. a capped probe) so JOB_NAME + OUTPUT_PATH stay distinct from
+# the same-arm full run (which reuses ${TAG} → the silent-resume footgun otherwise).
+if [ -n "$NAME_SUFFIX" ]; then TAG="${TAG}-${NAME_SUFFIX}"; fi
 
 case "$MODE" in
   smoke)
@@ -131,7 +152,6 @@ case "$MODE" in
     : "${GPUS:=2}"; : "${FRAMES:=41}"; : "${LIMIT:=8}"; : "${SAVE_STEPS:=50}"
     VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/metadata_vlm_smoke.csv"
     OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-${TAG}-smoke"
-    PRIORITY=""   # priority 0 (less preemptible); <=8 A100 via a100-limit quota, matches main jobs
     ;;
   full)
     JOB_NAME="wan-ti2v-5b-vlm-cond-${TAG}"
@@ -143,7 +163,6 @@ case "$MODE" in
     if [ "$LIMIT" = "0" ]; then MDNAME="metadata_vlm_full"; else MDNAME="metadata_vlm_limit${LIMIT}"; fi
     VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/${MDNAME}.csv"
     OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-${TAG}"
-    PRIORITY=""   # priority 0 (less preemptible), matched to baseline; <=8 A100 cap
     ;;
   *) echo "ERROR: --mode must be smoke or full" >&2; exit 2 ;;
 esac
@@ -164,11 +183,13 @@ if [ "$STAGE" = 1 ]; then
   echo "staged."
 fi
 
-echo "=== apply $JOB_NAME: mode=$MODE train-mode=$TRAIN_MODE resume=$RESUME_MODE lr=$LR gpus=$GPUS frames=$FRAMES limit=$LIMIT N=$NUM_LATENTS save_steps=$SAVE_STEPS metrics_every=$METRICS_EVERY extra_args='$EXTRA_ARGS' ==="
+echo "=== apply $JOB_NAME: mode=$MODE train-mode=$TRAIN_MODE resume=$RESUME_MODE lr=$LR gpu-type=$GPU_TYPE gpus=$GPUS frames=$FRAMES limit=$LIMIT N=$NUM_LATENTS save_steps=$SAVE_STEPS metrics_every=$METRICS_EVERY priority='$PRIORITY' extra_args='$EXTRA_ARGS' ==="
 sed -e "s|@@JOB_NAME@@|$JOB_NAME|g" \
     -e "s|@@SRC_DEST@@|$SRC_DEST|g" \
     -e "s|@@RESUME_MODE@@|$RESUME_MODE|g" \
     -e "s|@@PRIORITY@@|$PRIORITY|g" \
+    -e "s|@@GPU_RESOURCE@@|$GPU_RESOURCE|g" \
+    -e "s|@@GPU_PRODUCT@@|$GPU_PRODUCT|g" \
     -e "s|@@NUM_GPUS@@|$GPUS|g" \
     -e "s|@@NUM_FRAMES@@|$FRAMES|g" \
     -e "s|@@META_LIMIT@@|$LIMIT|g" \

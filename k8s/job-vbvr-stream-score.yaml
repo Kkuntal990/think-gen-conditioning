@@ -1,0 +1,86 @@
+# VBVR-Bench STREAMING SCORER (CPU-only) — TEMPLATE.
+# Scores generated videos AS THEY LAND, concurrent with generation, on a CPU helper
+# pod (no GPU → no a100 quota). Runs streaming_score.py (from the staged source),
+# which reuses VBVR-EvalKit's per-video functions so results match the stock scorer.
+# Deploy any time (even before gen finishes); it polls until @@TARGET@@ videos are
+# scored, then writes the final Overall to /outputs/eval/@@RUN_NAME@@.results.log.
+# Render (RUN_NAME/GT_BASE/TARGET) + apply; NO initContainer wait.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vbvr-stream-score-@@RUN_NAME@@
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: vbvr-stream-score
+    run: "@@RUN_NAME@@"
+spec:
+  backoffLimit: 4          # resume-safe-ish: on restart it re-scores from scratch (cache is in-mem)
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: vbvr-stream-score
+        run: "@@RUN_NAME@@"
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:   # avoid the known-wedged cephfs node
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values: ["alveo.sdsu.edu"]
+      containers:
+      - name: stream-score
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          SRC=/outputs/think-gen-vlmcond-src
+          OUT="/outputs/eval/@@RUN_NAME@@"
+          RESULTS_LOG="/outputs/eval/@@RUN_NAME@@.results.log"
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+          pip install -U pip 2>&1 | tail -1
+          git clone https://github.com/Video-Reason/VBVR-EvalKit.git /workspace/VBVR-EvalKit
+          (pip install -e /workspace/VBVR-EvalKit 2>&1 | tail -3) || \
+            (pip install -r /workspace/VBVR-EvalKit/requirements.txt 2>&1 | tail -3) || true
+          echo "=== streaming score @@RUN_NAME@@ (target=@@TARGET@@); polls as videos land ==="
+          EVALKIT_DIR=/workspace/VBVR-EvalKit python $SRC/scripts/eval/streaming_score.py \
+            --model_path "$OUT" --gt_base "@@GT_BASE@@" --target @@TARGET@@ \
+            --device cuda --poll 30 --idle-timeout 5400 2>&1 | tee "$RESULTS_LOG"
+          echo "=== streaming score complete; results at $RESULTS_LOG ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        resources:
+          limits:
+            memory: "24Gi"
+            cpu: "4"
+          requests:
+            memory: "24Gi"
+            cpu: "4"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 16Gi

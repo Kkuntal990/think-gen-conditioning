@@ -318,7 +318,7 @@
         <span>Updated&nbsp; <b>June 28, 2026</b></span>
         <span>Stage&nbsp; <b>VLM→WAN conditioning</b></span>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">01 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">01 / 24</span></div>
     </div>
   </section>
 
@@ -352,7 +352,7 @@
           <span class="tag">pixel-based verification</span><span class="tag">high logical density</span>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">02 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">02 / 24</span></div>
     </div>
   </section>
 
@@ -373,7 +373,7 @@
           <div class="panel flat"><div class="p-head"><span class="p-title">Out-of-Domain</span></div><ul class="ticks"><li>50 <b>novel families</b> testing transfer · 250 samples</li></ul></div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">03 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">03 / 24</span></div>
     </div>
   </section>
 
@@ -407,7 +407,7 @@
         </div>
         <div class="callout"><b>Why 5B:</b> a full-parameter run that fits our cluster, keeps the VideoRLVR base architecture, and slashes cost versus A14B — without giving up native-resolution evaluation.</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">04 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">04 / 24</span></div>
     </div>
   </section>
 
@@ -438,7 +438,7 @@
         </div>
         <div class="cite">500 samples (250 ID / 250 OOD) · step-24990 · <b>A14B (0.5739) ties 5B LoRA (0.5704)</b> — scale buys ~nothing at 100k; both ~7.9% below the paper's matched-100k 0.623</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">05 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">05 / 24</span></div>
     </div>
   </section>
 
@@ -466,7 +466,7 @@
         </div>
         <div class="callout"><b>The pivot:</b> scaling data alone is exhausted — closing the ID→OOD gap needs an explicit reasoning signal, not more samples.</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">06 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">06 / 24</span></div>
     </div>
   </section>
 
@@ -500,7 +500,7 @@
         </div>
         <div class="callout"><b>Cache the reasoning, not the words:</b> we re-encode this full sequence and store the frozen hidden states. <code>&lt;/think&gt;</code> is forced at a 512-token budget → <b>100% closure</b>, ~12.3% answer-truncation across 100k clips.</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">07 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">07 / 24</span></div>
     </div>
   </section>
 
@@ -552,7 +552,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">08 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">08 / 24</span></div>
     </div>
   </section>
 
@@ -585,7 +585,7 @@
         </div>
         <div class="cite">Robustness: for the ~10–15% of clips whose reasoning truncates, the byte-identical prefill view stays intact → prefill-dominant conditioning is safe.</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">09 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">09 / 24</span></div>
     </div>
   </section>
 
@@ -623,7 +623,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">10 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">10 / 24</span></div>
     </div>
   </section>
 
@@ -657,7 +657,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">11 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">11 / 24</span></div>
     </div>
   </section>
 
@@ -694,7 +694,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">12 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">12 / 24</span></div>
     </div>
   </section>
 
@@ -721,7 +721,7 @@
         </div>
         <div class="callout warn"><b>The open problem:</b> VLM-conditioning <b>regressed −0.0196</b> vs the LoRA base — concentrated In-Domain (−0.0345), OOD essentially flat (−0.005). Fine-tuning ties across 5B↔A14B; the plan didn't help. Why?</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">13 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">13 / 24</span></div>
     </div>
   </section>
 
@@ -763,7 +763,7 @@
         </div>
         <div class="callout"><b>But the plan is good:</b> cached VLM tokens are task-identifiable at <b>90–100%</b> via kNN (chance 4.2%), including the reasoning region alone. <b>This is not a bad-plan problem.</b></div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">14 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">14 / 24</span></div>
     </div>
   </section>
 
@@ -799,7 +799,7 @@
           <div class="cite">the trained dose still injected a <b>1–23% constant-bias distractor</b> into all 10 blocks — a real distractor, plausibly part of the ID drop.</div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">15 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">15 / 24</span></div>
     </div>
   </section>
 
@@ -836,7 +836,7 @@
         </div>
         <div class="callout"><b>Verdict — NO-GO, but diagnostic gold:</b> the connector produces a genuinely useful plan at init and the optimizer discards it within ~500 steps. A <b>keep-the-good-plan-alive</b> problem, not a bad-plan problem. (Plumbing fixes — mean-centering, zero-init out_vlm, k/v warm-start, 0.01 LayerScale — resolved the June gradient starvation; muting persists.)</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">16 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">16 / 24</span></div>
     </div>
   </section>
 
@@ -868,7 +868,217 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">17 / 17</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">17 / 24</span></div>
+    </div>
+  </section>
+
+  <!-- 18 · PIPELINE FIXES — divider (date) -->
+  <section class="slide" tabindex="-1">
+    <div class="card">
+      <div class="kicker">Progress Update · July 17, 2026</div>
+      <h2 class="s-title">Pipeline Fixes: <span class="accent">Keeping the Plan Alive</span></h2>
+      <p class="lede">Four changes attack the RCA root cause — the optimizer muting a genuinely useful plan. Losses that <b>can't be gated off</b>, a gate that <b>can't decay</b>, training that <b>needs</b> the plan, and inference that can <b>dial it up</b>.</p>
+      <div class="body-wrap">
+        <div class="cols c2 metrics">
+          <div class="metric hi"><span class="k">Fix 1 · anti-collapse anchors</span><span class="val" style="font-size:clamp(15px,2.1cqw,23px)">align + disp + VICReg</span><span class="sub">on the connector output — upstream of the gate</span></div>
+          <div class="metric hi"><span class="k">Fix 2 · the gate</span><span class="val" style="font-size:clamp(15px,2.1cqw,23px)">LayerScale frozen @ 0.01</span><span class="sub">removes the mute pathway</span></div>
+          <div class="metric hi"><span class="k">Fix 3 · condition-dropout</span><span class="val" style="font-size:clamp(15px,2.1cqw,23px)">8-cell mixture</span><span class="sub">drops text AND image → the plan must carry</span></div>
+          <div class="metric hi"><span class="k">Fix 4 · inference</span><span class="val" style="font-size:clamp(15px,2.1cqw,23px)">nested plan-CFG · s_P</span><span class="sub">a dedicated, dial-able plan axis</span></div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">18 / 24</span></div>
+    </div>
+  </section>
+
+  <!-- 19 · AUX LOSS 1 · alignment (REPA) -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">Auxiliary Loss 1 / 2 · Alignment (REPA)</div>
+      <h2 class="s-title">Anchor the Plan to a <span class="accent">Discriminative Target</span></h2>
+      <p class="lede">Pull the connector output toward the clip's <b>own</b> frozen VLM feature — which is 90–100% task-identifiable by kNN. A clip-invariant constant then carries strictly positive loss, so <b>collapse becomes infeasible</b>.</p>
+      <div class="body-wrap">
+        <div class="formula"><span class="v">ℒ<sub>align</sub></span> = − cos( h(pool<sub>N</sub>(c)) , ℓ2(t) )&nbsp;&nbsp;&nbsp;<span class="t">// c = connector out [B,N,d] · t = clip's pooled, centered VLM feature (frozen)</span></div>
+        <div class="cols c2-3">
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">Components</span></div>
+            <ul class="ticks">
+              <li><b>h</b> = 3-layer MLP head <code>d_dit→2048→2048→d_vlm</code> (SiLU).</li>
+              <li><b>t</b> = per-clip pooled, centered VLM cache feature — frozen, kNN 90–100%.</li>
+              <li>Weight <code>λ_align = 0.5</code>.</li>
+            </ul>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">Why it doesn't hurt</span></div>
+            <ul class="ticks">
+              <li><b>Attaches to the connector output</b> — upstream of the per-block gate &amp; outside the checkpointed DiT blocks → the gate <b>cannot cancel it</b> and grad-checkpointing cannot zero it. The exact v1 muting route is closed.</li>
+              <li>Target is the <b>same plan already conditioning</b> — no new or conflicting supervision, no label leakage.</li>
+              <li>Small aux weight; the flow-matching loss still leads.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">19 / 24</span></div>
+    </div>
+  </section>
+
+  <!-- 20 · AUX LOSS 2 · dispersion + VICReg -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">Auxiliary Loss 2 / 2 · Dispersion (+ VICReg belt)</div>
+      <h2 class="s-title">Push Distinct Clips <span class="accent">Apart</span></h2>
+      <p class="lede">A dispersive repulsion drives <code>between_clip_cos</code> down directly — the exact collapse metric — while a one-sided VICReg belt guards within-clip token diversity.</p>
+      <div class="body-wrap">
+        <div class="formula"><span class="v">ℒ<sub>disp</sub></span> = log mean<sub>j</sub> exp( − ‖z − Q<sub>j</sub>‖² / τ )&nbsp;&nbsp;<span class="t">// z, Q ℓ2-normalized (unit sphere) · XBM FIFO queue |Q|=2048 · after 1000-step warmup</span></div>
+        <div class="formula"><span class="v">ℒ<sub>vicreg</sub></span> = mean( relu( γ − √(Var(Z)+ε) ) )&nbsp;&nbsp;<span class="t">// one-sided hinge · γ=1.0 · Z = c reshaped [B·N, d]</span></div>
+        <div class="formula"><span class="v">ℒ<sub>anchor</sub></span> = 0.5·ℒ<sub>align</sub> + 0.5·ℒ<sub>disp</sub> + 0.16·ℒ<sub>vicreg</sub>&nbsp;&nbsp;<span class="t">// added to the flow-matching loss, all fp32</span></div>
+        <div class="cols c2">
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">Dispersion — why it doesn't hurt</span></div>
+            <ul class="ticks">
+              <li>Only repels <b>different clips'</b> pooled outputs → purely anti-collapse, orthogonal to the generative target.</li>
+              <li><b>Angle-only</b> (normalized): removes the ‖z‖ norm lever that would otherwise drive within-clip token collapse.</li>
+              <li>Warms up 1000 steps so it never fires on an empty queue.</li>
+            </ul>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">VICReg — why it doesn't hurt</span></div>
+            <ul class="ticks">
+              <li><b>One-sided hinge</b>: once per-dim std ≥ γ the gradient is <b>exactly zero</b> — a belt that can't touch a healthy connector.</li>
+              <li>Small weight (0.16); guards only the within-clip diversity axis.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">20 / 24</span></div>
+    </div>
+  </section>
+
+  <!-- 21 · fixed gate + condition-dropout plan -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">Training Fixes · Gate + Condition-Dropout</div>
+      <h2 class="s-title">Freeze the Gate, <span class="accent">Force the Plan</span></h2>
+      <div class="body-wrap">
+        <div class="cols c2">
+          <div class="panel">
+            <div class="p-head"><span class="p-title">The gate — fixed at 0.01</span></div>
+            <div class="rail" style="gap:8px">
+              <div class="db muted small" style="flex:1"><span class="dbk">⚠ v1 · learnable</span><span class="dbt">LayerScale init 0.01 → optimizer muted it → ~0.005</span></div>
+              <span class="arw">→</span>
+              <div class="db train small" style="flex:1"><span class="dbk">✓ new · --fixed_scale 0.01</span><span class="dbt">scale frozen, requires_grad = False</span></div>
+            </div>
+            <div class="formula" style="margin-top:2px">out = text_out + <span class="g">0.01</span>·out_vlm(attn_vlm)&nbsp;&nbsp;<span class="t">// 0.01 pinned; branch still grows via out_vlm / v_vlm</span></div>
+            <div class="cite">removes the gate as a mute pathway; the zero-init, dense-gradient <code>out_vlm</code> is the only lever left — the optimizer can no longer close the branch by decaying a scalar.</div>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-title">Condition-dropout plan · default table</span></div>
+            <div class="tbl-wrap">
+              <table>
+                <thead><tr><th>(text · image · plan)</th><th>prob</th><th>cell</th></tr></thead>
+                <tbody>
+                  <tr><td class="mono">1 · 1 · 1</td><td class="m">0.30</td><td>keep-all</td></tr>
+                  <tr class="ours"><td class="mono">0 · 0 · 1</td><td class="m">0.20</td><td>plan-only (forcing)</td></tr>
+                  <tr><td class="mono">1 · 0 · 1</td><td class="m">0.15</td><td>text + plan</td></tr>
+                  <tr><td class="mono">1 · 1 · 0</td><td class="m">0.15</td><td>text + image</td></tr>
+                  <tr><td class="mono">0 · 1 · 1</td><td class="m">0.10</td><td>image + plan</td></tr>
+                  <tr><td class="mono">1·0·0 / 0·1·0 / 0·0·0</td><td class="m">0.10</td><td>text / image / none</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="cite">drops <b>text AND image</b> (RCA: text + first-frame make the plan redundant) → marginals text 64% / image 58% / plan 75%. text→"" · plan→null-bypass · image→drop <code>input_image</code>.</div>
+          </div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">21 / 24</span></div>
+    </div>
+  </section>
+
+  <!-- 22 · denoise + nested plan-CFG s_P -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">Inference · Nested Plan-CFG</div>
+      <h2 class="s-title">Denoising with a <span class="accent">Dial-able Plan Axis (s<sub>P</sub>)</span></h2>
+      <p class="lede">Before, the plan rode in both CFG passes and cancelled in the delta — no plan guidance. Now the plan is its own guidance axis, swept at eval.</p>
+      <div class="body-wrap">
+        <div class="formula">Euler flow · 50 steps · shift 5:&nbsp;&nbsp; x<sub>σ'</sub> = x<sub>σ</sub> + v̂·(σ' − σ)</div>
+        <div class="formula"><span class="v">v̂</span> = v(∅<sub>T</sub>,I,∅<sub>P</sub>) + <span class="v">s<sub>T</sub></span>·[v(T,I,∅<sub>P</sub>) − v(∅<sub>T</sub>,I,∅<sub>P</sub>)] + <span class="g">s<sub>P</sub></span>·[v(T,I,P) − v(T,I,∅<sub>P</sub>)]</div>
+        <div class="cols c2-3">
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">Guidance details</span></div>
+            <ul class="ticks">
+              <li>Inner delta = the plan's <b>marginal contribution given text + image</b> → only the plan's novel direction is amplified (IP2P-nested).</li>
+              <li><b>3 forwards/step</b>: (∅T,∅P), (T,∅P), (T,P) — plan only in the third; the negative pass is <b>never</b> contaminated. Image I rides un-guided in all passes.</li>
+              <li>Implemented by a composition surrogate → <b>no DiffSynth fork</b>; a byte-exact seam check refuses to run on version drift.</li>
+            </ul>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-eyebrow">The s<sub>P</sub> sweep</span></div>
+            <div class="tags">
+              <span class="chip"><b>s_T</b> = 5.0 (fixed)</span>
+              <span class="chip">s_P = 0 → baseline</span>
+              <span class="chip">s_P = 1.0</span>
+              <span class="chip">s_P = 1.5 (default)</span>
+              <span class="chip">s_P = 2.0</span>
+            </div>
+            <ul class="ticks" style="margin-top:8px">
+              <li><code>s_P = 0</code> recovers baseline text-CFG <b>exactly</b> (bit-identical; the plan pass is skipped).</li>
+              <li><code>s_P = 1</code> = plan un-amplified; <code>&gt; 1</code> amplifies the plan's marginal direction.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">22 / 24</span></div>
+    </div>
+  </section>
+
+  <!-- 23 · POST-FIX TRAINING METRICS -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">After the Fixes · Connector Health</div>
+      <h2 class="s-title">Did the Fixes Hold? <span class="accent">Training Metrics</span></h2>
+      <p class="lede">Post-fix <code>[cond-metrics]</code> from the two latest runs (both completed 2026-07-20, LayerScale frozen at 0.01). The training-time collapse and muting from the RCA are <b>gone</b> — most clearly in RO.</p>
+      <div class="body-wrap">
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>metric</th><th>RCA collapse (v1)</th><th>A1 · default table</th><th>RO · reasoning-only</th><th>goal</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">between_clip_cos</td><td class="m cell-neg">~0.99</td><td class="m cell-pos">0.02–0.05</td><td class="m cell-pos">0.03–0.05</td><td>↓ low</td></tr>
+              <tr><td class="mono">within_clip_token_cos</td><td class="m cell-neg">~1.00</td><td class="m cell-pos">0.06–0.08</td><td class="m cell-pos">0.05–0.06</td><td>↓ low</td></tr>
+              <tr><td class="mono">effective rank</td><td class="m cell-neg">~1</td><td class="m cell-pos">6.0–6.8</td><td class="m cell-pos">5.1–5.4</td><td>↑ high</td></tr>
+              <tr><td class="mono">dose_mean</td><td class="m cell-neg">muted</td><td class="m">0.3–0.9</td><td class="m">0.34–0.63</td><td>healthy</td></tr>
+              <tr><td class="mono">scale_max (gate)</td><td class="m cell-neg">decayed → 0.005</td><td class="m cell-pos">0.0100</td><td class="m cell-pos">0.0100</td><td>pinned</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout"><b>Diagnostic win:</b> <b>both</b> runs are un-collapsed — between-clip cos ≈ <b>0.03</b> vs the RCA's <b>0.99</b>, token-diverse (128 latents no longer degenerate to one), and the gate holds at <b>0.01</b>. The anchor losses + frozen scale did what they were designed to do.</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">23 / 24</span></div>
+    </div>
+  </section>
+
+  <!-- 24 · RESULTS -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">Results · VBVR-Bench (500 samples)</div>
+      <h2 class="s-title">New Runs vs the <span class="accent">LoRA Baseline</span></h2>
+      <p class="lede">All new rows evaluated on the latest <b>2026-07-20</b> fixed-config checkpoints (eval verified to post-date each checkpoint). Plan-CFG guidance at scale s<sub>P</sub>.</p>
+      <div class="body-wrap">
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>Model (100k · LoRA r32)</th><th>s<sub>P</sub></th><th>In-Domain</th><th>Out-Domain</th><th>Overall</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">LoRA r32 · SFT baseline</td><td class="m">—</td><td class="m">0.6631</td><td class="m">0.4778</td><td class="m">0.5704</td></tr>
+              <tr><td class="mono">VLM-cond v1 · pre-fix</td><td class="m">—</td><td class="m">0.6286</td><td class="m">0.4730</td><td class="m">0.5508</td></tr>
+              <tr class="ours"><td class="mono">A1 · fixes (default table)</td><td class="m">1.5</td><td class="m">0.5388</td><td class="m">0.4502</td><td class="m">0.4945</td></tr>
+              <tr class="ours"><td class="mono">A1 · fixes (default table)</td><td class="m">0.5</td><td class="m" colspan="3" style="text-align:center;color:var(--muted)">running · 453 / 500</td></tr>
+              <tr class="ours"><td class="mono">RO · fixes (reasoning-only)</td><td class="m">0.5</td><td class="m">0.5648</td><td class="m">0.4543</td><td class="m">0.5096</td></tr>
+              <tr class="ours"><td class="mono">RO · fixes (reasoning-only)</td><td class="m">1.5</td><td class="m">0.5592</td><td class="m">0.4683</td><td class="m">0.5138</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout warn"><b>Honest read:</b> training-time collapse is fixed (prev slide), yet the VBVR-Bench score still trails the LoRA baseline (0.5704) and pre-fix v1 (0.5508); s<sub>P</sub> 0.5→1.5 barely moves it. The plan is <b>alive but not yet informative at the output</b> — an output-attribution problem, not collapse. RO ≥ A1 tracks RO's healthier connector.</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">24 / 24</span></div>
     </div>
   </section>
 
@@ -876,7 +1086,7 @@
 
 <div class="hud">
   <button id="prev" aria-label="Previous slide">&#8593;</button>
-  <span class="count" id="count">01 / 17</span>
+  <span class="count" id="count">01 / 24</span>
   <button id="next" aria-label="Next slide">&#8595;</button>
 </div>
 

@@ -266,6 +266,17 @@ def main() -> None:
     # nodes). Both run on the default PG, so raise its timeout to absorb them.
     accelerator = accelerate.Accelerator(
         gradient_accumulation_steps=args.gradient_accumulation_steps,
+        # use_seedable_sampler=True is LOAD-BEARING for correct preemption resume.
+        # The clean-resume patch skips already-seen batches with skip_first_batches,
+        # which only lands on the right samples if the epoch shuffle is reproducible
+        # across restarts. With the accelerate DEFAULT (False), the shuffle is drawn
+        # from the global RNG at iterate-time — and bitexact load_state() RESTORES the
+        # checkpoint's RNG, so the resumed epoch re-shuffles differently => the skip
+        # lands on the WRONG batches (empirically: hundreds of samples re-trained and a
+        # matching number never seen per resume, over a 1-epoch run). Seedable makes the
+        # order a pure fn of (seed, epoch), independent of the restored RNG. See
+        # scripts/train/train_vlm_cond.py resume path + tests/test_resume_mode.py.
+        dataloader_config=accelerate.DataLoaderConfiguration(use_seedable_sampler=True),
         kwargs_handlers=[
             accelerate.DistributedDataParallelKwargs(
                 find_unused_parameters=args.find_unused_parameters
@@ -378,50 +389,96 @@ def main() -> None:
     if args.metrics_every >= 0 and args.vlm_calib_samples > 0:
         import csv as _csv
 
-        rels = []
-        with open(args.dataset_metadata_path, newline="") as f:
-            for row in _csv.DictReader(f):
-                rels.append(row["vlm_feature"])
-                if len(rels) >= args.vlm_calib_samples:
-                    break
-        # Strided shard so each rank gets an even spread across the (ordered) set.
-        shard = rels[accelerator.process_index :: accelerator.num_processes]
+        # feature_mean is load-bearing: it removes Qwen's "massive activations" before the
+        # projection (without it the projected context collapses — between-clip cos ~0.96).
+        # It is a deterministic function of the calib set, so we cache the fitted tensor
+        # next to the checkpoint and, on any RESUME, LOAD it instead of re-running the
+        # ~20-min cooperative streaming fit (preemption is routine on the opportunistic H100
+        # lane). This is correct regardless of whether accelerate.load_state carries the
+        # buffer: bitexact save uses exclude_frozen_parameters=True, so buffer restore is
+        # NOT guaranteed — the cached .pt makes the resumed centering correct either way.
+        _fm_cache = os.path.join(args.output_path, "feature_mean.pt")
+        _fm_loaded = False
+        if os.path.exists(_fm_cache):
+            try:
+                _fm = torch.load(_fm_cache, map_location="cpu", weights_only=True)
+                if tuple(_fm.shape) == tuple(connector.feature_mean.shape):
+                    connector.feature_mean.copy_(_fm.to(connector.feature_mean.dtype))
+                    _fm_loaded = True
+                    if accelerator.is_main_process:
+                        logger.info(
+                            "loaded cached feature_mean %s (shape=%s, |mean| per layer=%s) "
+                            "-> SKIPPED the ~20-min refit on resume",
+                            _fm_cache,
+                            tuple(_fm.shape),
+                            [
+                                round(float(connector.feature_mean[i].abs().mean()), 3)
+                                for i in range(n_tap)
+                            ],
+                        )
+                elif accelerator.is_main_process:
+                    logger.warning(
+                        "cached feature_mean %s shape %s != %s; ignoring, refitting",
+                        _fm_cache,
+                        tuple(_fm.shape),
+                        tuple(connector.feature_mean.shape),
+                    )
+            except Exception as _e:  # noqa: BLE001 — a corrupt/partial cache must not block; refit
+                if accelerator.is_main_process:
+                    logger.warning("failed to load cached feature_mean (%r); refitting", _e)
 
-        def _stream_shard():
-            for r in shard:
-                rec = torch.load(os.path.join(vlm_base, r), map_location="cpu", weights_only=False)
-                h = rec["hidden"]  # [L, T, d_vlm]
-                if args.reasoning_only:
-                    # Fit centering over the SAME tokens the connector attends: SELECT
-                    # (not zero) the reasoning columns so partial_feature_sum's
-                    # n_tokens (h.shape[1]) counts only kept tokens → correct mean.
-                    keep = reasoning_token_mask(rec["token_region"])  # [T] bool
-                    h = h[:, keep, :]
-                yield h
+        if not _fm_loaded:
+            rels = []
+            with open(args.dataset_metadata_path, newline="") as f:
+                for row in _csv.DictReader(f):
+                    rels.append(row["vlm_feature"])
+                    if len(rels) >= args.vlm_calib_samples:
+                        break
+            # Strided shard so each rank gets an even spread across the (ordered) set.
+            shard = rels[accelerator.process_index :: accelerator.num_processes]
 
-        total, n_tokens, n_caches = connector.partial_feature_sum(_stream_shard())
-        if accelerator.num_processes > 1:
-            import torch.distributed as dist
+            def _stream_shard():
+                for r in shard:
+                    rec = torch.load(
+                        os.path.join(vlm_base, r), map_location="cpu", weights_only=False
+                    )
+                    h = rec["hidden"]  # [L, T, d_vlm]
+                    if args.reasoning_only:
+                        # Fit centering over the SAME tokens the connector attends: SELECT
+                        # (not zero) the reasoning columns so partial_feature_sum's
+                        # n_tokens (h.shape[1]) counts only kept tokens → correct mean.
+                        keep = reasoning_token_mask(rec["token_region"])  # [T] bool
+                        h = h[:, keep, :]
+                    yield h
 
-            # Pack [sum.flatten(), n_tokens] into one fp64 tensor for a single
-            # all-reduce on the default PG (raised timeout absorbs node skew).
-            packed = torch.cat([total.reshape(-1), total.new_tensor([float(n_tokens)])]).to(
-                accelerator.device
-            )
-            dist.all_reduce(packed, op=dist.ReduceOp.SUM)
-            total = packed[:-1].reshape(total.shape).cpu()
-            n_tokens = int(packed[-1].item())
-        connector.set_feature_mean_from_sum(total, n_tokens)
-        if accelerator.is_main_process:
-            logger.info(
-                "fitted feature_mean over %d caches (%d ranks x ~%d, %d tokens): "
-                "|mean| per layer = %s",
-                len(rels),
-                accelerator.num_processes,
-                len(shard),
-                n_tokens,
-                [round(float(connector.feature_mean[i].abs().mean()), 3) for i in range(n_tap)],
-            )
+            total, n_tokens, n_caches = connector.partial_feature_sum(_stream_shard())
+            if accelerator.num_processes > 1:
+                import torch.distributed as dist
+
+                # Pack [sum.flatten(), n_tokens] into one fp64 tensor for a single
+                # all-reduce on the default PG (raised timeout absorbs node skew).
+                packed = torch.cat([total.reshape(-1), total.new_tensor([float(n_tokens)])]).to(
+                    accelerator.device
+                )
+                dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+                total = packed[:-1].reshape(total.shape).cpu()
+                n_tokens = int(packed[-1].item())
+            connector.set_feature_mean_from_sum(total, n_tokens)
+            # Persist the fit so any future RESUME skips it (tiny [n_tap, d_vlm] tensor;
+            # main rank only — output_path may not exist yet on a cold start).
+            if accelerator.is_main_process:
+                os.makedirs(args.output_path, exist_ok=True)
+                torch.save(connector.feature_mean.detach().cpu(), _fm_cache)
+                logger.info(
+                    "fitted feature_mean over %d caches (%d ranks x ~%d, %d tokens): "
+                    "|mean| per layer = %s; cached -> %s",
+                    len(rels),
+                    accelerator.num_processes,
+                    len(shard),
+                    n_tokens,
+                    [round(float(connector.feature_mean[i].abs().mean()), 3) for i in range(n_tap)],
+                    _fm_cache,
+                )
     inject = (
         [int(x) for x in args.vlm_inject_layers.split(",")]
         if args.vlm_inject_layers

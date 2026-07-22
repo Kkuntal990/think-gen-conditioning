@@ -52,7 +52,10 @@ spec:
           pip install -U pip 2>&1 | tail -1
           git clone -q https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
           pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -2
-          pip install "transformers>=4.57.0" accelerate modelscope huggingface_hub \
+          # Pin transformers to 4.x: 5.x's sharding_utils imports torch.distributed.tensor.DTensor
+          # (needs torch>=2.5; image is torch 2.4 -> ImportError). <5 also matches TRAINING's
+          # transformers for VLM-feature parity (Qwen3-VL support lands in >=4.57).
+          pip install "transformers>=4.57.0,<5" accelerate modelscope huggingface_hub \
             imageio imageio-ffmpeg librosa safetensors 2>&1 | tail -3
           # Pre-warm the VLM once so shards on the same node don't race the download
           # (skipped in cache mode — no VLM is loaded when reading pre-extracted features).
@@ -66,7 +69,7 @@ spec:
           python "${SRC}/scripts/eval/run_vbvr_bench_vlmcond.py" \
             --gt-base "@@GT_BASE@@" --out "$OUT" --model-dir "@@MODEL_DIR@@" \
             --ckpt "@@CKPT@@" --vlm-model-id "@@VLM_MODEL_ID@@" --vlm-cache-root "@@VLM_CACHE_ROOT@@" \
-            --height 0 --width 0 --num-frames 0 --max-pixels @@MAX_PIXELS@@ --fps 16 --offload \
+            --height 0 --width 0 --num-frames 0 --max-pixels @@MAX_PIXELS@@ --fps 16 @@OFFLOAD@@ \
             --num-shards @@TOTAL_SHARDS@@ --shard ${SHARD} --limit @@LIMIT@@ \
             2>&1 | tee "$OUT/gen.shard${SHARD}.log"
           touch "$OUT/.done.shard${SHARD}"

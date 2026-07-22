@@ -31,6 +31,20 @@ def test_loop_replacement_has_three_modes_and_no_skip_resume() -> None:
     assert "load_module_strict" in body  # bitexact load tolerates the missing base
 
 
+def test_train_script_uses_seedable_sampler_for_resume_correctness() -> None:
+    """The Accelerator MUST set use_seedable_sampler=True, else preemption resume
+    re-shuffles the epoch (load_state restores the RNG the default sampler draws from)
+    and skip_first_batches lands on the wrong batches -> repeated + never-seen samples.
+    Verified empirically against accelerate 1.14.0; this locks it against regression.
+    """
+    src = (_ROOT / "scripts" / "train" / "train_vlm_cond.py").read_text()
+    assert "DataLoaderConfiguration(use_seedable_sampler=True)" in src, (
+        "train_vlm_cond.py must build the Accelerator with "
+        "dataloader_config=DataLoaderConfiguration(use_seedable_sampler=True) so "
+        "skip_first_batches resumes the exact same sample order after a preemption"
+    )
+
+
 def test_launcher_rejects_lora_resume_for_full_ft() -> None:
     launcher = _ROOT / "scripts" / "train" / "launch_vlm_cond.sh"
     r = subprocess.run(
