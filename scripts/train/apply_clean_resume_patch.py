@@ -20,14 +20,19 @@ Accelerate's model/optimizer state primitives:
     - ``lora``: no ``save_state``; weights resume from the newest ``step-N.safetensors``
       ModelLogger already writes (the adapter), optimizer restarts fresh. LoRA-only.
     - ``off``: no resume; always start from step 0.
-* State is written to ``accelerate_checkpoints/step-N.incomplete``. A versioned
-  manifest is fsynced before an atomic rename to ``step-N``; the previous two committed
-  versions remain. Resume scans only committed directories and fails closed on any
-  state/step/contract/RNG disagreement.
+* State is written to ``accelerate_checkpoints/step-N.incomplete``; the whole tree is
+  recursively fsynced and a versioned manifest written before an atomic rename to
+  ``step-N``; the previous two committed versions remain. Resume scans only committed
+  directories and fails closed on any state/step/contract disagreement. The manifest's
+  gating ``contract`` holds only fields whose change makes a resume incorrect; volatile
+  facts (library/toolkit/GPU names) are recorded under ``environment`` for diagnostics
+  but are NOT hashed, so a dependency bump or a GPU-type fallback can't brick a resume.
 * Shuffle, worker seeding, and condition-dropout masks are deterministic by epoch and
-  sample index, so ``skip_first_batches`` yields only the unseen suffix.
+  sample index (accelerate's SeedableRandomSampler drives the order), so
+  ``skip_first_batches`` yields only the unseen suffix. accelerate itself persists and
+  restores per-rank RNG on save_state/load_state (verified for accelerate 1.14).
 * A guarded read-only path accepts the old ``accelerate_state`` + ``global_step.json``
-  pair only when the restored DeepSpeed engine step and per-rank RNG state agree.
+  pair only when the restored DeepSpeed engine step agrees with the recorded step.
 
 The stock weights-only ``step-N.safetensors`` saves are kept (eval loads those).
 
@@ -89,15 +94,9 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
     import hashlib as _tg_hashlib
     import importlib.metadata as _tg_metadata
     import json as _tg_json
-    import random as _tg_random
     import re as _tg_re
     import shutil as _tg_shutil
     import sys as _tg_sys
-
-    try:
-        import numpy as _tg_np
-    except ImportError as _tg_e:
-        raise RuntimeError("bit-exact resume requires numpy") from _tg_e
 
     if int(accelerator.gradient_accumulation_steps) != 1:
         raise RuntimeError(
@@ -123,6 +122,25 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
     if save_steps is not None and save_steps <= 0:
         raise RuntimeError("[clean-resume] save_steps must be positive or None")
 
+    # Exact-resume shuffle REQUIRES accelerate's seedable sampler: the sample order must
+    # be a pure function of (data_seed, epoch), independent of the model RNG that
+    # load_state restores. Fail closed if it is off, or if the sampler's configured
+    # data_seed disagrees with the loop's _tg_data_seed (a silent desync would reshuffle
+    # the epoch on resume and skip_first_batches would skip the WRONG batches). This is
+    # the single source-of-truth check; the DataLoader carries no generator of its own.
+    _tg_dl_cfg = getattr(accelerator, "dataloader_config", None)
+    if _tg_dl_cfg is None or not getattr(_tg_dl_cfg, "use_seedable_sampler", False):
+        raise RuntimeError(
+            "[clean-resume] use_seedable_sampler must be True for exact resume; set it in "
+            "the Accelerator's DataLoaderConfiguration"
+        )
+    _tg_cfg_data_seed = getattr(_tg_dl_cfg, "data_seed", None)
+    if _tg_cfg_data_seed is None or int(_tg_cfg_data_seed) != int(_tg_data_seed):
+        raise RuntimeError(
+            f"[clean-resume] data_seed desync: sampler={_tg_cfg_data_seed!r} vs "
+            f"loop={_tg_data_seed!r}; both must derive from THINKGEN_DATA_SEED"
+        )
+
     _tg_output = model_logger.output_path
     _tg_checkpoint_root = _tg_os.path.join(_tg_output, "accelerate_checkpoints")
     _tg_lora_root = _tg_os.path.join(_tg_output, "lora_resume")
@@ -144,6 +162,24 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
             _tg_os.fsync(fd)
         finally:
             _tg_os.close(fd)
+
+    def _tg_fsync_tree(root):
+        # Recursively fsync every file AND directory under `root` (bottom-up). Plain
+        # _tg_fsync_dir on the top level does NOT flush DeepSpeed's nested
+        # pytorch_model/ shard subdir, so a hard node crash could otherwise commit a
+        # dir with truncated shards. Each rank calls this on its own writes.
+        for dirpath, _dirnames, filenames in _tg_os.walk(root, topdown=False):
+            for name in filenames:
+                fpath = _tg_os.path.join(dirpath, name)
+                try:
+                    fd = _tg_os.open(fpath, _tg_os.O_RDONLY)
+                except OSError:
+                    continue
+                try:
+                    _tg_os.fsync(fd)
+                finally:
+                    _tg_os.close(fd)
+            _tg_fsync_dir(dirpath)
 
     def _tg_atomic_json(path, payload):
         parent = _tg_os.path.dirname(path)
@@ -186,6 +222,9 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
     _tg_gpu_name = "cpu"
     if torch.cuda.is_available():
         _tg_gpu_name = torch.cuda.get_device_name(accelerator.device)
+    # GATING contract: ONLY fields whose change would make a resume INCORRECT. A mismatch
+    # fails closed (refuses to resume). num_processes stays here on purpose — a ZeRO
+    # optimizer checkpoint cannot be bit-exactly resumed at a different world size.
     _tg_contract = {
         "schema_version": _tg_schema,
         "dataset_length": len(dataset),
@@ -202,6 +241,11 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
         "scheduler_type": f"{type(scheduler).__module__}.{type(scheduler).__qualname__}",
         "condition_dropout_table": getattr(dataset, "table", None),
         "trainable_parameters_sha256": _tg_trainable_sha,
+    }
+    # Diagnostics ONLY: recorded in the manifest but NOT hashed/compared, so a PyPI
+    # bump (deepspeed/accelerate/transformers) or a GPU-type fallback (e.g. H100->A100)
+    # between launch and a days-later resume cannot brick the run on a contract mismatch.
+    _tg_environment = {
         "python": _tg_sys.version.split()[0],
         "torch": str(torch.__version__),
         "cuda": torch.version.cuda,
@@ -212,6 +256,7 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
     # Round-trip tuples and version-like string subclasses to JSON primitives so
     # the in-memory contract compares equal to the manifest read after restart.
     _tg_contract = _tg_json.loads(_tg_json.dumps(_tg_contract, sort_keys=True))
+    _tg_environment = _tg_json.loads(_tg_json.dumps(_tg_environment, sort_keys=True))
     _tg_contract_sha = _tg_hashlib.sha256(
         _tg_json.dumps(_tg_contract, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -223,6 +268,7 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
             "global_step": int(step),
             "contract": _tg_contract,
             "contract_sha256": _tg_contract_sha,
+            "environment": _tg_environment,  # diagnostics only; not gated on resume
         }
         payload.update(extra)
         return payload
@@ -283,70 +329,12 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
             checkpoints.append((step, path, payload))
         return sorted(checkpoints)
 
-    def _tg_load_expected_rng(state_dir):
-        rng_path = _tg_os.path.join(
-            state_dir, f"random_states_{accelerator.process_index}.pkl"
-        )
-        if not _tg_os.path.isfile(rng_path):
-            raise RuntimeError(f"[clean-resume] missing per-rank RNG state: {rng_path}")
-        try:
-            state = torch.load(rng_path, map_location="cpu", weights_only=False)
-        except TypeError:
-            state = torch.load(rng_path, map_location="cpu")
-        required = {"step", "random_state", "numpy_random_seed", "torch_manual_seed"}
-        missing = sorted(required - set(state))
-        if missing:
-            raise RuntimeError(f"[clean-resume] RNG checkpoint missing keys: {missing}")
-        if torch.cuda.is_available() and "torch_cuda_manual_seed" not in state:
-            raise RuntimeError("[clean-resume] CUDA RNG state is missing")
-        return state
-
-    def _tg_save_rank_rng(state_dir):
-        # Accelerate 1.14 routes its RNG save through `accelerate.utils.save`, which
-        # writes only on global rank 0 even though the filename contains process_index.
-        # Write every rank's state directly to its unique path, or ranks >0 would
-        # silently keep launch-time RNG after load_state and cease to be bit-exact.
-        state = {
-            "step": accelerator.step,
-            "random_state": _tg_random.getstate(),
-            "numpy_random_seed": _tg_np.random.get_state(),
-            "torch_manual_seed": torch.get_rng_state(),
-        }
-        if torch.cuda.is_available():
-            state["torch_cuda_manual_seed"] = torch.cuda.get_rng_state_all()
-        path = _tg_os.path.join(
-            state_dir, f"random_states_{accelerator.process_index}.pkl"
-        )
-        torch.save(state, path)
-        fd = _tg_os.open(path, _tg_os.O_RDONLY)
-        try:
-            _tg_os.fsync(fd)
-        finally:
-            _tg_os.close(fd)
-
-    def _tg_assert_rng_restored(expected):
-        if _tg_random.getstate() != expected["random_state"]:
-            raise RuntimeError("[clean-resume] Python RNG was not restored exactly")
-        actual_np = _tg_np.random.get_state()
-        saved_np = expected["numpy_random_seed"]
-        if (
-            actual_np[0] != saved_np[0]
-            or not _tg_np.array_equal(actual_np[1], saved_np[1])
-            or actual_np[2:] != saved_np[2:]
-        ):
-            raise RuntimeError("[clean-resume] NumPy RNG was not restored exactly")
-        if not torch.equal(torch.get_rng_state().cpu(), expected["torch_manual_seed"].cpu()):
-            raise RuntimeError("[clean-resume] CPU torch RNG was not restored exactly")
-        if torch.cuda.is_available():
-            actual_cuda = torch.cuda.get_rng_state_all()
-            saved_cuda = expected["torch_cuda_manual_seed"]
-            if len(actual_cuda) != len(saved_cuda) or any(
-                not torch.equal(actual.cpu(), saved.cpu())
-                for actual, saved in zip(actual_cuda, saved_cuda)
-            ):
-                raise RuntimeError("[clean-resume] CUDA RNG was not restored exactly")
-        if int(accelerator.step) != int(expected["step"]):
-            raise RuntimeError("[clean-resume] Accelerate accumulation step was not restored")
+    # NOTE: per-rank RNG is handled by accelerate itself. accelerate 1.14's
+    # save_accelerator_state writes random_states_{process_index}.pkl for EVERY rank
+    # (that RNG write bypasses the main-process gate), and load_state restores each
+    # rank's own file — verified against accelerate 1.14 source + a 2-process run. No
+    # custom RNG save/restore/assert is needed here; add one back only if the pinned
+    # accelerate is downgraded to a version that regresses this.
 
     def _tg_validate_engine_step(step):
         if getattr(accelerator.state, "deepspeed_plugin", None) is None:
@@ -359,7 +347,6 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
             )
 
     def _tg_load_bitexact(state_dir, step):
-        expected_rng = _tg_load_expected_rng(state_dir)
         try:
             if getattr(accelerator.state, "deepspeed_plugin", None) is not None:
                 accelerator.load_state(state_dir, load_module_strict=False)
@@ -370,7 +357,6 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
                 f"[clean-resume] refusing fresh start: failed to load {state_dir}: {exc}"
             ) from exc
         _tg_validate_engine_step(step)
-        _tg_assert_rng_restored(expected_rng)
 
     _tg_committed = _tg_committed_state_checkpoints()
     _tg_lora_committed = _tg_lora_checkpoints()
@@ -485,20 +471,17 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
             dataloader.set_epoch(epoch_id)
         elif hasattr(getattr(dataloader, "sampler", None), "set_epoch"):
             dataloader.sampler.set_epoch(epoch_id)
-        if getattr(dataloader, "generator", None) is not None:
-            dataloader.generator.manual_seed(_tg_data_seed + epoch_id)
 
         _tg_epoch_dl = dataloader
         if epoch_id == _tg_start_epoch:
             _tg_resume_in_epoch = _tg_global_step % _tg_steps_per_epoch
             if _tg_resume_in_epoch > 0:
                 _tg_epoch_dl = accelerator.skip_first_batches(dataloader, _tg_resume_in_epoch)
-                # skip_first_batches constructs a new DataLoaderShard whose iteration
-                # starts at zero; reset both its sampler epoch and isolated generator.
+                # skip_first_batches builds a NEW DataLoaderShard whose epoch counter
+                # starts at zero; re-apply set_epoch so its SeedableRandomSampler yields
+                # the same permutation (whose unseen suffix we want) as the un-skipped one.
                 if hasattr(_tg_epoch_dl, "set_epoch"):
                     _tg_epoch_dl.set_epoch(epoch_id)
-                if getattr(_tg_epoch_dl, "generator", None) is not None:
-                    _tg_epoch_dl.generator.manual_seed(_tg_data_seed + epoch_id)
                 if accelerator.is_main_process:
                     print(
                         f"[clean-resume] epoch {epoch_id}: skipping "
@@ -549,23 +532,22 @@ LOOP_REPLACEMENT = r"""    initialize_deepspeed_gradient_checkpointing(accelerat
                         if accelerator.is_main_process and _tg_os.path.exists(_tg_temp):
                             _tg_shutil.rmtree(_tg_temp)
                         accelerator.wait_for_everyone()
+                        # save_state writes trainable model + optimizer + scheduler +
+                        # per-rank random_states_*.pkl (accelerate handles RNG per rank).
                         accelerator.save_state(
                             _tg_temp, exclude_frozen_parameters=True
                         )
                         accelerator.wait_for_everyone()
-                        _tg_save_rank_rng(_tg_temp)
+                        # Durability: each rank recursively fsyncs its OWN writes (incl.
+                        # DeepSpeed's nested pytorch_model/ shards), then a global sync,
+                        # so a committed dir can't hold truncated shards after a hard
+                        # node crash. Only AFTER that does rank 0 write the manifest and
+                        # atomically rename incomplete -> committed.
+                        _tg_fsync_tree(_tg_temp)
                         accelerator.wait_for_everyone()
                         _tg_os.sync()
                         accelerator.wait_for_everyone()
                         if accelerator.is_main_process:
-                            for rank in range(accelerator.num_processes):
-                                rng_path = _tg_os.path.join(
-                                    _tg_temp, f"random_states_{rank}.pkl"
-                                )
-                                if not _tg_os.path.isfile(rng_path):
-                                    raise RuntimeError(
-                                        f"[clean-resume] incomplete save; missing {rng_path}"
-                                    )
                             _tg_atomic_json(
                                 _tg_os.path.join(_tg_temp, "resume_metadata.json"),
                                 _tg_manifest("bitexact", _tg_global_step),
@@ -652,22 +634,24 @@ DATALOADER_ANCHOR = (
     "collate_fn=lambda x: x[0], num_workers=num_workers)\n"
 )
 DATALOADER_REPLACEMENT = (
-    "    # " + PATCH_MARKER + " isolated data RNG + spawn workers (picklable collate).\n"
+    "    # " + PATCH_MARKER + " spawn workers (picklable collate). persistent_workers=\n"
+    "    # False so per-epoch set_epoch reaches freshly spawned workers. Shuffle ORDER is\n"
+    "    # driven by accelerate's SeedableRandomSampler (DataLoaderConfiguration data_seed\n"
+    "    # + set_epoch), NOT a DataLoader generator, so none is attached here (attaching one\n"
+    "    # is a no-op the seedable sampler overrides, and would only invite false confidence).\n"
     "    import multiprocessing as _tg_mp\n"
     "    import operator as _tg_operator\n"
     "    _tg_data_seed = int(_tg_os.environ.get(\n"
     '        "THINKGEN_DATA_SEED", _tg_os.environ.get("THINKGEN_SEED", "42")))\n'
-    "    _tg_data_generator = torch.Generator()\n"
-    "    _tg_data_generator.manual_seed(_tg_data_seed)\n"
     "    if num_workers and num_workers > 0:\n"
     "        dataloader = torch.utils.data.DataLoader(\n"
     "            dataset, shuffle=True, collate_fn=_tg_operator.itemgetter(0),\n"
     '            num_workers=num_workers, multiprocessing_context=_tg_mp.get_context("spawn"),\n'
-    "            persistent_workers=False, prefetch_factor=2, generator=_tg_data_generator)\n"
+    "            persistent_workers=False, prefetch_factor=2)\n"
     "    else:\n"
     "        dataloader = torch.utils.data.DataLoader(\n"
     "            dataset, shuffle=True, collate_fn=_tg_operator.itemgetter(0), "
-    "num_workers=num_workers, generator=_tg_data_generator)\n"
+    "num_workers=num_workers)\n"
 )
 
 

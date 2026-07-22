@@ -48,22 +48,32 @@ def test_bitexact_publication_is_versioned_atomic_and_fail_closed() -> None:
     assert "DeepSpeed state/manifest mismatch" in body
     assert "legacy LoRA weights/step mismatch" in body
     assert "weights_sha256" in body
-    # Accelerate 1.14 only writes its RNG file on rank 0. The patch must explicitly
-    # publish and validate one random_states_N file per process.
-    assert "def _tg_save_rank_rng" in body
-    assert "random_states_{accelerator.process_index}.pkl" in body
-    assert "for rank in range(accelerator.num_processes)" in body
+    # Durability (Fix 5): the whole checkpoint tree (incl. DeepSpeed's nested shard
+    # subdir) is recursively fsynced before the manifest write + atomic rename.
+    assert "_tg_fsync_tree(_tg_temp)" in body
+    # Contract split (Fix 2): volatile facts are recorded under `environment` but NOT
+    # hashed/gated, so a dependency bump or GPU-type fallback can't brick a resume.
+    assert '"environment": _tg_environment' in body
+    assert "Diagnostics ONLY" in body
+    # Per-rank RNG is delegated to accelerate (custom save/assert removed, Fix 4).
+    assert "_tg_save_rank_rng" not in body
 
 
-def test_data_loading_has_isolated_rng_and_epoch_reset() -> None:
+def test_data_loading_uses_seedable_sampler_and_epoch_reset() -> None:
     replacement = _mod.DATALOADER_REPLACEMENT
-    assert "generator=_tg_data_generator" in replacement
+    # Fix 3: no DataLoader generator — the SeedableRandomSampler drives order; a loader
+    # generator is an inert no-op it overrides. persistent_workers=False keeps per-epoch
+    # set_epoch visible to freshly spawned workers.
+    assert "generator=_tg_data_generator" not in replacement
     assert "THINKGEN_DATA_SEED" in replacement
     assert "persistent_workers=False" in replacement
     body = _mod.LOOP_REPLACEMENT
     assert "dataset.set_epoch(epoch_id)" in body
     assert "_tg_epoch_dl.set_epoch(epoch_id)" in body
-    assert "dataloader.generator.manual_seed(_tg_data_seed + epoch_id)" in body
+    assert "dataloader.generator.manual_seed" not in body  # inert plumbing removed
+    # Fail-closed single-source-of-truth guard on the shuffle mechanism (Fix 3):
+    assert "use_seedable_sampler must be True" in body
+    assert "data_seed desync" in body
 
 
 def test_dataloader_iterator_does_not_consume_model_rng() -> None:
