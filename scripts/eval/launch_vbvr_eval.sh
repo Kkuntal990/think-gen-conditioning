@@ -19,6 +19,19 @@
 #                       the base DiT. Mutually exclusive with --lora.
 #   --lora PATH         LoRA adapter (.safetensors) fused onto the base DiT.
 #   --lora-alpha A      LoRA merge strength (default 1.0).
+#   --gpu-type TYPE     a6000 (default) | gpu48 | a100 | h100.
+#                       gpu48 = L40/L40S (48 GB, generic `nvidia.com/gpu` key, 82 GPUs on
+#                       21 nodes) — same offload path as a6000 but a much larger and
+#                       separately-contended pool than `nvidia.com/rtxa6000` (58 GPUs).
+#                       The 80 GB lanes (a100/h100) drop
+#                       --offload entirely (the model stays GPU-resident -> much faster,
+#                       and host RAM falls from 64Gi to 32Gi). a100 = priority 0, no
+#                       priorityClassName, SXM4-80GB only, alveo.sdsu.edu excluded.
+#                       h100 = nvidia.com/h100 + `priorityClassName: opportunistic`,
+#                       which is the ONE lane permitted to use that class.
+#   --prompt-map PATH   CSV (video,prompt) on the PVC overriding each sample's prompt.txt.
+#                       Used by the oracle-plan ceiling to feed plan-augmented prompts to
+#                       an already-trained checkpoint. Empty (default) = use prompt.txt.
 #   --shards N          Number of 1-GPU shards / Indexed-Job parallelism (default 8).
 #   --max-pixels P      Resolution cap in pixels (default 0 = full native, up to
 #                       1024^2 = authors' protocol). >0 lowers the score (deviation).
@@ -52,6 +65,8 @@ MAX_WAIT_SECONDS="43200"
 MODE="all"     # all | gen | score
 DRY_RUN=""
 NS="svcl-self-improve"
+GPU_TYPE="a6000"
+PROMPT_MAP=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -64,6 +79,8 @@ while [ $# -gt 0 ]; do
     --gt-base) GT_BASE="$2"; shift 2 ;;
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
     --max-wait) MAX_WAIT_SECONDS="$2"; shift 2 ;;
+    --gpu-type) GPU_TYPE="$2"; shift 2 ;;
+    --prompt-map) PROMPT_MAP="$2"; shift 2 ;;
     --gen-only) MODE="gen"; shift ;;
     --score-only) MODE="score"; shift ;;
     --dry-run) DRY_RUN="--dry-run=client"; shift ;;
@@ -82,11 +99,18 @@ if [ -n "$DIT_PATH" ] && [ -n "$LORA_PATH" ]; then
 fi
 
 K8S_DIR="$(cd "$(dirname "$0")/../../k8s" && pwd)"
-GEN_TMPL="$K8S_DIR/job-vbvr-eval-gen.yaml"
+case "$GPU_TYPE" in
+  a6000) GEN_TMPL="$K8S_DIR/job-vbvr-eval-gen.yaml" ;;
+  gpu48) GEN_TMPL="$K8S_DIR/job-vbvr-eval-gen-gpu48.yaml" ;;
+  a100)  GEN_TMPL="$K8S_DIR/job-vbvr-eval-gen-a100.yaml" ;;
+  h100)  GEN_TMPL="$K8S_DIR/job-vbvr-eval-gen-h100.yaml" ;;
+  *) echo "ERROR: --gpu-type must be a6000, gpu48, a100 or h100 (got '$GPU_TYPE')" >&2; exit 2 ;;
+esac
 SCORE_TMPL="$K8S_DIR/job-vbvr-eval-score.yaml"
 
 render() {
   sed -e "s|@@RUN_NAME@@|$RUN_NAME|g" \
+      -e "s|@@PROMPT_MAP@@|$PROMPT_MAP|g" \
       -e "s|@@NUM_SHARDS@@|$NUM_SHARDS|g" \
       -e "s|@@DIT_PATH@@|$DIT_PATH|g" \
       -e "s|@@LORA_PATH@@|$LORA_PATH|g" \
@@ -100,7 +124,7 @@ render() {
 
 apply() {
   local tmpl="$1" what="$2"
-  echo "=== $what (run='$RUN_NAME', shards=$NUM_SHARDS, max_pixels=$MAX_PIXELS, dit='${DIT_PATH:-BASE}', lora='${LORA_PATH:-none}') ==="
+  echo "=== $what (run='$RUN_NAME', gpu=$GPU_TYPE, shards=$NUM_SHARDS, max_pixels=$MAX_PIXELS, dit='${DIT_PATH:-BASE}', lora='${LORA_PATH:-none}', prompt_map='${PROMPT_MAP:-none}') ==="
   render "$tmpl" | kubectl apply -n "$NS" $DRY_RUN -f -
 }
 

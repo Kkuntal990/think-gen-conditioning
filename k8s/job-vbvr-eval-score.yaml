@@ -60,13 +60,36 @@ spec:
           RESULTS_LOG="/outputs/eval/@@RUN_NAME@@.results.log"
           apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
           pip install -U pip 2>&1 | tail -1
-          git clone https://github.com/Video-Reason/VBVR-EvalKit.git /workspace/VBVR-EvalKit
+          # Use the PVC-staged EvalKit, NOT a fresh clone. It carries one upstream bugfix:
+          # Out_of_Domain_50_part1.py calls safe_distance() twice without importing it, so
+          # every G-24 clip died with a NameError and was booked as score 0.0.
+          cp -r /outputs/tools/VBVR-EvalKit /workspace/VBVR-EvalKit
           (pip install -e /workspace/VBVR-EvalKit 2>&1 | tail -3) || \
             (pip install -r /workspace/VBVR-EvalKit/requirements.txt 2>&1 | tail -3) || true
+          # PIN cv2/numpy LAST. EvalKit requires only `opencv-python>=4.5.0` and
+          # `numpy>=1.21.0`; PyPI has since moved to cv2 5.x, where HoughLinesP returns
+          # (N,4) instead of (N,1,4), so `x1,y1,x2,y2 = line[0]` raises
+          # "cannot unpack non-iterable numpy.int32". 25 clips (5 whole families) were
+          # silently scored 0.0 by that drift alone. Verified score-preserving on clips that
+          # already worked: identical to 13 significant figures under 4.10 vs 5.0.
+          # Headless build: the plain wheel needs libxcb which this image lacks.
+          pip install -q "opencv-python-headless<5" "numpy<2" 2>&1 | tail -1
+          python -c "import cv2, numpy; print('cv2', cv2.__version__, '| numpy', numpy.__version__)"
           echo "=== video count (expect 500) ==="; find "$OUT" -name '*.mp4' | wc -l
           echo "=== score with VBVR-EvalKit -> mean_score ==="
           cd /workspace/VBVR-EvalKit
           python run_evaluation.py --model_path "$OUT" --gt_base "@@GT_BASE@@" 2>&1 | tee "$RESULTS_LOG"
+          # PERSIST the per-clip results. run_evaluation.py writes evaluation_results/
+          # relative to CWD, which is the pod's EPHEMERAL filesystem — so every run was
+          # losing its per-clip scores when the pod was reaped, leaving only the summary in
+          # $RESULTS_LOG. Per-clip data is what makes a PAIRED comparison possible (it
+          # cancels clip-difficulty variance and is several-fold tighter than comparing two
+          # means), so it must survive the pod.
+          PERSIST="/outputs/tools/VBVR-EvalKit/evaluation_results"
+          mkdir -p "$PERSIST"
+          cp -r /workspace/VBVR-EvalKit/evaluation_results/@@RUN_NAME@@ "$PERSIST"/ \
+            && echo "=== per-clip results persisted -> $PERSIST/@@RUN_NAME@@ ===" \
+            || echo "!!! WARN: could not persist per-clip results"
           echo "=== scoring complete; results at $RESULTS_LOG ==="
         env:
         - name: HF_TOKEN

@@ -1,0 +1,80 @@
+# Answer-text solve-rate test (THROWAWAY): does the FROZEN VLM KNOW the answer?
+# Generates the VLM's own predicted final-state text (first frame only), then scores it
+# against the ACTUAL final frame in ONE shared SigLIP space (Tier 1, reuses the cached
+# first_siglip/final_siglip) + a VLM judge with both frames (Tier 2). NO trained probe,
+# NO Qwen->DINOv2 cross-space. Runs on the 500-clip bench set.
+#
+# Reads staged source from /outputs/decode-probe-v2-src (RE-STAGE before running so the
+# new answer_solve_rate.py is present). H100 lane (priorityClassName opportunistic is
+# H100-ONLY). NO issue/reservation tolerations (policy).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: answer-solverate
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: answer-solverate}
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 4
+  template:
+    metadata:
+      labels: {app: think-gen, task: answer-solverate}
+    spec:
+      restartPolicy: Never
+      priorityClassName: opportunistic
+      containers:
+      - name: solve
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC=/outputs/decode-probe-v2-src
+          export PYTHONPATH="$SRC/src:$SRC/scripts/data:$SRC/experiments/decodability_probe:$SRC"
+          export PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false VLLM_WORKER_MULTIPROC_METHOD=spawn
+          echo "=== answer-solverate on $(hostname) ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq ffmpeg libgl1 2>&1 | tail -1
+          pip install -U pip 2>&1 | tail -1
+          pip install "vllm==0.23.0" "transformers>=4.57.1" "qwen-vl-utils>=0.0.14" \
+            accelerate "imageio[ffmpeg]" pillow numpy 2>&1 | tail -4
+          # preflight: Qwen3-VL-8B weights should already be on the PVC (SigLIP/DINOv2 are
+          # small and will download to HF_HOME on first use if absent).
+          ls -d "$HF_HOME"/hub/models--*Qwen3-VL-8B* >/dev/null 2>&1 \
+            && echo "[preflight] Qwen3-VL-8B cached" || echo "[preflight WARN] Qwen3-VL-8B not found under $HF_HOME"
+          cd "$SRC/experiments/decodability_probe_v2"
+          python answer_solve_rate.py \
+            --out-dir /outputs/analysis/decodability_probe \
+            --gt-base /outputs/vbvr-bench \
+            --cache-root /outputs/vbvr-bench/vlm_cache/qwen3vl8b-planning \
+            --label solve500 \
+            --thinking-budget 512 --reasoning-parser qwen3 \
+            --temperature 0.6 --top-p 0.95 --top-k 20 --max-new-tokens 3072 \
+            --vllm-gpu-mem 0.80 --vllm-max-model-len 8192 --vllm-max-num-seqs 32 \
+            --num-input-frames 2 \
+            2>&1 | tee /outputs/analysis/decodability_probe/solve_rate.log
+          echo "=== SOLVE_RATE_JOB_DONE ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef: {name: hf-token, key: token, optional: true}
+        - {name: HF_HOME, value: "/outputs/cache/hf"}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        resources:
+          limits: {nvidia.com/h100: "1", memory: "64Gi", cpu: "12", ephemeral-storage: "40Gi"}
+          requests: {nvidia.com/h100: "1", memory: "64Gi", cpu: "12", ephemeral-storage: "30Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dev-shm, mountPath: /dev/shm}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: nvidia.com/gpu.product, operator: In, values: [NVIDIA-H100-80GB-HBM3]}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
+      - name: dev-shm
+        emptyDir: {medium: Memory, sizeLimit: 16Gi}

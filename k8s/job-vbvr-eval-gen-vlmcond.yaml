@@ -103,6 +103,7 @@ spec:
           mountPath: /outputs
         - name: dev-shm
           mountPath: /dev/shm
+      @@GPU_AFFINITY@@
       volumes:
       - name: outputs
         persistentVolumeClaim:

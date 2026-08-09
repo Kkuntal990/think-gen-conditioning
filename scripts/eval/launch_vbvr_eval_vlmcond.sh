@@ -84,12 +84,20 @@ printf '%s' "$RUN_NAME" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$' \
 [ "${#RUN_NAME}" -le 40 ] || { echo "ERROR: --name too long (<=40)" >&2; exit 2; }
 # OFFLOAD is GPU-derived: 48GB cards (a6000/a40) need DiffSynth CPU-offload to fit the
 # 5B DiT + 8B VLM at native res; the 80GB A100 fits resident -> drop offload for speed.
+GPU_AFFINITY=""
 case "$GPU" in
   rtxa6000) PRIORITY="" ; OFFLOAD="--offload" ;;
   a40)      PRIORITY="" ; OFFLOAD="--offload" ;;   # 48GB; nvidia.com/a40 dedicated resource
   a100)     PRIORITY="" ; OFFLOAD="" ;;            # 80GB: no offload (faster); <=8 via a100-limit
   *) echo "ERROR: --gpu must be rtxa6000, a40, or a100" >&2; exit 2 ;;
 esac
+# nvidia.com/a100 covers BOTH 40GB and 80GB A100s on Nautilus, and the a100 lane runs
+# WITHOUT offload (assumes 80GB) -> a 40GB node CUDA-OOMs at model load (5B DiT + 8B VLM
+# at native res). Pin a100 to 80GB products (SXM4 + PCIe). a6000/a40 target via their own
+# per-product resource and need no affinity (leave @@GPU_AFFINITY@@ blank for them).
+if [ "$GPU" = "a100" ]; then
+  GPU_AFFINITY=$'affinity:\n        nodeAffinity:\n          requiredDuringSchedulingIgnoredDuringExecution:\n            nodeSelectorTerms:\n            - matchExpressions:\n              - key: nvidia.com/gpu.product\n                operator: In\n                values:\n                - NVIDIA-A100-SXM4-80GB\n                - NVIDIA-A100-80GB-PCIe'
+fi
 case "$PLAN_CFG" in
   nested|legacy) ;;
   *) echo "ERROR: --plan-cfg must be nested or legacy" >&2; exit 2 ;;
@@ -141,7 +149,8 @@ render_gen() {
       -e "s|@@GT_BASE@@|$GT_BASE|g" -e "s|@@MODEL_DIR@@|$MODEL_DIR|g" \
       -e "s|@@GPU@@|$GPU|g" -e "s|@@PRIORITY@@|$PRIORITY|g" \
       -e "s|@@OFFLOAD@@|$OFFLOAD|g" \
-      "$K8S_DIR/job-vbvr-eval-gen-vlmcond.yaml"
+      "$K8S_DIR/job-vbvr-eval-gen-vlmcond.yaml" \
+    | GPU_AFFINITY="$GPU_AFFINITY" python3 -c 'import os,sys; sys.stdout.write(sys.stdin.read().replace("@@GPU_AFFINITY@@", os.environ["GPU_AFFINITY"]))'
 }
 render_score() {
   sed -e "s|@@RUN_NAME@@|$RUN_NAME|g" -e "s|@@NUM_SHARDS@@|$TOTAL_SHARDS|g" \

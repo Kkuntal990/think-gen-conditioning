@@ -1,0 +1,83 @@
+# Attentive fine-grained readout probe (THROWAWAY) — LIGHT: no VLM, no extraction.
+# Runs experiments/decodability_probe_v2/attentive_readout_probe.py over the
+# ALREADY-CACHED image-region tokens: a learned-query cross-attention readout over
+# IMAGE tokens at mid tap layers vs the pooled first+prompt baseline, on the delta
+# target. Includes the DECISIVE ceiling controls (observed_motion / diff_ceiling
+# caches whose image tokens contain the final frame).
+#
+# Reads the staged source from /outputs/decode-probe-v2-src (staged by
+# launch_decode_probe_v2.sh — run that at least once first, or re-stage manually).
+# H100 lane (priorityClassName: opportunistic is H100-ONLY). NO issue/reservation
+# tolerations (policy).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: attn-readout
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: attn-readout}
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 4
+  template:
+    metadata:
+      labels: {app: think-gen, task: attn-readout}
+    spec:
+      restartPolicy: Never
+      priorityClassName: opportunistic
+      containers:
+      - name: probe
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC=/outputs/decode-probe-v2-src
+          export PYTHONPATH="$SRC"
+          export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
+          echo "=== attn-readout on $(hostname) ==="
+          nvidia-smi -L || true
+          pip install -U pip 2>&1 | tail -1
+          pip install scikit-learn 2>&1 | tail -2
+          cd "$SRC/experiments/decodability_probe_v2"
+          GT=/outputs/vbvr-bench
+          CB=/outputs/vbvr-bench/vlm_cache
+          B=/outputs/analysis/decodability_probe_v2
+
+          # run one (out-dir, cache-root, label) only if its targets.npz exists yet
+          run_cell () {
+            local out="$1" cache="$2" label="$3"
+            if [ -f "$out/targets.npz" ] && [ -d "$cache" ]; then
+              echo "=== attn-readout: $label (out=$out cache=$cache) ==="
+              python attentive_readout_probe.py --out-dir "$out" --cache-root "$cache" \
+                --gt-base "$GT" --label "$label" 2>&1 | tee "$out/attn_readout.log" || \
+                echo "!!! [WARN] attn-readout failed for $label (continuing)"
+            else
+              echo "--- skip $label: missing $out/targets.npz or cache $cache (not extracted yet) ---"
+            fi
+          }
+
+          # planning500 = full 500-clip bench cache (highest power). obsmotion/diffceil =
+          # CEILING caches whose IMAGE tokens contain the final frame (decisive control).
+          run_cell /outputs/analysis/decodability_probe "$CB/qwen3vl8b-planning"  planning500
+          run_cell "$B/observed_motion"                 "$CB/qwen3vl8b-obsmotion" observed_motion_CEILING
+          run_cell "$B/delta"                           "$CB/qwen3vl8b-delta"     delta
+          run_cell "$B/diff_ceiling"                    "$CB/qwen3vl8b-diffceil"  diff_ceiling_CEILING
+          echo "=== ATTN_READOUT_ALL_DONE -> attn_readout_results.json in each out-dir ==="
+        env:
+        - {name: HF_HOME, value: "/outputs/cache/hf"}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        resources:
+          limits: {nvidia.com/h100: "1", memory: "64Gi", cpu: "8", ephemeral-storage: "20Gi"}
+          requests: {nvidia.com/h100: "1", memory: "64Gi", cpu: "8", ephemeral-storage: "20Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: nvidia.com/gpu.product, operator: In, values: [NVIDIA-H100-80GB-HBM3]}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}

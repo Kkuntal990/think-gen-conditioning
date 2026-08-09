@@ -49,14 +49,29 @@ spec:
           apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
           pip install -U pip 2>&1 | tail -1
           git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
+          # PIN DiffSynth (project convention; the training jobs pin the same commit).
+          git -C /workspace/DiffSynth-Studio checkout -q a205acb
           pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -2
           pip install modelscope huggingface_hub imageio imageio-ffmpeg librosa 2>&1 | tail -2
+          # PIN transformers LAST so it overrides whatever DiffSynth resolved. This job ran
+          # fine 11h ago and then broke with no code change: `pip install -e DiffSynth` left
+          # transformers unpinned, PyPI moved to 5.14.1, and transformers >=4.57 imports
+          # torch.distributed.tensor.DTensor, which does not exist in the image's torch
+          # 2.4.0 -> ImportError at startup. Same failure this repo already hit once on the
+          # plan-text jobs. Keep it below 4.57 for as long as the base image is torch 2.4.
+          pip install -q "transformers<4.57" 2>&1 | tail -2
+          python -c "import transformers, torch; print('transformers', transformers.__version__, '| torch', torch.__version__)"
           mkdir -p "$OUT"
-          echo "=== generate shard ${JOB_COMPLETION_INDEX}: dit='@@DIT_PATH@@' lora='@@LORA_PATH@@' max_pixels=@@MAX_PIXELS@@ ==="
+          # Optional prompt override (oracle-plan ceiling). Built in bash because passing
+          # --prompt-map "" would make argparse yield Path('.') (truthy) and die on a dir.
+          PM_ARG=""
+          if [ -n "@@PROMPT_MAP@@" ]; then PM_ARG="--prompt-map @@PROMPT_MAP@@"; fi
+          echo "=== generate shard ${JOB_COMPLETION_INDEX}: dit='@@DIT_PATH@@' lora='@@LORA_PATH@@' max_pixels=@@MAX_PIXELS@@ prompt_map='@@PROMPT_MAP@@' ==="
           python /outputs/think-gen-src/scripts/eval/run_vbvr_bench.py \
             --gt-base "@@GT_BASE@@" --out "$OUT" --model-dir "@@MODEL_DIR@@" \
             --dit-path "@@DIT_PATH@@" --lora-path "@@LORA_PATH@@" --lora-alpha "@@LORA_ALPHA@@" \
             --height 0 --width 0 --num-frames 0 --max-pixels @@MAX_PIXELS@@ --fps 16 --offload \
+            $PM_ARG \
             --num-shards @@NUM_SHARDS@@ --shard ${JOB_COMPLETION_INDEX} --limit 0 \
             2>&1 | tee "$OUT/gen.shard${JOB_COMPLETION_INDEX}.log"
           touch "$OUT/.done.shard${JOB_COMPLETION_INDEX}"
@@ -77,13 +92,20 @@ spec:
         - name: PYTHONUNBUFFERED
           value: "1"
         resources:
+          # 64Gi (the original) rejected 167 A6000 nodes on "Insufficient memory" — these
+          # nodes are far smaller than the 472-1008Gi A100 boxes. The ask exists because
+          # --offload holds the ~24 GB model in HOST RAM per process; the only recorded
+          # evidence is that 32Gi OOMed on the heaviest 1024^2 x ~200-frame samples, so the
+          # video-side peak is ~8-10 GB. 48Gi keeps ~24 GB of decode headroom over that
+          # while opening a much larger node pool. Resume-safety + backoffLimit 24 mean a
+          # wrong guess costs one retry, not the run.
           limits:
             nvidia.com/rtxa6000: "1"
-            memory: "64Gi"
+            memory: "48Gi"
             cpu: "2"
           requests:
             nvidia.com/rtxa6000: "1"
-            memory: "64Gi"
+            memory: "40Gi"
             cpu: "2"
         volumeMounts:
         - name: outputs

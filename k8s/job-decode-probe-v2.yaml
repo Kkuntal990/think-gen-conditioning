@@ -1,0 +1,205 @@
+# Decodability-probe v2 — one-approach re-cache + probe (A6000 lane) — TEMPLATE.
+# Rendered + applied by experiments/decodability_probe_v2/launch_decode_probe_v2.sh
+# (do NOT kubectl apply directly: the @@TOKEN@@ placeholders must be substituted).
+#
+# ONE self-contained pod for ONE approach (endstate | vlwm | observed_motion):
+#   1. select the deterministic 100-clip family-balanced subset (identical across
+#      approaches) -> <out-dir>/subset_metadata.csv
+#   2. extract the frozen-Qwen3-VL cache for those clips into <cache-root> in the
+#      SAME bench layout as qwen3vl8b-planning (<split>/<task>/<idx>/ground_truth.pt)
+#   3. subset the cached 500-clip DINOv2/SigLIP targets to those clips (NO re-encode)
+#   4. run the decodability probe (run_all.py = incremental-over-first+prompt, all
+#      variants incl. answer-span) + lever_a_sweep.py --grid (best pooling / geometry
+#      / mid-late layer, answer-span primary) -> report.md + results.json in <out-dir>
+#
+# A6000 lane: resource key nvidia.com/rtxa6000. NO nodeAffinity / tolerations /
+# priorityClassName (compliance). HF_HOME=/outputs/cache/hf (Qwen3-VL-8B already
+# cached there). Reads staged source from @@SRC_DEST@@ on the /outputs PVC.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: @@JOB_NAME@@
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: decode-probe-v2
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 12          # preemptible; extraction skips already-cached clips
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: decode-probe-v2
+    spec:
+      restartPolicy: Never
+      @@PRIORITY@@
+      containers:
+      - name: probe
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          SRC=@@SRC_DEST@@
+          PROBE=$SRC/experiments/decodability_probe
+          PROBE2=$SRC/experiments/decodability_probe_v2
+          CACHE_ROOT="@@CACHE_ROOT@@"
+          OUT_DIR="@@OUT_DIR@@"
+          GT_BASE=/outputs/vbvr-bench
+          SRC_TARGETS=@@SRC_TARGETS_DIR@@
+          echo "=== decode-probe-v2 approach=@@PROMPT_VARIANT@@ frames=@@NUM_FRAMES@@ on $(hostname) ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+          pip install -U pip 2>&1 | tail -1
+          # vLLM (pulls torch) + transformers w/ Qwen3-VL + decode/probe deps.
+          pip install "vllm==0.23.0" "transformers>=4.57.1" "qwen-vl-utils>=0.0.14" \
+            accelerate "imageio[ffmpeg]" pandas pyarrow pillow scikit-learn 2>&1 | tail -4
+          mkdir -p "$OUT_DIR" "$CACHE_ROOT"
+
+          # 0) preflight: verify the frozen Qwen3-VL-8B weights are ALREADY on the PVC under
+          #    HF_HOME, so vLLM/from_pretrained never triggers a slow cephfs-backed download.
+          MODEL_LEAF="$(echo '@@MODEL_ID@@' | cut -d/ -f2)"
+          if ls -d "$HF_HOME"/hub/models--*"$MODEL_LEAF"* >/dev/null 2>&1 \
+             || ls -d "$HF_HOME"/models--*"$MODEL_LEAF"* >/dev/null 2>&1; then
+            echo "[preflight] found @@MODEL_ID@@ weights cached under $HF_HOME"
+          else
+            echo "!!! [preflight WARNING] @@MODEL_ID@@ NOT found under HF_HOME=$HF_HOME"
+            echo "!!! extraction may trigger a slow cephfs-backed download; check the cache path."
+            ls -d "$HF_HOME"/hub/models--* 2>/dev/null | head || true
+          fi
+
+          # 1) deterministic 100-clip subset (identical clips across all approaches)
+          echo "=== [1/5] select subset ==="
+          python "$PROBE2/select_subset.py" --gt-base "$GT_BASE" \
+            --out-dir "$OUT_DIR" --total 100 --per-family 3
+
+          # 2) extract the frozen-VLM cache for the subset (bench layout via metadata-csv)
+          echo "=== [2/5] extract cache -> $CACHE_ROOT ==="
+          PYTHONPATH=$SRC/src python "$SRC/scripts/data/extract_vlm_features_vllm.py" \
+            --metadata-csv "$OUT_DIR/subset_metadata.csv" --base-path "$GT_BASE" \
+            --out "$CACHE_ROOT" --model-id "@@MODEL_ID@@" \
+            --prompt-variant @@PROMPT_VARIANT@@ --tap-policy @@TAP_POLICY@@ --tap-count 8 \
+            --pool none --max-think-tokens 768 --max-new-tokens @@MAX_NEW_TOKENS@@ --dtype bfloat16 \
+            --two-stage --prefill-tokens @@PREFILL_TOKENS@@ --postgen-tokens @@POSTGEN_TOKENS@@ \
+            --num-input-frames @@NUM_FRAMES@@ --frame-max-side @@FRAME_MAX_SIDE@@ \
+            --thinking-budget @@THINKING_BUDGET@@ --reasoning-parser qwen3 \
+            --temperature 0.6 --top-p 0.95 --top-k 20 \
+            --device cuda --limit 0 --save-think-text \
+            --batch-size @@BATCH@@ --vllm-gpu-mem @@VLLM_GPU_MEM@@ \
+            --vllm-max-model-len @@MAX_MODEL_LEN@@ --vllm-max-num-seqs @@BATCH@@ \
+            --num-shards 1 --shard-index 0 @@EXTRA_ARGS@@ \
+            2>&1 | tee "$OUT_DIR/extract.log"
+
+          # 2b) provenance guard: the probe's mid-late-layer alignment ASSUMES the bench tap
+          #     policy (tap_layers==[0,5,10,15,21,26,31,36]) + v2 tags. Fail loud if a new cache
+          #     disagrees, before spending probe time on a mis-aligned layer index.
+          echo "=== [2b] assert cache tap_layers / stage_mask / num_answer_tokens ==="
+          python "$PROBE2/assert_cache_schema.py" --cache-root "$CACHE_ROOT"
+
+          # 2c) closed-</think>% check: the PRIMARY span is @@PRIMARY_SPAN@@ (the committed answer
+          #     tail), which only exists when </think> closed. If the thinking-budget silently
+          #     failed to fire, the answer span is empty and the pre-registered primary is
+          #     meaningless — surface a loud WARNING (non-fatal: think-based cells still inform).
+          CLOSED_PCT=$(grep -oE 'closed\(</think>\)=[0-9]+/[0-9]+ \([0-9.]+%\)' "$OUT_DIR/extract.log" | tail -1 | grep -oE '\([0-9.]+%\)' | tr -d '()%')
+          echo "[check] closed-</think>% = ${CLOSED_PCT:-unknown}"
+          if [ -n "$CLOSED_PCT" ] && awk "BEGIN{exit !($CLOSED_PCT < 60)}"; then
+            echo "!!! [WARNING] closed-</think>% ($CLOSED_PCT%) is LOW — the '@@PRIMARY_SPAN@@' answer"
+            echo "!!! span will be empty/dropped on many clips; the pre-registered PRIMARY verdict is"
+            echo "!!! Type-II-unreliable for this run. Check --thinking-budget wiring in extract.log."
+          fi
+
+          # 3) subset the cached 500-clip targets to the clips that actually cached (NO re-encode)
+          echo "=== [3/5] subset cached targets (reuse, no re-encode) ==="
+          PYTHONPATH=$PROBE python "$PROBE2/subset_targets.py" --gt-base "$GT_BASE" \
+            --cache-root "$CACHE_ROOT" --src-dir "$SRC_TARGETS" --out-dir "$OUT_DIR"
+
+          # 4) probe: incremental-over-(first+prompt); PRIMARY = @@PRIMARY_SPAN@@ (committed answer span)
+          echo "=== [4/5] run_all decodability probe (primary=@@PRIMARY_SPAN@@) ==="
+          cd "$PROBE"
+          python run_all.py --gt-base "$GT_BASE" --cache-root "$CACHE_ROOT" --out-dir "$OUT_DIR" \
+            --primary-variant @@PRIMARY_SPAN@@ \
+            2>&1 | tee "$OUT_DIR/run_all.log"
+
+          # 4b) DELTA-framed probe: the absolute final-frame target is ~saturated by the
+          #     first frame (cos 0.936), so run_all's incremental-over-first is near-zero by
+          #     construction. target_reframe_probe re-points at the CHANGE (final-first),
+          #     which has real headroom — the correct target for the DELTA/DIFF_CEILING
+          #     prompts. Reuses run_all's per-fold CV + the features_v2.npz just built.
+          echo "=== [4b] target-reframe (delta) probe on the committed answer span ==="
+          python "$PROBE2/target_reframe_probe.py" --out-dir "$OUT_DIR" --label "@@PROMPT_VARIANT@@" \
+            2>&1 | tee "$OUT_DIR/reframe.log"
+
+          # 5) lever_a: best pooling / geometry / mid-late layer, answer-span primary
+          echo "=== [5/5] lever_a sweep (grid, primary-region=@@PRIMARY_SPAN@@) ==="
+          python lever_a_sweep.py --gt-base "$GT_BASE" --cache-root "$CACHE_ROOT" \
+            --out-dir "$OUT_DIR" --grid --primary-region @@PRIMARY_SPAN@@ \
+            2>&1 | tee "$OUT_DIR/lever_a.log"
+
+          # 6) CEILING labeling: observed_motion SEES THE FUTURE video (sampled frames include
+          #    the last frame), so a positive here does NOT justify building deployable
+          #    conditioning. Stamp a NON-DEPLOYABLE banner into the artifacts a human opens
+          #    AND flag the machine-readable results — run_all/lever_a are approach-agnostic.
+          if [ "@@PROMPT_VARIANT@@" = "observed_motion" ] || [ "@@NUM_FRAMES@@" -gt 1 ]; then
+            echo "=== [6] stamp CEILING / NON-DEPLOYABLE banner into $OUT_DIR ==="
+            python "$PROBE2/flag_ceiling.py" --out-dir "$OUT_DIR"
+          fi
+
+          echo "=== DONE approach=@@PROMPT_VARIANT@@ -> $OUT_DIR (report.md, results.json, lever_a_report.md) ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        # Qwen3-VL-8B weights are ALREADY cached on the PVC here (no download).
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: VLLM_WORKER_MULTIPROC_METHOD
+          value: "spawn"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        # All 3 approaches read the SAME staged source tree (@@SRC_DEST@@); disable .pyc
+        # writes so concurrent imports never race on __pycache__ in the shared dir.
+        - name: PYTHONDONTWRITEBYTECODE
+          value: "1"
+        resources:
+          limits:
+            nvidia.com/@@GPU@@: "1"
+            memory: "64Gi"
+            cpu: "12"
+            ephemeral-storage: "40Gi"
+          requests:
+            nvidia.com/@@GPU@@: "1"
+            memory: "64Gi"
+            cpu: "12"
+            ephemeral-storage: "30Gi"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      # GPU target: resource key nvidia.com/@@GPU@@ + nodeAffinity on the exact product
+      # (@@GPU_PRODUCT@@). @@PRIORITY@@ is priorityClassName: opportunistic for H100 ONLY
+      # (Nautilus gates general H100 use to it), empty (priority-0) for A6000. NO
+      # issue/reservation tolerations (policy).
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: nvidia.com/gpu.product
+                operator: In
+                values:
+                - @@GPU_PRODUCT@@
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 16Gi

@@ -1,0 +1,59 @@
+# Target-reframe decodability probe (THROWAWAY) — LIGHT: no VLM, no extraction.
+# Reuses the ALREADY-CACHED features_v2.npz + targets.npz + baseline_inputs.npz in each
+# out-dir; computes delta (final-first) targets and re-runs the incremental probe.
+# H100 lane (proven available; A6000 lane was saturated). priorityClassName: opportunistic
+# is H100-ONLY. NO issue/reservation tolerations (policy).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: reframe-probe
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: reframe-probe}
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 4
+  template:
+    metadata:
+      labels: {app: think-gen, task: reframe-probe}
+    spec:
+      restartPolicy: Never
+      priorityClassName: opportunistic
+      containers:
+      - name: probe
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC=/outputs/decode-probe-v2-src
+          export PYTHONPATH="$SRC"
+          export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false PYTHONUNBUFFERED=1
+          echo "=== reframe-probe on $(hostname) ==="
+          nvidia-smi -L || true
+          pip install -U pip 2>&1 | tail -1
+          pip install scikit-learn 2>&1 | tail -2
+          cd "$SRC/experiments/decodability_probe_v2"
+          B=/outputs/analysis/decodability_probe_v2
+          python target_reframe_probe.py --out-dir "$B/endstate"         --label endstate
+          python target_reframe_probe.py --out-dir "$B/vlwm"             --label vlwm
+          python target_reframe_probe.py --out-dir "$B/observed_motion"  --label observed_motion_CEILING
+          python target_reframe_probe.py --out-dir /outputs/analysis/decodability_probe --label planning500
+          echo "=== REFRAME_ALL_DONE -> reframe_results.json in each out-dir ==="
+        env:
+        - {name: HF_HOME, value: "/outputs/cache/hf"}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        resources:
+          limits: {nvidia.com/h100: "1", memory: "48Gi", cpu: "8", ephemeral-storage: "20Gi"}
+          requests: {nvidia.com/h100: "1", memory: "48Gi", cpu: "8", ephemeral-storage: "20Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: nvidia.com/gpu.product, operator: In, values: [NVIDIA-H100-80GB-HBM3]}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}

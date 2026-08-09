@@ -1,0 +1,135 @@
+# VBVR-Bench GENERATION on A100-80GB (sharded, native res) — TEMPLATE.
+# Rendered + applied by scripts/eval/launch_vbvr_eval.sh --gpu-type a100 (do NOT
+# `kubectl apply` this file directly: the @@TOKEN@@ placeholders must be substituted).
+#
+# Why a separate template from job-vbvr-eval-gen.yaml (the A6000 one):
+#   * The A100 lane runs at priority 0 with NO priorityClassName. `opportunistic` is the
+#     H100-only exception and is deliberately absent here.
+#   * NO --offload. The A6000 template offloads because the ~24 GB model does not leave
+#     room for a 1024^2 x ~200-frame decode on 46 GB. An 80 GB H100 holds the whole model
+#     resident, which is both much faster and drops the CPU-RAM ask from 64Gi (offload puts
+#     the model in host RAM *per process*) to a fraction of that. An A100-SXM4-80GB is the
+#     same 80 GB class, so the no-offload path applies unchanged.
+#   * Resource keys/affinity differ (nvidia.com/a100 + SXM4-80GB only, never PCIe).
+#
+# NO taint tolerations anywhere (admin policy) — nodes are selected by affinity only.
+# alveo.sdsu.edu is excluded per standing cluster policy.
+# cpu/memory limit:request kept <= 1.2 for the Nautilus admission webhook.
+#
+# @@PROMPT_MAP@@ (optional) overrides each sample's prompt.txt from a video,prompt CSV —
+# this is how the ORACLE-PLAN CEILING feeds plan-augmented prompts to an already-trained
+# checkpoint. Empty => the flag is omitted entirely and prompt.txt is used verbatim.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vbvr-gen-@@RUN_NAME@@
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: vbvr-eval-gen
+    run: "@@RUN_NAME@@"
+spec:
+  completions: @@NUM_SHARDS@@
+  parallelism: @@NUM_SHARDS@@
+  completionMode: Indexed
+  backoffLimit: 24          # resume skips already-generated videos
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: vbvr-eval-gen
+        run: "@@RUN_NAME@@"
+    spec:
+      restartPolicy: Never
+      # NO priorityClassName: A100 runs at priority 0 (`opportunistic` is H100-only).
+      containers:
+      - name: gen
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          OUT="/outputs/eval/@@RUN_NAME@@"
+          echo "=== shard ${JOB_COMPLETION_INDEX}/@@NUM_SHARDS@@ on $(hostname); out=$OUT ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+          pip install -U pip 2>&1 | tail -1
+          git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
+          # PIN DiffSynth (project convention; the training jobs pin the same commit).
+          git -C /workspace/DiffSynth-Studio checkout -q a205acb
+          pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -2
+          pip install modelscope huggingface_hub imageio imageio-ffmpeg librosa 2>&1 | tail -2
+          # PIN transformers LAST so it overrides whatever DiffSynth resolved. This job ran
+          # fine 11h ago and then broke with no code change: `pip install -e DiffSynth` left
+          # transformers unpinned, PyPI moved to 5.14.1, and transformers >=4.57 imports
+          # torch.distributed.tensor.DTensor, which does not exist in the image's torch
+          # 2.4.0 -> ImportError at startup. Same failure this repo already hit once on the
+          # plan-text jobs. Keep it below 4.57 for as long as the base image is torch 2.4.
+          pip install -q "transformers<4.57" 2>&1 | tail -2
+          python -c "import transformers, torch; print('transformers', transformers.__version__, '| torch', torch.__version__)"
+          mkdir -p "$OUT"
+          # Build the optional flag in bash: passing --prompt-map "" would make argparse
+          # yield Path('.') (truthy) and the run would die on a directory read.
+          PM_ARG=""
+          if [ -n "@@PROMPT_MAP@@" ]; then PM_ARG="--prompt-map @@PROMPT_MAP@@"; fi
+          echo "=== generate shard ${JOB_COMPLETION_INDEX}: dit='@@DIT_PATH@@' lora='@@LORA_PATH@@' max_pixels=@@MAX_PIXELS@@ prompt_map='@@PROMPT_MAP@@' ==="
+          python /outputs/think-gen-src/scripts/eval/run_vbvr_bench.py \
+            --gt-base "@@GT_BASE@@" --out "$OUT" --model-dir "@@MODEL_DIR@@" \
+            --dit-path "@@DIT_PATH@@" --lora-path "@@LORA_PATH@@" --lora-alpha "@@LORA_ALPHA@@" \
+            --height 0 --width 0 --num-frames 0 --max-pixels @@MAX_PIXELS@@ --fps 16 \
+            $PM_ARG \
+            --num-shards @@NUM_SHARDS@@ --shard ${JOB_COMPLETION_INDEX} --limit 0 \
+            2>&1 | tee "$OUT/gen.shard${JOB_COMPLETION_INDEX}.log"
+          touch "$OUT/.done.shard${JOB_COMPLETION_INDEX}"
+          echo "=== shard ${JOB_COMPLETION_INDEX} DONE (marker written) ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: MODELSCOPE_CACHE
+          value: "/outputs/cache/modelscope"
+        - name: TORCH_HOME
+          value: "/outputs/cache/torch"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        resources:
+          limits:
+            nvidia.com/a100: "1"
+            memory: "38Gi"
+            cpu: "6"
+            ephemeral-storage: "24Gi"
+          requests:
+            nvidia.com/a100: "1"
+            memory: "32Gi"
+            cpu: "5"
+            ephemeral-storage: "20Gi"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: nvidia.com/gpu.product
+                operator: In
+                values: ["NVIDIA-A100-SXM4-80GB", "NVIDIA-A100-80GB-PCIe"]
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values: ["alveo.sdsu.edu"]
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 16Gi

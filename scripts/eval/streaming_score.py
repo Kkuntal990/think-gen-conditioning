@@ -14,6 +14,7 @@ Usage:
   python streaming_score.py --model_path /outputs/eval/<run> --gt_base /outputs/vbvr-bench \
       [--target 500] [--device cuda] [--poll 30] [--idle-timeout 3600]
 """
+
 import argparse
 import json
 import os
@@ -54,7 +55,11 @@ def main() -> None:
     scored: set[str] = set()
     last_progress = time.time()
 
-    print(f"[stream-score] {name}: streaming from {args.model_path} (target={args.target}, device={args.device})", flush=True)
+    print(
+        f"[stream-score] {name}: streaming from {args.model_path} "
+        f"(target={args.target}, device={args.device})",
+        flush=True,
+    )
     while len(scored) < args.target:
         new = [v for v in collect_videos(args.model_path) if v["video_path"] not in scored]
         for v in new:
@@ -76,7 +81,10 @@ def main() -> None:
             scored.add(v["video_path"])
         if new:
             last_progress = time.time()
-            print(f"[stream-score] {name}: {len(scored)}/{args.target} scored (+{len(new)})", flush=True)
+            print(
+                f"[stream-score] {name}: {len(scored)}/{args.target} scored (+{len(new)})",
+                flush=True,
+            )
         elif time.time() - last_progress > args.idle_timeout:
             print(
                 f"[stream-score] {name}: no new videos for {args.idle_timeout}s at "

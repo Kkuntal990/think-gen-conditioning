@@ -18,6 +18,461 @@ YAML, commit). Keep it concise; note only config diffs from the prior run.
 - **Result:** worked / failed + root cause
 -->
 
+## 2026-08-07 — A1 CONTROL: the 32B's headline gain is SCALE, but the two levers act on different splits
+
+- **Goal.** A2 raised model size (8B→32B) and thinking budget (512→2048) together, so its
+  +0.0407 was unattributed. A1 = **8B at budget 2048**, everything else byte-identical to A0
+  (same ENDSTATE prompt, same frozen LoRA DiT `step-24990`, same 500 clips, seed 1).
+  A1 - A0 = budget effect; A2 - A1 = scale effect.
+- **Config.** `k8s/job-blind8b-bigbudget-bench-text.yaml`: 8B, `--tensor-parallel 1`,
+  `THINKING_BUDGET=2048`, `MAX_NEW_TOKENS=6144`, `BATCH_SIZE=48`, 1xA100, 18 min,
+  **500/500 written, 0 unclosed**. Eval 8 shards x A100.
+- **Artifacts.** `/outputs/vbvr-bench/plan_text/endstate_blind8bbb/`,
+  `prompt_map_blind8bbb.csv`, `/outputs/eval/blind8bbb-plan-arm/`, src `/outputs/blind8bbb-src`.
+
+- **A1 is a GENEROUS control, not a weak one.** At the same budget the 8B thinks *more* than
+  the 32B — mean think chars A0 2112 → **A1 7292** vs A2 5556. The bigger model reaches its
+  answer faster. Answer length is flat across all three (931 / 881 / 915 chars), so what Wan
+  receives is comparable in size; the manipulation is content, not length. All three arms
+  closed 500/500 — A0's "98.1% hit the cap" truncated *reasoning*, never the answer.
+
+- **Scores (VBVR-Bench `mean_score`, repaired EvalKit, same DiT):**
+
+  | arm | Overall | In-Domain | OOD |
+  | --- | --- | --- | --- |
+  | A0 8B b512 | 0.5805 | 0.6206 | 0.5403 |
+  | **A1 8B b2048** | **0.5759** | **0.6494** | **0.5025** |
+  | A2 32B b2048 | 0.6212 | 0.6638 | 0.5786 |
+
+- **Decomposition of A2 - A0 (paired, CR1 family-clustered, 100 families):**
+
+  | effect | Overall | In-Domain | OOD |
+  | --- | --- | --- | --- |
+  | budget (A1-A0) | -0.0045 (t=-0.40) | +0.0288 (t=1.95) | **-0.0378 (t=-2.33)** |
+  | scale (A2-A1) | **+0.0453 (t=3.38)** | +0.0144 (t=0.91) | **+0.0761 (t=3.65)** |
+  | total (A2-A0) | +0.0407 (t=2.86) | +0.0432 (t=2.58) | +0.0383 (t=1.65) |
+
+- **Result — three findings, the second of which complicates the A2 headline:**
+  1. **Overall, budget buys nothing** (t=-0.40). The 32B gain is scale. Confound resolved.
+  2. **But the levers hit different splits.** Budget moves In-Domain (+0.0288) and *hurts* OOD
+     (-0.0378); scale moves OOD (+0.0761) and barely moves In-Domain (+0.0144). Since the
+     shuffled control established OOD responds to *any* structured prose (oracle-shuffled OOD
+     is only +0.0343, t=1.72 n.s.) and **A2 is not better than shuffled on OOD (-0.0196,
+     t=-0.66)**, most of the 32B's headline gain is a prose-quality effect, not reasoning.
+  3. **On the correctness axis (In-Domain vs shuffled) the ladder is monotone but slow:**
+     A0 +0.0266 (t=0.87) → A1 +0.0554 (t=1.88) → A2 +0.0698 (t=2.67) → oracle +0.1145 (t=4.73).
+     Notably **budget contributes more of this than scale does** (+0.0288 vs +0.0144), though
+     neither increment is individually significant.
+- **The sobering control: no blind planner significantly beats NO plan.** vs plain (0.5866):
+  A0 -0.0061 (t=-0.31), A1 -0.0107 (t=-0.58), A2 +0.0346 (t=1.87, CI straddles zero). Scaling
+  the planner 4x and quadrupling its thinking still leaves the whole family inside the noise
+  band of feeding the DiT no plan at all.
+
+## 2026-08-08 — 2x2 MODALITY DIAGNOSTIC: the hidden-vs-text verdict was a TARGET artifact (retraction confirmed)
+
+- **Goal.** The 2026-08-05 entry concluded "hidden states carry ~5x less than the text -> no
+  headroom -> do NOT build the connector". Owner objected that `D_hidden` vs `D_text` is not a
+  fair race: both are scored against a **text** target, so the text source is same-modality
+  (shared surface form with the oracle summary, much of it re-describing the FIRST frame) and
+  already lives in the target's embedding space. Complete the 2x2 to settle it.
+- **Method.** Same `features_v2.npz` (500 bench clips, 8B, 100 families), same pipeline, and
+  **Phase 1's exact configuration** — `centering=raw`, `rank=64`, 1000 within-family
+  permutations — read off the stored Phase-1 shard JSONs rather than assumed. Two new cells
+  (`C` = hidden -> oracle HIDDEN, `E` = text -> oracle HIDDEN) plus their within-family
+  derangement shams; the two `D_*` cells are the recorded Phase-1 values. Run locally on CPU
+  (the cluster was refusing new jobs, see below).
+
+- **THE 2x2 (s_hat, z):**
+
+  | source | -> oracle HIDDEN | -> oracle SUMMARY |
+  | --- | --- | --- |
+  | blind **HIDDEN** | **+0.0295 (z +3.40)** | +0.0211 (z +2.35) |
+  | blind **TEXT** | +0.0245 (z +2.88) | **+0.1074 (z +10.33)** |
+
+  Shams all negative (-0.0116, -0.0012, -0.0069, -0.0181), so **all four effects are real**.
+
+- **RESULT: the ratio flips with the target's modality.** hidden/text is **1.20** against the
+  hidden target (hidden AHEAD) and **0.196** against the summary target (text 5.1x ahead) — a
+  **~6x interaction** produced by nothing but which space the target lives in. "Hidden carries
+  less than text" is therefore a property of the chosen target, not of the representations.
+  **The 2026-08-05 verdict is retracted; the connector was not ruled out by that evidence.**
+- **Asymmetry worth noting:** text's home advantage (5.1x) is much larger than hidden's (1.20x),
+  so this is not a symmetric artifact — but it is more than enough to void a 5x claim.
+- **Config sensitivity (why rank matters).** A first pass at `family_mean`/rank-8 made the
+  hidden target look degenerate (`C` z=+0.21, and `E` fell BELOW its sham). Rank-8 cannot read a
+  4096-d hidden target — `pls.py`'s own docstring records that rank-8 failed to detect even a
+  known-perfect source — so the rank-64 numbers are the trustworthy ones, and they are also the
+  configuration the original verdict was computed in. Keep both when reporting.
+- **STILL OPEN — the decision-relevant test.** Neither column answers "does hidden add anything
+  ON TOP OF text?". That is the incremental test (target from text alone vs text (+) hidden,
+  increment against the same within-family null), which is immune to the modality asymmetry and
+  is what a text+hidden conditioning design actually needs.
+
+- **Infra/tooling found along the way:**
+  - `numpy.linalg.svd` raised `SVD did not converge` at rank 64 on macOS (Accelerate) where the
+    cluster's BLAS succeeded — an analysis reproducible only on its original machine. Added
+    `planprobe.pls.svd_safe` (falls back to an eigendecomposition of the smaller Gram matrix),
+    routed all three SVD sites through it, + a test that forces the fallback and checks it
+    reconstructs A. 269 tests pass.
+  - Nautilus admission webhook denies ALL new jobs while the account's requested-vs-used ratio
+    is poor ("resources utilization is too low"). Caused by the 8 encode pods requesting cpu 7 /
+    96Gi each (768Gi) against ~142Gi measured use. Running this analysis locally sidestepped it.
+
+## 2026-08-06 — A2 SCALE ARM: a 32B planner recovers ~61% of the correctness-attributable gain
+
+- **Goal.** Phase 1 showed the blind 8B planner is the bottleneck (its plan is worth -0.006 on
+  VBVR while a correct plan is worth +0.09). Owner hypothesis: **a bigger VLM plans better**.
+  Test it by swapping only the planner — Qwen3-VL-8B-Thinking → **Qwen3-VL-32B-Thinking** —
+  with the same ENDSTATE prompt, the same frozen LoRA DiT, the same 500 bench clips.
+- **Config (diffs from the blind-8B arm).** `MODEL_ID=Qwen/Qwen3-VL-32B-Thinking`,
+  `--tensor-parallel 2` (66 GB of weights), 2xA100. **Also raised** `THINKING_BUDGET` 512 → 2048
+  and `MAX_NEW_TOKENS` 3072 → 6144, `BATCH_SIZE` 48 → 16. Generation 60 min, 500/500 written,
+  **0 unclosed** (the 8B arm at budget 512 hit the cap on 98.1% of clips). Thinking length
+  2168 → 6030 chars. Eval: `launch_vbvr_eval.sh --shards 4 --gpu-type a100`, LoRA
+  `wan22-ti2v5b-vbvr-100k-lora/step-24990`, prompt-map `prompt_map_blind32b.csv`.
+- **Artifacts.** `k8s/job-blind32b-bench-text.yaml`, `/outputs/vbvr-bench/plan_text/endstate_blind32b/`,
+  `/outputs/eval/blind32b-plan-arm/`, src `/outputs/blind32b-src`.
+
+- **Metrics — VBVR-Bench `mean_score`, all arms on the repaired EvalKit, same DiT:**
+
+  | arm | Overall | In-Domain | OOD |
+  | --- | --- | --- | --- |
+  | oracle (frame 1 + TRUE final frame) | 0.6705 | 0.7085 | 0.6325 |
+  | **blind 32B** | **0.6212** | **0.6638** | **0.5786** |
+  | shuffled (a sibling's correct plan) | 0.5961 | 0.5940 | 0.5982 |
+  | plain (no plan) | 0.5866 | 0.6631 | 0.5101 |
+  | blind 8B | 0.5805 | 0.6206 | 0.5403 |
+
+  Paired, family-clustered (CR1, 100 families):
+  - **32B - 8B = +0.0407, t=2.86** — scale helps, significantly.
+  - **32B - shuffled, In-Domain = +0.0698, t=2.67** — ~61% of the correctness-attributable
+    effect (oracle - shuffled ID = +0.1145). This is the number that matters: it is measured
+    against a control that already supplies generic well-formed prose.
+  - **oracle - 32B = +0.0493, t=3.09** — a large gap to the ceiling remains.
+  - **32B - plain = +0.0346, t=1.87** — CI straddles zero. Against the *no-plan* baseline the
+    32B arm is not yet significant.
+
+- **Result: the owner's scale hypothesis is confirmed in direction and partly in size**, with one
+  unresolved confound — **thinking budget was raised at the same time as model size**. The 512 cap
+  bound 98.1% of 8B clips, so an unknown share of +0.0407 may be "allowed to think", not
+  "more parameters". Arm **A1 (8B at budget 2048)** was launched to attribute it:
+  A1 - 8B = budget effect, 32B - A1 = scale effect.
+  **RESOLVED 2026-08-07 (see the A1 entry above):** overall the gain is scale (budget t=-0.40),
+  but the split decomposition shows scale acts mainly on OOD — the split that responds to any
+  well-formed prose — so the "61% of the correctness-attributable gain" framing above should be
+  read alongside the fact that A2 does not beat the shuffled control on OOD at all.
+
+## 2026-08-05 — PHASE-1 HIDDEN-STATE PROBE: hidden states carry LESS than the text; conditioning has no headroom
+
+> **⚠ VERDICT RETRACTED 2026-08-08 (owner objection, correct).** The hidden-vs-text
+> comparison below is **not fair**, so the "no headroom / do NOT build the connector"
+> conclusion is NOT supported by it. `D_text` is a **same-modality** test (text source →
+> text target) and gains two advantages unrelated to future information:
+> (a) **surface-form overlap** — blind text and the oracle summary are written by the same
+> model from the same template, and much of the shared wording is the model
+> re-describing the **first** frame, not the future; (b) **home-space advantage** — the
+> target *is* a text embedding, which the text source already inhabits while the hidden
+> states must be linearly mapped into it.
+> The within-family sham removes family-level template/style but NOT clip-specific
+> first-frame verbalization, and the FWL block residualizes on a DINOv2 *image*
+> embedding, which cannot catch "the model literally wrote the words *six blue shapes*".
+> What the numbers license is only: *under a rank-8 linear map into text-embedding space,
+> hidden recovers less than text does.* That is a much weaker claim.
+>
+> **Redesign (specified, not yet run — needs a 32B ORACLE arm as the target):**
+> 1. **2x2 modality diagnostic**: sources {hidden, text} x targets {oracle hidden, oracle
+>    summary}. If each source wins on its OWN-modality target, the effect is home-field
+>    advantage and this comparison is void.
+> 2. **Incremental test** (the decision-relevant one): fit the target from text alone,
+>    then from text ⊕ hidden, and test the increment against the same permutation null.
+>    Text becomes the BASELINE rather than the competitor, so the asymmetry stops
+>    mattering — and it directly answers "does hidden add anything text does not?",
+>    which is what a text+hidden conditioning design actually needs to know.
+
+- **Goal (no Wan involved).** Blind plan text moves VBVR by -0.006 while a correct plan moves
+  it +0.09. Does the one-frame VLM nonetheless *encode* future-state information internally
+  that its writing discards? If yes, bypass the text and wire internals into Wan; if no, the
+  VLM is the bottleneck and no interface helps. Phase 1 answers presence only.
+- **Data.** 500 VBVR-Bench clips x 2 arms (blind = frame 1 only; oracle = frame 1 + TRUE final
+  frame), Qwen3-VL-8B-Thinking hidden states at 8 taps, **generated answer tail only** (thinking
+  block excluded), 8 relative-position bins, seeded 64-d projection, cross-fitted FWL
+  residualization on first-frame + prompt, 5-fold GroupKFold over the 100 families, 1000
+  within-family permutations. Effective n is **100 families, not 500 clips**.
+
+- **THE RESULT — same target (oracle SUMMARY = the future fact in words), so directly comparable:**
+
+  | source -> oracle SUMMARY | s_hat | z |
+  | --- | --- | --- |
+  | blind **TEXT** | **+0.1074** | **+10.33** |
+  | blind **HIDDEN** | +0.0211 | +2.35 |
+  | text sham | -0.0181 | -1.76 |
+  | hidden sham | -0.0069 | -0.81 |
+
+  Both beat their shams, so both effects are real — but **the blind model's WORDS predict the
+  future fact ~5x better than its INTERNAL STATES do**. The premise of hidden-state
+  conditioning is that the internals hold what the writing loses; measured, the reverse is
+  true. Since the writing is worth **-0.006** on Wan, hidden-state conditioning has **no
+  headroom over text conditioning**, and text conditioning does nothing.
+  **=> Do NOT build the connector. The VLM is the bottleneck.**
+
+- **Why this is not a bad-representation artifact.** (a) After row-space reduction both sources
+  have identical capacity (<=400 columns at n_train=400), so text does not win on
+  dimensionality. (b) `A_selftext` (oracle hidden -> oracle's own text) scores **z=+16.85**
+  under the *same* representation — when information is present, this pipeline extracts it.
+  The deficit is in the information, not the instrument.
+
+- **The primary preregistered tests were VOID, and the fault was the target.** Test A (oracle
+  hidden -> DINOv2 final-minus-first) gave z=-0.14 and Test B (blind -> same) z=+0.68. The
+  diagnostic `A_text` explains both: the **oracle's own text**, known-good (+0.09 on Wan),
+  predicts that visual target at only **z=+1.51**. Nothing expressible in language reaches it.
+  PF-0 passed at z=+18.11 because it validated *picture -> picture*, which never exercised the
+  language->picture bridge A and B depend on — exactly the "positive control that passes
+  trivially" the prereg warned about. My target choice, not the VLM, voided those tests.
+
+- **Similarity is NOT evidence of shared usable content — demonstrated.** Blind and oracle TEXT
+  agree at **z=+16.18** and survive their sham (+0.157 vs -0.027), yet blind text is worth
+  -0.006 on Wan and oracle text +0.09. So the hidden-space Test C (z=+3.39) cannot be read as
+  "blind carries oracle-like plan content": it is a weaker version of a text-space effect that
+  is provably worthless. Visible in the raw text — blind describes the OPENING frame ("a
+  horizontal line of blue shapes... in perfect order"), oracle names the CHANGE ("a red circle
+  surrounds the large blue square"). The agreement is about the present.
+
+- **Prereg deviation D2 was justified on a claim that did not reproduce.** The rank-8 cell was
+  said to detect a perfect source at only z=+2.1; measured, rank-8 gives **z=+15.80** and the
+  whole 8-cell lattice spans 14.2-18.1. Rank was never the limitation. PF-0 selected rank 64
+  empirically (z=18.11), so no harm, but the stated rationale was wrong.
+
+- **ThinkJEPA transfer is questionable (2026-08-05).** Their VLM branch is uniformly sampled
+  across the observation window — it watches *motion*. The paper states it is restricted to
+  observed frames "to avoid future-frame leakage" (fetched summary, NOT verified against the
+  methods text — treat as probable, not established). Even clean, their VLM extrapolates from
+  observed dynamics while ours must infer everything from ONE still frame, and VBVR's protocol
+  provides only that one frame at inference. The ingredient that plausibly makes ThinkJEPA work
+  may be unavailable in our task, which would explain this whole negative chain.
+
+- **Instrumentation bugs found and fixed this run:** (1) `thinking_budget` was silently dropped
+  from `SamplingParams`, so 69% of clips never emitted `</think>` and the first extraction kept
+  only 155/500 clips — 150 GB discarded and re-run; a **closure gate** now fails the job below
+  90%. (2) `assert_parity` rejected any GPU-product difference while both arms legitimately span
+  A100 SXM4/PCIe — would have hard-failed after a full extraction; now compares architecture.
+  (3) `build_features` validated one manifest per arm instead of every record.
+- **Artifacts:** `/outputs/analysis/plan_probe/{features_v2.npz,shards/,targets.npz}`,
+  `/outputs/vbvr-bench/vlm_cache/planprobe/` (45 GB, 500x2 clips),
+  `src/think_gen/planprobe/`, `scripts/analysis/plan_probe/`, `docs/hidden-state-probe-prereg.md`.
+
+## 2026-08-03 — ALL HISTORICAL BASELINES RE-SCORED on the repaired EvalKit
+
+- **Why:** the crash-to-zero defects (see bug 5 below) were present in every VBVR number this
+  project has ever recorded, and they bias UNEVENLY across arms, so cross-run comparisons made
+  on the old numbers were not valid. All 12 full-500 runs with videos still on the PVC were
+  re-scored with `opencv-python-headless<5` + the `safe_distance` import fix.
+- **Result (Overall, sorted; `was` = pre-fix):**
+
+  | run | ID | OOD | Overall | was | delta |
+  | --- | --- | --- | --- | --- | --- |
+  | oracle-plan-ceiling | 0.7085 | 0.6325 | **0.6705** | 0.6216 | +0.0489 |
+  | a14b-vbvr-100k | 0.7054 | 0.5469 | **0.6261** | 0.5739 | +0.0522 |
+  | shuffled-plan-control | 0.5940 | 0.5982 | 0.5961 | — | (new) |
+  | reorg-lora-s24990-rp | 0.6417 | 0.5437 | 0.5927 | 0.5461 | +0.0466 |
+  | ti2v5b-lora-100k | 0.6631 | 0.5101 | 0.5866 | 0.5704 | +0.0162 |
+  | blind-plan-arm | 0.6206 | 0.5403 | 0.5805 | — | (new) |
+  | ti2v5b-fullft-24990-native | 0.6594 | 0.4987 | 0.5791 | 0.5636 | +0.0155 |
+  | reorg-lora-s24990 | 0.6623 | 0.4848 | 0.5736 | 0.5289 | +0.0447 |
+  | vlmcond-lora-100k | 0.6286 | 0.5046 | 0.5666 | 0.5508 | +0.0158 |
+  | ro-full-sp15 | 0.6135 | 0.4975 | 0.5555 | 0.5138 | +0.0417 |
+  | ro-full-sp05 | 0.6167 | 0.4828 | 0.5497 | 0.5096 | +0.0401 |
+  | ro-aligned-sp15 | 0.6255 | 0.4648 | 0.5452 | 0.4997 | +0.0455 |
+  | a1-full-sp15 | 0.5921 | 0.4818 | 0.5370 | 0.4945 | +0.0425 |
+  | a1-full-sp05 | 0.5814 | 0.4688 | 0.5251 | 0.4833 | +0.0418 |
+  | ti2v5b-base-native-full | 0.3339 | 0.2713 | 0.3026 | 0.2955 | +0.0071 |
+
+- **Corrections span +0.0071 to +0.0522 — NOT a constant offset, so rankings moved.**
+  1. **"A14B ties the 5B LoRA" is RETIRED.** A14B **0.6261** vs 5B LoRA **0.5866** = +0.0395,
+     where the old numbers showed +0.0035 (a tie). Update the eval-comparison framing.
+  2. `reorg-lora-s24990-rp` (0.5927) now outranks the plain 5B LoRA (0.5866).
+  3. `ro-aligned-sp15`, recorded as a DEFINITIVE NEGATIVE at 0.4997, is 0.5452 — still clearly
+     below plain LoRA, so the negative conclusion HOLDS, but the deficit halves (-0.0707 -> -0.0414).
+  4. The **s_P ordering is UNCHANGED**: sp15 (0.5555) > sp05 (0.5497), same direction as the old
+     0.5138 > 0.5096. (An intermediate read suggested a flip; that was a STALE `.results.log`
+     from a wedged job, not a result — always md5 the log against its `.PRE-EVALKIT-FIX` backup
+     before believing an unchanged delta.)
+  5. **The base model moved LEAST (+0.0071)** — the expected control: degraded base video rarely
+     triggers the line-detection crash. Correction magnitude tracks output quality, which supports
+     the content-correlated-bias mechanism (the bug preferentially zeroed the BETTER arms).
+- **Caveat:** mean-level only for 10 of 12. The ephemeral-results bug destroyed their per-clip
+  JSONs, so no paired tests are recoverable against them; only `ti2v5b-fullft-24990-native` had
+  one (re-score verified SURGICAL: 10 recovered, 0 drifted). Every run from now on persists
+  per-clip data.
+- **Artifacts:** `/outputs/eval/<run>.results.log` (+ `.PRE-EVALKIT-FIX` backups for all 12),
+  per-clip JSON under `/outputs/tools/VBVR-EvalKit/evaluation_results/`,
+  `scripts/eval/verify_rescore.py`.
+
+## 2026-08-03 — BLIND + SHUFFLED ARMS: correctness pays IN-DOMAIN; the OOD gain is generic prose
+
+- **Goal:** two questions the oracle ceiling left open. (1) How much of the oracle's +0.0839
+  does a *realistic* one-frame plan capture? (2) Is the oracle gain about plan CORRECTNESS or
+  merely about feeding the DiT longer, richer final-state prose?
+- **Config:** NO retraining, same plain-LoRA r32 `step-24990`, same 4x A100 native-res/seed
+  generation, only the prompt map differs.
+  - **blind** = `ENDSTATE` on the FIRST FRAME ONLY (no final frame) — the deployable condition.
+  - **shuffled** = the oracle plans WITHIN-FAMILY DERANGED (500 records / 100 families, verified
+    no clip kept its own plan). Only the plan record's `video` key is re-pointed, so each clip
+    keeps its OWN task prompt and gets a SIBLING's plan. Length match to oracle is near-exact
+    by construction: mean 719.0 vs 719.2 chars (0.03%), p50 678 vs 676, p90 1067 vs 1061.
+    Blind is 747.2 (within 4%). Same vocabulary, schema and composition; only correctness differs.
+- **Metrics (VBVR-EvalKit, 500 clips, paired, FAMILY-CLUSTERED SE):**
+
+  | arm | ID | OOD | Overall | Overall vs plain | t |
+  | --- | --- | --- | --- | --- | --- |
+  | plain LoRA | 0.6631 | 0.5101 | 0.5866 | — | — |
+  | blind | 0.6206 | 0.5403 | 0.5805 | -0.0061 | -0.31 (null) |
+  | shuffled | 0.5940 | 0.5982 | 0.5961 | +0.0095 | 0.40 (null) |
+  | **oracle** | 0.7085 | 0.6325 | **0.6705** | **+0.0839** | **3.78** |
+
+- **RESULT 1 — the blind arm captures NONE of the headroom.** -0.0061 (t=-0.31), CI
+  [-0.0452, +0.0329]. **oracle - blind = +0.0900, t=5.21, CI [+0.0558, +0.1243]** — the
+  tightest, most significant contrast measured, and the only one whose CI EXCLUDES +0.05.
+  It should be tightest: blind and oracle are matched on model, template, schema and length,
+  differing ONLY in whether the VLM saw the true final frame (ICC 0.158, the lowest of any pair).
+- **RESULT 2 — the correctness control PASSES, but relocates the effect.**
+  **oracle - shuffled = +0.0744 overall (t=4.62)**, so a length/vocabulary/schema-matched but
+  WRONG plan does NOT reproduce the oracle gain: the effect is CORRECTNESS, not prompt richness.
+  BUT the split decomposition overturns the earlier reading:
+
+  | contrast | ID | OOD |
+  | --- | --- | --- |
+  | shuffled - plain (wrong plan) | **-0.0691 (t=-2.26)** | **+0.0880 (t=+2.72)** |
+  | oracle - shuffled (correctness only) | **+0.1145 (t=4.73)** | +0.0343 (t=1.72, n.s.) |
+
+  **A WRONG plan significantly HURTS in-domain and significantly HELPS out-of-domain**, netting
+  ~0. So the oracle's OOD gain (+0.1223) is mostly reproduced by a plan about the wrong clip
+  (+0.0880); the correctness-attributable OOD effect is only +0.0343 and **not significant**.
+  Correctness pays almost entirely **IN-DOMAIN** (+0.1145, t=4.73).
+  **This CORRECTS the 2026-08-02 entry's claim that "the OOD gain carries the result".** It does
+  not: OOD responds to generic structured final-state prose regardless of whether it is true,
+  while in-domain is where a *correct* plan is rewarded and a *wrong* one is punished. Plausible
+  mechanism (not proven): OOD generations lack any usable notion of "what a completed scene
+  looks like", so any well-formed end-state description supplies missing structure; in-domain
+  the LoRA already has that prior, so a wrong plan actively misleads it.
+- **Implication:** the DiT is NOT the bottleneck and the injection is NOT the bottleneck — a
+  correct plan moves it decisively. The **one-frame VLM does not produce plans with usable
+  future-state content**. That is precisely the question `docs/hidden-state-probe-prereg.md`
+  is built to answer, so the probe is now the critical path (heading for its cell C2 `[VLM]`
+  or C3 `[SIGNAL]`). Also note: any future arm must report ID and OOD SEPARATELY, since an
+  OOD-only gain is now known to be achievable with no correct information at all.
+- **Artifacts:** `/outputs/eval/{blind-plan-arm,shuffled-plan-control}/` + `.results.log` +
+  persisted per-clip JSON under `/outputs/tools/VBVR-EvalKit/evaluation_results/`;
+  blind text `/outputs/vbvr-bench/plan_text/endstate_blind/`, shuffled
+  `…/endstate_oracle_shuffled/`, maps `prompt_map_{blind,shuffled}.csv`;
+  `scripts/data/shuffle_plan_text.py`, `k8s/job-blind-bench-text.yaml`.
+
+## 2026-08-02 — ORACLE-PLAN CEILING: a perfect plan lifts VBVR by +0.084 (t=3.8 clustered)
+
+- **Goal:** the gating question for the whole VLM->WAN conditioning thesis — *if the plan
+  were PERFECT, does the DiT score better at all?* Every prior arm was null/negative
+  (NO_SIGNAL probe; aligned run 0.4997; s_P sweep 0.4833-0.5138, all below plain LoRA
+  0.5704), and Physics-IQ (2501.09038) warns video generators' physical understanding is
+  "unrelated to visual realism", so a null here would have killed the thesis and pivoted
+  us to VideoRLVR.
+- **Config:** NO retraining. Existing plain-LoRA r32 `step-24990` evaluated with
+  oracle-augmented prompts via the new `run_vbvr_bench.py --prompt-map`. Oracle text from
+  the new `ENDSTATE_ORACLE` variant (= `ENDSTATE` verbatim, only the observation changed:
+  the VLM SEES the true final frame; output schema byte-identical, locked by tests).
+  Composition identical to the planned training arm (`build_plan_metadata.py --mode
+  augmented --plain-frac 0`), 4x A100 shards, native res, seed 1.
+- **Metrics (VBVR-EvalKit, 500 clips, PAIRED per-clip).** BOTH arms re-scored on the
+  crash-fixed scorer (see bug 5) — the first-pass numbers were contaminated and are struck
+  through below:
+
+  | split | plain LoRA | oracle | delta | t (clustered) | t (iid, WRONG) |
+  | --- | --- | --- | --- | --- | --- |
+  | In-Domain | 0.6631 | 0.7085 | +0.0455 | 1.85 (n.s.) | 2.85 |
+  | Out-of-Domain | 0.5101 | **0.6325** | **+0.1223** | **+3.36** | 5.41 |
+  | **Overall** | 0.5866 | **0.6705** | **+0.0839** | **+3.78** | 6.02 |
+
+  **STANDARD ERRORS ARE FAMILY-CLUSTERED.** VBVR-Bench ships 5 clips per generator family
+  sharing a generator, task and difficulty, so they are NOT 500 independent units. Measured
+  ICC of the per-clip deltas = **0.382**, inflating the SE by **x1.59** (CR1, 100 clusters,
+  t_99). The iid column is what `compare_vbvr_runs.py` reported before the fix and is
+  overstated throughout; `paired_stats()` now clusters by default and prints both.
+  Overall 95% CI = **[+0.0399, +0.1279]**, which excludes zero and the +0.02 "thesis dead"
+  boundary but **straddles the +0.05 "plan matters" boundary** -> the pre-registered verdict
+  is AMBIGUOUS between WEAK and PLAN-MATTERS, not a clean pass. **In-Domain is NOT
+  significant** under clustering (CI includes zero); the OOD gain carries the result.
+  This makes the shuffled-plan control decision-relevant rather than a formality. 257 clips
+  improved / 154 worsened / 89 unchanged. By category: Perception **+0.1470**,
+  Knowledge **+0.0961**, Abstraction +0.0770, Spatiality +0.0740, Transformation -0.0049.
+  (Superseded first pass: plain 0.5704 / oracle 0.6216 / delta +0.0512 t=3.36, with an
+  apparent ID *regression* -0.0232 and a Knowledge collapse -0.149 — **both were scorer
+  crash artifacts**, see bug 5. Nothing about the model changed between the two passes;
+  only the scorer was repaired.)
+- **Result: WORKED, with a caveat — the conditioning thesis is NOT dead.** The OOD gain
+  (+0.1223, t=3.36) is the largest single number here, but **see the 2026-08-03 entry: the
+  shuffled control shows most of that OOD gain is NOT correctness-specific** (a WRONG plan
+  buys +0.0880 of it). The correctness-attributable effect lives in-domain. The first pass's
+  apparent ID *regression* was crash noise and is gone, though ID does not reach significance
+  against plain either (t=1.85) — it does against the length-matched shuffled control
+  (+0.1145, t=4.73), which is the right comparator for "does correctness help".
+  Transformation is the one flat category (-0.0049): a perfect end-state description does
+  not help the DiT render the *process* of change.
+- **BONUS FINDING — the strict VLM judge is disproven.** The oracle quality gate scored
+  only 0.7217 (vs the deployed plans' 0.541). Investigating: pulled the actual frames and
+  hand-verified two 0.000-scored families — `O-24` (oracle correctly read the on-screen
+  text "Chain stopped at Domino #2") and `G-47` (agent in the red door, keys collected).
+  Both descriptions are correct; the judge is wrong. Ruled out the score parser
+  (`unparsed=0`) and the "restating image 1" rubric clause. **=> the 0.541 headline and
+  the "38% flatly wrong" figure are substantially judge artifact** (~19 of those 38 points
+  are the judge's own false-negative rate). EvalKit (rule-based) is unaffected.
+- **Bugs found + fixed (all latent, all would have corrupted future runs):**
+  1. `section()` leaked the next section's lead-in article -> "… between them. **The.**"
+     shipped as conditioning text (36/500 -> 2/500). Same code feeds all 99,958 train plans.
+  2. Eval templates pinned **neither** DiffSynth nor transformers; PyPI drifted to
+     transformers 5.14.1 -> `DTensor` ImportError on torch 2.4.0, killing every lane. Now
+     pinned to DiffSynth `a205acb` + `transformers<4.57`, with a version echo at startup.
+  3. Score job wrote per-clip results to the pod's **ephemeral** filesystem -> every scored
+     run silently lost the data needed for a paired test. Now persisted to the PVC.
+  4. Changing `--shards` desynchronises the scorer (wait-count is baked in at render time):
+     it waited for 8 markers against 4 shards and would have burned 12h.
+  5. **EvalKit booked crashed clips as score 0.0** instead of failing loudly — two distinct
+     defects. (a) `Out_of_Domain_50_part1.py` calls `safe_distance()` twice but never
+     imports it -> `NameError` on every `G-24` clip, in BOTH arms; a genuine upstream bug,
+     version-independent. (b) EvalKit pins only `opencv-python>=4.5.0`; PyPI moved to cv2
+     5.x, where `HoughLinesP` returns `(N,4)` instead of `(N,1,4)`, so
+     `x1,y1,x2,y2 = line[0]` raises "cannot unpack non-iterable numpy.int32". Fixed by
+     adding the import (patched copy on the PVC, `.orig` kept) + pinning
+     `opencv-python-headless<5` and `numpy<2`, installed LAST so nothing overrides them.
+     **The bias was uneven across arms** — the fix recovered **35** oracle clips vs **10**
+     plain, so it was not a wash: it suppressed the oracle arm ~3x harder and manufactured
+     both the fake ID regression and the fake Knowledge collapse. Recovered families score
+     0.54-0.90, i.e. they were never bad clips, just unreadable ones.
+     Verified surgical by `scripts/eval/verify_rescore.py` (new, +12 tests) over all 500
+     clips in each arm: **0 newly-zero, 0 drifted, max |delta| 2.2e-16** — the repair only
+     ever un-crashed clips and left working ones bit-identical, so comparing across the fix
+     is legitimate. 17 oracle / 32 plain clips remain 0.0 and are GENUINE (`error=None`,
+     `task_specific=0.0`, zero in both passes; `O-5` symbol-deletion is 0/5 — a real
+     capability wall).
+     **Consequence beyond this run:** this is the 2nd unpinned-dependency corruption in one
+     session (after transformers/DTensor). Any think-gen VBVR number scored on unpinned cv2
+     is suspect and not comparable to these; the historical baselines (full-FT 0.5636, A14B
+     0.5739, muted vlmcond 0.5508, aligned 0.4997, s_P sweep) were never re-scored.
+- **Caveats:** the oracle sees the answer BY CONSTRUCTION — this is a ceiling, not a
+  deployable result. Hardware confound remains (baseline A6000+offload vs oracle A100
+  no-offload); too small to manufacture +0.08 but worth a plain-on-A100 control.
+  The shuffled-plan control separates "correct plan helps" from "longer prompt helps"
+  (`scripts/data/shuffle_plan_text.py`, built + tested) — but the **blind-plan arm
+  subsumes most of it** and is the better control: blind and oracle share the same prompt
+  template, schema and composition, differing ONLY in whether the VLM saw the true final
+  frame, so it holds length/format roughly fixed while varying correctness (verify the
+  length match when it lands).
+- **Artifacts:** `/outputs/eval/oracle-plan-ceiling/`, `.results.log`,
+  `/outputs/tools/VBVR-EvalKit/evaluation_results/oracle-plan-ceiling/`,
+  oracle text `/outputs/vbvr-bench/plan_text/endstate_oracle/`, prompt map
+  `…/prompt_map_oracle.csv`; `k8s/job-oracle-bench-text.yaml`,
+  `k8s/job-vbvr-eval-gen-a100.yaml`, `scripts/eval/compare_vbvr_runs.py`,
+  `scripts/eval/verify_rescore.py`. Pre-fix scorings preserved for audit as
+  `/outputs/tools/VBVR-EvalKit/evaluation_results/{oracle-plan-ceiling,ti2v5b-lora-100k}.PRE-EVALKIT-FIX/`
+  and `/outputs/eval/*.results.log.PRE-EVALKIT-FIX`.
+
 ## 2026-07-10 — S0 plumbing + E0 kill-test: June root causes fixed
 
 - **Goal:** validate the S0 plumbing (mean-centering + zero-init `out_vlm` + k/v

@@ -1,0 +1,114 @@
+# THROWAWAY decodability probe — SELF-CONTAINED k8s Job (no @@placeholders@@).
+# Applied directly (or via launch.sh, which stages the source first).
+#
+# Runs experiments/decodability_probe/run_all.py on ONE A100. It:
+#   * discovers VBVR-Bench clips + reasoning caches on the /outputs PVC,
+#   * encodes GT/baseline targets with frozen DINOv2 + SigLIP,
+#   * streams the frozen Qwen3-VL reasoning caches and probes (Ridge + MLP)
+#     for INCREMENTAL decodability over first-frame+prompt, global vs sequential,
+#   * writes features.npz / targets.npz / results.json / report.md to
+#     /outputs/analysis/decodability_probe/.
+#
+# Source is staged to /outputs/decodability-probe-src by launch.sh (or manually).
+# Cluster rules: this is a LIGHT job (frozen DINOv2/SigLIP encoders + tiny probes, no
+# 5B WAN model) so 48 GB is ample and no offload is needed -> target the plentiful
+# RTX-A6000 lane instead of the scarce A100. Resource key nvidia.com/rtxa6000 +
+# nodeAffinity NVIDIA-RTX-A6000 (matches scripts/eval/launch_vbvr_eval_vlmcond.sh's
+# rtxa6000 lane). NO tolerations, NO priorityClassName (that is H100-only; A6000 is
+# priority-0). torch ships in the image; everything else pip-installed.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: decodability-probe
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: decodability-probe
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: decodability-probe
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: probe
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          SRC=/outputs/decodability-probe-src
+          OUT=/outputs/analysis/decodability_probe
+          export PYTHONPATH="${SRC}"
+          echo "=== decodability probe on $(hostname) ==="
+          nvidia-smi -L || true
+          mkdir -p "${OUT}"
+          pip install -U pip 2>&1 | tail -1
+          # torch is already in the image. transformers>=4.57 for Qwen3-VL-era support
+          # (DINOv2/SigLIP encoders); imageio-ffmpeg bundles its own ffmpeg binary.
+          # sentencepiece + protobuf: SigLIP's tokenizer (SiglipTokenizer) needs them,
+          # and they are NOT in the pytorch base image (smoke run caught this).
+          pip install "transformers>=4.57,<5" scikit-learn imageio imageio-ffmpeg \
+            pillow numpy safetensors sentencepiece protobuf 2>&1 | tail -4
+          # SMOKE first (--limit 48, SEPARATE out-dir so its 48-clip targets.npz can't
+          # be reused by the full run). set -e aborts the job here if anything crashes,
+          # BEFORE the full 500-clip run spends the A100. Also warms the HF/torch model
+          # cache on /outputs so the full run skips the DINOv2/SigLIP download.
+          echo "=== SMOKE (--limit 48) ==="
+          python "${SRC}/run_all.py" \
+            --gt-base /outputs/vbvr-bench \
+            --cache-root /outputs/vbvr-bench/vlm_cache/qwen3vl8b-planning \
+            --out-dir "${OUT}/smoke" --limit 48 \
+            2>&1 | tee "${OUT}/smoke.log"
+          echo "=== SMOKE OK -> FULL RUN (all 500) ==="
+          python "${SRC}/run_all.py" \
+            --gt-base /outputs/vbvr-bench \
+            --cache-root /outputs/vbvr-bench/vlm_cache/qwen3vl8b-planning \
+            --out-dir "${OUT}" \
+            2>&1 | tee -a "${OUT}/run.log"
+          echo "=== decodability probe DONE (see ${OUT}/report.md) ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: TORCH_HOME
+          value: "/outputs/cache/torch"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        resources:
+          limits:
+            nvidia.com/rtxa6000: "1"
+            cpu: "8"
+            memory: "48Gi"
+            ephemeral-storage: "20Gi"
+          requests:
+            nvidia.com/rtxa6000: "1"
+            cpu: "8"
+            memory: "48Gi"
+            ephemeral-storage: "20Gi"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      # A6000 target: the nvidia.com/rtxa6000 resource key is advertised ONLY by
+      # A6000 nodes, so requesting it already pins scheduling to A6000 — no nodeAffinity
+      # needed. NO tolerations (issue/reservation prohibited by policy); NO
+      # priorityClassName (H100-only; A6000 is priority-0).
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 16Gi

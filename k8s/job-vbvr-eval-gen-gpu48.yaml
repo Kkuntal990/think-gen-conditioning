@@ -1,0 +1,136 @@
+# VBVR-Bench GENERATION on 48GB L40/L40S (sharded, native res) — TEMPLATE.
+# Rendered + applied by scripts/eval/launch_vbvr_eval.sh --gpu-type gpu48 (do NOT
+# `kubectl apply` this file directly: the @@TOKEN@@ placeholders must be substituted).
+#
+# Why this lane. The A6000 template asks for the DEDICATED `nvidia.com/rtxa6000`
+# resource: 58 GPUs on 10 nodes, and it sat 100% saturated (455 node-rejections on that
+# key alone). L40 (67 GPUs / 17 nodes) and L40S (15 / 4) are the same 48 GB class but are
+# exposed under the GENERIC `nvidia.com/gpu` key — a larger, separately-contended pool.
+# Everything else is identical to the A6000 path, including --offload, so the score stays
+# directly comparable to the 0.5704 baseline.
+# A40 is deliberately NOT included: it sits on yet another key (`nvidia.com/a40`, 12 GPUs)
+# and one Job cannot request two different resource keys.
+#
+# Generates all 500 VBVR-Bench videos sharded as an Indexed Job: @@NUM_SHARDS@@
+# pods, 1 A6000 each (1 GPU/64Gi; offload puts the ~24 GB model on CPU RAM PER
+# PROCESS, and the heaviest 1024^2 ~200-frame samples peak >32Gi post-VAE-decode
+# -> 64Gi clears them; never pack many GPUs in one pod). Each pod renders its
+# round-robin shard (i % N == JOB_COMPLETION_INDEX) at full native res
+# (MAX_PIXELS=@@MAX_PIXELS@@; 0 = authors' native, up to 1024^2) with offload, then
+# writes a .done.shard<i> marker the scoring job waits on. Resume-safe (skips
+# existing mp4s), so preemptions just retry the affected index.
+#
+# Evaluates: BASE (DIT_PATH+LORA_PATH both empty) | FULL-FT (DIT_PATH=.safetensors)
+# | LoRA (LORA_PATH=adapter on base). DIT_PATH and LORA_PATH are mutually exclusive.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vbvr-gen-@@RUN_NAME@@
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: vbvr-eval-gen
+    run: "@@RUN_NAME@@"
+spec:
+  completions: @@NUM_SHARDS@@
+  parallelism: @@NUM_SHARDS@@
+  completionMode: Indexed
+  backoffLimit: 24          # preemptible A6000s; resume skips done videos
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: vbvr-eval-gen
+        run: "@@RUN_NAME@@"
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: gen
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          OUT="/outputs/eval/@@RUN_NAME@@"
+          echo "=== shard ${JOB_COMPLETION_INDEX}/@@NUM_SHARDS@@ on $(hostname); out=$OUT ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+          pip install -U pip 2>&1 | tail -1
+          git clone https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
+          # PIN DiffSynth (project convention; the training jobs pin the same commit).
+          git -C /workspace/DiffSynth-Studio checkout -q a205acb
+          pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -2
+          pip install modelscope huggingface_hub imageio imageio-ffmpeg librosa 2>&1 | tail -2
+          # PIN transformers LAST so it overrides whatever DiffSynth resolved. This job ran
+          # fine 11h ago and then broke with no code change: `pip install -e DiffSynth` left
+          # transformers unpinned, PyPI moved to 5.14.1, and transformers >=4.57 imports
+          # torch.distributed.tensor.DTensor, which does not exist in the image's torch
+          # 2.4.0 -> ImportError at startup. Same failure this repo already hit once on the
+          # plan-text jobs. Keep it below 4.57 for as long as the base image is torch 2.4.
+          pip install -q "transformers<4.57" 2>&1 | tail -2
+          python -c "import transformers, torch; print('transformers', transformers.__version__, '| torch', torch.__version__)"
+          mkdir -p "$OUT"
+          # Optional prompt override (oracle-plan ceiling). Built in bash because passing
+          # --prompt-map "" would make argparse yield Path('.') (truthy) and die on a dir.
+          PM_ARG=""
+          if [ -n "@@PROMPT_MAP@@" ]; then PM_ARG="--prompt-map @@PROMPT_MAP@@"; fi
+          echo "=== generate shard ${JOB_COMPLETION_INDEX}: dit='@@DIT_PATH@@' lora='@@LORA_PATH@@' max_pixels=@@MAX_PIXELS@@ prompt_map='@@PROMPT_MAP@@' ==="
+          python /outputs/think-gen-src/scripts/eval/run_vbvr_bench.py \
+            --gt-base "@@GT_BASE@@" --out "$OUT" --model-dir "@@MODEL_DIR@@" \
+            --dit-path "@@DIT_PATH@@" --lora-path "@@LORA_PATH@@" --lora-alpha "@@LORA_ALPHA@@" \
+            --height 0 --width 0 --num-frames 0 --max-pixels @@MAX_PIXELS@@ --fps 16 --offload \
+            $PM_ARG \
+            --num-shards @@NUM_SHARDS@@ --shard ${JOB_COMPLETION_INDEX} --limit 0 \
+            2>&1 | tee "$OUT/gen.shard${JOB_COMPLETION_INDEX}.log"
+          touch "$OUT/.done.shard${JOB_COMPLETION_INDEX}"
+          echo "=== shard ${JOB_COMPLETION_INDEX} DONE (marker written) ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: MODELSCOPE_CACHE
+          value: "/outputs/cache/modelscope"
+        - name: TORCH_HOME
+          value: "/outputs/cache/torch"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        resources:
+          # --offload holds the ~24 GB model in HOST RAM per process; the recorded evidence
+          # is only that 32Gi OOMed on the heaviest 1024^2 x ~200-frame samples, so the
+          # video-side peak is ~8-10 GB. 48Gi keeps ~24 GB of decode headroom while
+          # rejecting far fewer nodes than the original 64Gi.
+          limits:
+            nvidia.com/gpu: "1"
+            memory: "48Gi"
+            cpu: "2"
+          requests:
+            nvidia.com/gpu: "1"
+            memory: "40Gi"
+            cpu: "2"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: nvidia.com/gpu.product
+                operator: In
+                values: ["NVIDIA-L40", "NVIDIA-L40S"]
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 64Gi

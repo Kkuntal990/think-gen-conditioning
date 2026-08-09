@@ -1,0 +1,56 @@
+# THROWAWAY decodability-probe DEBUG POD — long-lived (6h) for interactive iteration.
+# Preferred over the Job for debugging: exec in, pip-install, run run_all.py, fix, rerun.
+# Resource key nvidia.com/rtxa6000 alone pins A6000 (only A6000 nodes advertise it) —
+# NO nodeAffinity, NO tolerations (policy), NO priorityClassName (H100-only; A6000=priority-0).
+# Source is on the PVC at /outputs/decodability-probe-src (staged by launch.sh).
+apiVersion: v1
+kind: Pod
+metadata:
+  name: decodability-probe
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: decodability-probe
+spec:
+  restartPolicy: Never
+  containers:
+  - name: probe
+    image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+    command: ["bash", "-c", "sleep 21600"]   # stay alive 6h for interactive debugging
+    env:
+    - name: HF_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: hf-token
+          key: token
+          optional: true
+    - name: HF_HOME
+      value: "/outputs/cache/hf"
+    - name: TORCH_HOME
+      value: "/outputs/cache/torch"
+    - name: PYTHONUNBUFFERED
+      value: "1"
+    resources:
+      limits:
+        nvidia.com/rtxa6000: "1"
+        cpu: "4"
+        memory: "32Gi"
+        ephemeral-storage: "20Gi"
+      requests:
+        nvidia.com/rtxa6000: "1"
+        cpu: "4"
+        memory: "32Gi"
+        ephemeral-storage: "20Gi"
+    volumeMounts:
+    - name: outputs
+      mountPath: /outputs
+    - name: dev-shm
+      mountPath: /dev/shm
+  volumes:
+  - name: outputs
+    persistentVolumeClaim:
+      claimName: think-gen-outputs-pvc
+  - name: dev-shm
+    emptyDir:
+      medium: Memory
+      sizeLimit: 16Gi

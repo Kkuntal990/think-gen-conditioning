@@ -1,0 +1,143 @@
+# SURPLUS TEST (THROWAWAY) — does the frozen VLM's HIDDEN STATE carry information about
+# the target video BEYOND what its own generated ANSWER TEXT carries?
+#
+#   arm A (baseline, allowed text) = SigLIP(capped + chunked) + in-fold TF-IDF/SVD +
+#                                    Qwen3-VL-8B TEXT-ONLY self-encode + endstate text
+#   arm B (the experiment)         = TRUE PER-TOKEN cross-attention readout over the RAW
+#                                    hidden-state sequence — NO mean-pool, NO binning
+#   PRIMARY (nested, monotone)     = cos(base+A_STACK | B_all/L2) - cos(base+A_STACK)
+#
+# Every prior probe POOLED (run_all mean-pooled ~1024:1, lever_a swept single vectors,
+# attentive_readout_probe attended over 64 MEANS), so per-token structure has never been
+# read. The pooling ladder L0/L1/L2/L2p answers that on its own, independently of A.
+#
+# LIGHT job: no video decode, no VLM generation. It reads the ALREADY-CACHED 500-clip
+# planning tree (48 GB) once through a seeded label-free random projection into an fp16
+# memmap on the PVC, then does all cross-validation on the H100.
+#
+# Reads the staged source from /outputs/decode-probe-v2-src (staged by
+# experiments/decodability_probe_v2/launch_decode_probe_v2.sh, or manually:
+#   git -C <worktree> archive --format=tar HEAD | kubectl exec -i think-gen-mon \
+#     -n svcl-self-improve -- sh -c 'rm -rf /outputs/decode-probe-v2-src && \
+#     mkdir -p /outputs/decode-probe-v2-src && tar -x -C /outputs/decode-probe-v2-src'
+# Set SRC_DIR to an isolated dir (e.g. /outputs/surplus-test-src) if another decode-probe
+# job is running concurrently off the shared staging dir.
+#
+# H100 lane: priorityClassName `opportunistic` is H100-ONLY (never on any other GPU).
+# NO tolerations of any kind (admin policy — tolerating nautilus.io/issue lands pods on
+# broken nodes); target the node class via nodeAffinity only.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: surplus-test
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: surplus-test}
+spec:
+  completions: 1
+  parallelism: 1
+  # Phase 0 (memmap build) and Phase 1 (A5 self-encode) are idempotent + config-hashed,
+  # so a preempted retry resumes straight into Phase 2 instead of re-reading 48 GB.
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {app: think-gen, task: surplus-test}
+    spec:
+      restartPolicy: Never
+      priorityClassName: opportunistic
+      containers:
+      - name: probe
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC="${SRC_DIR:-/outputs/decode-probe-v2-src}"
+          export PYTHONPATH="$SRC"
+          OUT=/outputs/analysis/decodability_probe          # targets.npz / baseline_inputs.npz
+          RES=/outputs/analysis/surplus_test                # all artifacts of THIS test
+          mkdir -p "$RES"
+          echo "=== surplus-test on $(hostname) ==="
+          nvidia-smi -L || true
+          python -c 'import torch;print("torch",torch.__version__,"cuda",torch.cuda.is_available())'
+          test -d "$SRC/experiments/decodability_probe_v2" || \
+            { echo "!!! staged source missing at $SRC (run launch_decode_probe_v2.sh --no-... first)"; exit 1; }
+          test -f "$OUT/targets.npz" || { echo "!!! missing $OUT/targets.npz"; exit 1; }
+          test -f "$OUT/baseline_inputs.npz" || { echo "!!! missing $OUT/baseline_inputs.npz"; exit 1; }
+          test -f "$OUT/solve_rate_generations.json" || \
+            { echo "!!! missing $OUT/solve_rate_generations.json (arm A6 source)"; exit 1; }
+
+          pip install -U pip 2>&1 | tail -1
+          # scikit-learn: RidgeCV / TruncatedSVD / TF-IDF. transformers>=4.57: the proven
+          # Qwen3-VL path on this base image (see job-vbvr-eval-gen-vlmcond.yaml). scipy
+          # comes with scikit-learn. torch is already in the image.
+          # sentencepiece+protobuf are MANDATORY: SigLIP has no fast tokenizer, so
+          # AutoProcessor("google/siglip-base-patch16-224") -> SiglipTokenizer -> `import
+          # sentencepiece`. transformers does NOT depend on it and the base image lacks it;
+          # prior jobs got it transitively from vllm. Without it Phase 1 dies AFTER the
+          # 48 GB Phase-0 build. pillow: image processors / PIL decode.
+          pip install scikit-learn sentencepiece protobuf pillow \
+            "transformers>=4.57.0,<5" accelerate 2>&1 | tail -3
+
+          # preflight: fail in 10 s, not after a 12-min cephfs read
+          python - <<'PY'
+          import sentencepiece  # noqa: F401
+          from transformers import AutoProcessor, AutoTokenizer
+          AutoProcessor.from_pretrained("google/siglip-base-patch16-224")
+          AutoTokenizer.from_pretrained("Qwen/Qwen3-VL-8B-Thinking")
+          print("preflight ok: sentencepiece + siglip processor + qwen tokenizer")
+          PY
+
+          cd "$SRC/experiments/decodability_probe_v2"
+          python surplus_test.py \
+            --out-dir "$OUT" \
+            --results-dir "$RES" \
+            --gt-base /outputs/vbvr-bench \
+            --cache-root /outputs/vbvr-bench/vlm_cache/qwen3vl8b-planning \
+            --ceiling-cache-root /outputs/vbvr-bench/vlm_cache/qwen3vl8b-diffceil \
+            --label planning \
+            --workers "${WORKERS:-20}" \
+            --seeds "${SEEDS:-0,1,2}" \
+            --n-null-within "${N_NULL_WITHIN:-24}" \
+            --n-null-global "${N_NULL_GLOBAL:-12}" \
+            --time-budget-min "${TIME_BUDGET_MIN:-100}" \
+            ${FORCE_BUILD:+--force-build} \
+            2>&1 | tee "$RES/run.log"
+
+          echo "=== SURPLUS_TEST_DONE -> $RES/surplus_test_results.json + REPORT.md ==="
+        env:
+        - {name: SRC_DIR, value: "/outputs/decode-probe-v2-src"}
+        - {name: HF_HOME, value: "/outputs/cache/hf"}
+        - {name: PYTHONUNBUFFERED, value: "1"}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        - {name: TOKENIZERS_PARALLELISM, value: "false"}
+        # Pin BLAS/OpenMP to 1 thread: torch+sklearn in a CPU-limited container otherwise
+        # futex-deadlock, and Phase 0's 20 fork readers must each stay single-threaded.
+        - {name: OMP_NUM_THREADS, value: "1"}
+        - {name: OPENBLAS_NUM_THREADS, value: "1"}
+        - {name: MKL_NUM_THREADS, value: "1"}
+        - {name: NUMEXPR_NUM_THREADS, value: "1"}
+        - {name: VECLIB_MAXIMUM_THREADS, value: "1"}
+        - {name: WORKERS, value: "16"}
+        - {name: TIME_BUDGET_MIN, value: "100"}
+        resources:
+          # Trimmed 24cpu/96Gi -> 16cpu/64Gi on 2026-07-31: the 24-CPU ask sat Pending
+          # (25x FailedScheduling) — H100 nodes have 68 CPU but co-tenant GPU pods leave
+          # less. 16 readers is the configuration actually benchmarked at 311 MB/s
+          # aggregate, so Phase-0 IO throughput is unchanged. If it sits Pending again,
+          # drop to cpu 12 / memory 64Gi and WORKERS=10 (Phase 0 stretches to ~10 min).
+          limits: {nvidia.com/h100: "1", cpu: "16", memory: "64Gi", ephemeral-storage: "20Gi"}
+          requests: {nvidia.com/h100: "1", cpu: "16", memory: "64Gi", ephemeral-storage: "20Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dshm, mountPath: /dev/shm}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: nvidia.com/gpu.product, operator: In, values: [NVIDIA-H100-80GB-HBM3]}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
+      - name: dshm
+        emptyDir: {medium: Memory, sizeLimit: 8Gi}

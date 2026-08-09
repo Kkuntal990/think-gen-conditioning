@@ -1,0 +1,108 @@
+# THINKING-BUDGET PROBE: was our 512-token cap the cause of the 38% wrong-plan rate?
+#
+# Evidence that prompted this: over all 99,958 generated plans, **98.1% have
+# n_gen_tokens > 512**, i.e. the thinking phase hit the cap on essentially every clip
+# (only 1.9% finished thinking naturally), and family-mean token count correlates
+# NEGATIVELY with family accuracy (r = -0.353). The 512 budget was inherited from the
+# hidden-state cache extraction, where a bounded think was DELIBERATE (it guarantees a
+# committed answer span for the probes). For maximising answer ACCURACY it is the wrong
+# setting, and it was never re-examined.
+#
+# Design: same 600 clips, same prompt, same model, same sampling, same judge and rubric —
+# the ONLY change is thinking_budget 512 -> 0 (OFF/uncapped; max_new_tokens 16384).
+# Rationale (owner): we no longer consume the THINK span at all — only answer_text —
+# so bounding the think has no purpose. The cap existed to guarantee a committed
+# answer span for the (now-abandoned) hidden-state probes.
+# RISK being measured: the budget is also what FORCED closure (we saw 100%
+# answer_closed). Uncapped, a clip may think until max_new_tokens and emit NO
+# answer. This probe records natural think length + closure rate so the production
+# setting is chosen from data rather than guessed. Subset is
+# the 9 WORST families (baseline accuracy 0.001-0.039, all iterated-simulation/search
+# tasks) plus the 3 BEST as a control (0.924-0.972) to show the change does not simply
+# inflate every score. Baseline per-clip scores for these exact clips already exist in
+# /outputs/vbvr/plan_text/judge_full, so the comparison is paired.
+#
+# One pod, sequential generate-then-judge. A100 lane, priority-0, no tolerations.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: budget-probe
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: budget-probe}
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 4
+  template:
+    metadata:
+      labels: {app: think-gen, task: budget-probe}
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: probe
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC="${SRC_DIR:-/outputs/decode-probe-v2-src}"
+          export PYTHONPATH="$SRC/src:$SRC/scripts/data"
+          export PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
+          export VLLM_WORKER_MULTIPROC_METHOD=spawn
+          echo "=== budget-probe (thinking 512 -> ${BUDGET}; 0=uncapped) on $(hostname) ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq ffmpeg libgl1 2>&1 | tail -1
+          pip install -U pip 2>&1 | tail -1
+          pip install "vllm==0.23.0" "transformers>=4.57.1" "qwen-vl-utils>=0.0.14" \
+            "imageio[ffmpeg]" pillow 2>&1 | tail -3
+          echo "=== [1/2] regenerate with thinking_budget=${BUDGET} ==="
+          python "$SRC/scripts/data/generate_plan_text.py" \
+            --metadata-csv "${SUBSET_CSV}" --base-path "${BASE_PATH}" \
+            --out "${GEN_OUT}" --prompt-variant endstate \
+            --shard-index 0 --num-shards 1 \
+            --thinking-budget "${BUDGET}" --reasoning-parser qwen3 \
+            --max-new-tokens "${MAX_NEW}" --batch-size 8 \
+            --vllm-gpu-mem 0.80 --vllm-max-model-len "${MAX_LEN}" --vllm-max-num-seqs 8 \
+            --decode-workers 8
+          echo "=== [2/2] judge with the IDENTICAL rubric ==="
+          python "$SRC/scripts/data/judge_plan_text.py" \
+            --text-dir "${GEN_OUT}" --base-path "${BASE_PATH}" --out "${JUDGE_OUT}" \
+            --per-family 100000 --field caption \
+            --shard-index 0 --num-shards 1 \
+            --thinking-budget 256 --reasoning-parser qwen3 \
+            --max-new-tokens 768 --batch-size 32 \
+            --vllm-gpu-mem 0.75 --vllm-max-model-len 8192 --vllm-max-num-seqs 32 \
+            --decode-workers 8
+          echo "=== BUDGET_PROBE_DONE ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef: {name: hf-token, key: token, optional: true}
+        - {name: HF_HOME, value: "/outputs/cache/hf"}
+        - {name: SRC_DIR, value: "/outputs/decode-probe-v2-src"}
+        - {name: SUBSET_CSV, value: "/outputs/vbvr/plan_text/budget_probe_subset.csv"}
+        - {name: BASE_PATH, value: "/outputs/vbvr"}
+        - {name: GEN_OUT, value: "/outputs/vbvr/plan_text/budget_probe"}
+        - {name: JUDGE_OUT, value: "/outputs/vbvr/plan_text/budget_probe_judge"}
+        - {name: BUDGET, value: "0"}        # 0 = thinking budget OFF (uncapped)
+        - {name: MAX_NEW, value: "16384"}
+        - {name: MAX_LEN, value: "20480"}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        resources:
+          limits: {nvidia.com/a100: "1", cpu: "9", memory: "38Gi", ephemeral-storage: "20Gi"}
+          requests: {nvidia.com/a100: "1", cpu: "8", memory: "32Gi", ephemeral-storage: "16Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dev-shm, mountPath: /dev/shm}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: kubernetes.io/hostname, operator: NotIn, values: ["alveo.sdsu.edu"]}
+              - {key: nvidia.com/gpu.product, operator: In, values: ["NVIDIA-A100-SXM4-80GB"]}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
+      - name: dev-shm
+        emptyDir: {medium: Memory, sizeLimit: 8Gi}

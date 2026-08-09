@@ -131,7 +131,41 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--limit", type=int, default=0, help="Cap total samples (0 = all); for smoke runs."
     )
+    p.add_argument(
+        "--prompt-map",
+        type=Path,
+        default=None,
+        help="Optional CSV (video,prompt) overriding each sample's prompt.txt. `video` is "
+        "the bench-relative clip path, e.g. "
+        "'In-Domain_50/<generator>/00000/ground_truth.mp4'. Used by the oracle-plan "
+        "ceiling to feed plan-augmented prompts. Samples absent from the map keep their "
+        "original prompt.txt and are counted + reported (a partial map understates the "
+        "ceiling, so the count must be checked before trusting the score).",
+    )
     return p.parse_args()
+
+
+def load_prompt_map(path: Path) -> dict[str, str]:
+    """Load a prompt-override CSV keyed by ``folder/task/idx``.
+
+    The CSV is the same ``video,prompt`` shape as ``bench_metadata.csv``; the trailing
+    ``/ground_truth.mp4`` is stripped so lookups key off the sample directory. Parsed with
+    a real CSV reader because ~5% of VBVR prompts contain embedded newlines.
+
+    Args:
+        path: CSV path.
+
+    Returns:
+        Mapping ``"folder/task/idx" -> prompt``.
+    """
+    import csv
+
+    out: dict[str, str] = {}
+    with open(path, newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            key = row["video"].rsplit("/", 1)[0] if row["video"].endswith(".mp4") else row["video"]
+            out[key.strip("/")] = row["prompt"]
+    return out
 
 
 def list_samples(gt_base: Path) -> list[tuple[str, str, str]]:
@@ -300,8 +334,22 @@ def main() -> None:
         lora_path=args.lora_path,
         lora_alpha=args.lora_alpha,
     )
+    # A --prompt-map that silently fails to load is the worst outcome available here: the
+    # run would generate from the ORIGINAL prompts and be filed as the oracle arm, i.e. a
+    # baseline mislabelled as the ceiling. Fail hard instead. (argparse turns an empty
+    # string into Path('.'), which is truthy, so the is_file check is load-bearing.)
+    prompt_map: dict[str, str] = {}
+    if args.prompt_map and str(args.prompt_map) != ".":
+        if not args.prompt_map.is_file():
+            raise SystemExit(f"--prompt-map {args.prompt_map} does not exist")
+        prompt_map = load_prompt_map(args.prompt_map)
+        if not prompt_map:
+            raise SystemExit(f"--prompt-map {args.prompt_map} parsed to zero rows")
+        logger.info("prompt-map: %d overrides loaded from %s", len(prompt_map), args.prompt_map)
     done = 0
     failed = 0
+    n_overridden = 0
+    n_map_missing = 0
     for folder, task, idx in shard:
         out_mp4 = args.out / folder / task / f"{int(idx):05d}.mp4"
         if out_mp4.exists():
@@ -310,6 +358,16 @@ def main() -> None:
         sdir = args.gt_base / folder / task / idx
         try:
             prompt = (sdir / "prompt.txt").read_text().strip()
+            if prompt_map:
+                override = prompt_map.get(f"{folder}/{task}/{idx}")
+                if override and override.strip():
+                    prompt = override.strip()
+                    n_overridden += 1
+                else:
+                    n_map_missing += 1
+                    logger.warning(
+                        "prompt-map MISS %s/%s/%s -> using prompt.txt", folder, task, idx
+                    )
             # EXACT: pass the raw first frame and its raw H/W (like the authors), and
             # the GT clip's raw frame count. The bench frames are already model-aligned.
             input_image = Image.open(sdir / "first_frame.png").convert("RGB")
@@ -348,6 +406,15 @@ def main() -> None:
         if done % 10 == 0:
             logger.info("shard %d: %d/%d generated", args.shard, done, len(shard))
     logger.info("shard %d DONE: %d generated, %d failed -> %s", args.shard, done, failed, args.out)
+    if args.prompt_map:
+        # Surfaced as its own line so the launcher/monitor can assert full coverage: any
+        # miss means that sample was scored WITHOUT the plan, which biases the ceiling down.
+        logger.info(
+            "shard %d PROMPT-MAP: %d overridden, %d missing (fell back to prompt.txt)",
+            args.shard,
+            n_overridden,
+            n_map_missing,
+        )
 
 
 if __name__ == "__main__":
