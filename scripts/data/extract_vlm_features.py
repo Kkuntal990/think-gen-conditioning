@@ -339,6 +339,70 @@ def load_first_frame(row: dict[str, Any], base_path: Path) -> "Any":
     return Image.fromarray(frame0).convert("RGB")
 
 
+def load_input_frames(
+    row: dict[str, Any], base_path: Path, num_frames: int = 1, max_side: int = 0
+) -> list["Any"]:
+    """Return the VLM's input frame(s) as a list of PIL images.
+
+    ``num_frames == 1`` (the default) returns ``[load_first_frame(...)]`` UNCHANGED —
+    identical single-frame behaviour to every existing cache (no resize). This is the
+    only branch the deployable PLANNING/ENDSTATE/VLWM variants ever take.
+
+    ``num_frames > 1`` is the OBSERVED_MOTION *ceiling* diagnostic: it uniformly
+    samples ``num_frames`` RGB frames spanning the GT video (ThinkJEPA setup) — so it
+    SEES THE FUTURE and is NOT deployable at generation time. When ``max_side > 0``
+    each sampled frame is downscaled so its longest side ≤ ``max_side`` (keeps the
+    multi-frame token count — and re-encode memory — bounded); the single-frame path
+    is never resized.
+    """
+    from PIL import Image
+
+    if num_frames <= 1:
+        return [load_first_frame(row, base_path)]
+
+    import imageio.v2 as imageio
+    import numpy as np
+
+    video_path = base_path / str(row[VBVR_VIDEO])
+    # Prefer random access via the reported frame count; fall back to streaming a
+    # fresh reader from frame 0 if the count is over-reported (common with ffmpeg).
+    reader = imageio.get_reader(str(video_path), "ffmpeg")
+    frames: list["Any"] = []
+    try:
+        meta = reader.get_meta_data()
+        n = meta.get("nframes", None)
+        if isinstance(n, int) and 0 < n < 10**7:
+            idxs = np.linspace(0, n - 1, num=num_frames).round().astype(int)
+            try:
+                frames = [Image.fromarray(reader.get_data(int(i))).convert("RGB") for i in idxs]
+            except (IndexError, RuntimeError):
+                frames = []
+    finally:
+        reader.close()
+    if len(frames) != num_frames:
+        reader2 = imageio.get_reader(str(video_path), "ffmpeg")
+        try:
+            allf = [Image.fromarray(fr).convert("RGB") for fr in reader2]
+        finally:
+            reader2.close()
+        if not allf:
+            raise RuntimeError(f"no frames decoded from {video_path}")
+        idxs = np.linspace(0, len(allf) - 1, num=num_frames).round().astype(int)
+        frames = [allf[int(i)] for i in idxs]
+
+    if max_side and max_side > 0:
+        out = []
+        for im in frames:
+            w, h = im.size
+            s = max(w, h)
+            if s > max_side:
+                scale = max_side / float(s)
+                im = im.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.BICUBIC)
+            out.append(im)
+        frames = out
+    return frames
+
+
 # --------------------------------------------------------------------------- #
 # token-region tagging + pooling
 # --------------------------------------------------------------------------- #
@@ -598,6 +662,18 @@ def main() -> None:
     args = parse_args()
     if (args.parquet is None) == (args.metadata_csv is None):
         raise SystemExit("pass exactly one of --parquet or --metadata-csv")
+    # Multi-frame (OBSERVED_MOTION ceiling) is wired ONLY through the vLLM extractor
+    # (extract_vlm_features_vllm.py, which exposes --num-input-frames + passes a frame
+    # LIST to build_messages). This HF path always loads a single frame below, so under
+    # a multi-frame prompt it would silently feed ONE frame -> a wrong, non-comparable
+    # cache. Fail loudly instead of producing that footgun.
+    if PromptVariant(args.prompt_variant) is PromptVariant.OBSERVED_MOTION:
+        raise SystemExit(
+            "prompt-variant 'observed_motion' is a MULTI-FRAME ceiling diagnostic and is "
+            "supported ONLY by the vLLM extractor (scripts/data/extract_vlm_features_vllm.py, "
+            "--num-input-frames > 1). This single-frame HF extractor would feed one frame under "
+            "a multi-frame prompt."
+        )
     cfg = TapConfig(
         model_id=args.model_id,
         prompt_variant=PromptVariant(args.prompt_variant),

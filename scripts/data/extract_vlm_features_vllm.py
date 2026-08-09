@@ -53,8 +53,9 @@ from extract_vlm_features import (  # noqa: E402
     _DTYPES,
     VBVR_PROMPT,
     VBVR_VIDEO,
+    _Models,
     compute_token_regions,
-    load_first_frame,
+    load_input_frames,
     load_models,
     pool_features,
     select_rows,
@@ -63,6 +64,9 @@ from extract_vlm_features import (  # noqa: E402
 
 from think_gen.conditioning import (  # noqa: E402
     CACHE_SCHEMA_VERSION,
+    QWEN3VL_IMAGE_TOKEN_ID,
+    QWEN3VL_THINK_CLOSE_ID,
+    QWEN3VL_VIDEO_TOKEN_ID,
     PromptVariant,
     TapConfig,
     TapPolicy,
@@ -99,6 +103,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--shard-index", type=int, default=0)
     p.add_argument("--num-shards", type=int, default=1)
     p.add_argument("--overwrite", action="store_true")
+    # PHASE SPLIT (required for models too big to co-host vLLM + the HF re-encode).
+    # `both` (default) keeps the single-pass 8B behaviour byte-identical. For the 32B
+    # (66 GB of weights) the two cannot share an 80 GB card, so run `generate` (vLLM
+    # owns the whole GPU -> a large KV cache -> big batches) then `encode` (HF owns it).
+    # Only the GENERATED token ids cross the boundary; the prompt ids and vision tensors
+    # are recomputed in `encode` from the same frame, which is deterministic.
+    p.add_argument("--phase", default="both", choices=("both", "generate", "encode"))
+    p.add_argument(
+        "--gen-jsonl",
+        default=None,
+        help="Phase boundary file. `generate` writes it, `encode` reads it. "
+        "Required unless --phase both.",
+    )
     # model / prompt / tap (MUST match the HF extractor for cache parity)
     p.add_argument("--model-id", default="Qwen/Qwen3-VL-8B-Thinking")
     p.add_argument("--prompt-variant", default="planning", choices=[v.value for v in PromptVariant])
@@ -116,6 +133,23 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--prefill-tokens", type=int, default=16)
     p.add_argument("--postgen-tokens", type=int, default=768)
     p.add_argument("--dtype", default="bfloat16", choices=list(_DTYPES))
+    # multi-frame OBSERVED_MOTION ceiling (uses the FUTURE video -> NOT deployable).
+    # Default 1 keeps EVERY existing single-frame cache byte-identical.
+    p.add_argument(
+        "--num-input-frames",
+        type=int,
+        default=1,
+        help="Frames fed to the VLM. 1 (default) = the first frame only (deployable). "
+        ">1 uniformly samples N frames spanning the GT video (ThinkJEPA CEILING; "
+        "sees the future). Use with --prompt-variant observed_motion.",
+    )
+    p.add_argument(
+        "--frame-max-side",
+        type=int,
+        default=384,
+        help="For --num-input-frames>1: downscale each frame so its longest side <= "
+        "this (bounds token count / re-encode memory). Ignored for single-frame.",
+    )
     # generation (matched to the HF extractor defaults)
     p.add_argument("--max-new-tokens", type=int, default=1024)
     p.add_argument("--temperature", type=float, default=0.6)
@@ -136,6 +170,21 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.7,
         help="vLLM gpu_memory_utilization; leaves room for the HF model.",
+    )
+    p.add_argument(
+        "--vllm-kv-cache-dtype",
+        default="auto",
+        choices=("auto", "fp8", "fp8_e5m2", "fp8_e4m3"),
+        help="KV cache dtype. fp8 doubles concurrency at TP=1; it cannot affect the "
+        "cached hidden states, which come from the separate bf16 HF encode pass.",
+    )
+    p.add_argument(
+        "--tensor-parallel",
+        type=int,
+        default=1,
+        help="vLLM tensor_parallel_size. >1 is what makes a 32B usable: the weights "
+        "split across cards, so the freed memory becomes KV cache (TP=2 on 2x80GB "
+        "gives ~80GB of KV vs ~8GB at TP=1 -> ~10x the concurrent sequences).",
     )
     p.add_argument(
         "--vllm-max-model-len",
@@ -186,14 +235,25 @@ def build_llm_and_sampling(args: argparse.Namespace):
 
     base_llm = dict(
         model=args.model_id,
+        # Dense models past ~20B do not fit one 80 GB card in bf16 (33B = 66 GB of weights
+        # before any KV cache), so the LLM must be shardable. Defaults to 1, so every existing
+        # caller is unaffected.
+        tensor_parallel_size=getattr(args, "tensor_parallel", 1),
         gpu_memory_utilization=args.vllm_gpu_mem,
         max_model_len=args.vllm_max_model_len,
         max_num_seqs=args.vllm_max_num_seqs,
-        limit_mm_per_prompt={"image": 1},
+        limit_mm_per_prompt={"image": max(1, args.num_input_frames)},
         dtype=args.dtype,
         enforce_eager=False,
         trust_remote_code=True,
     )
+    # fp8 KV halves cache memory -> ~2x the concurrent sequences when the weights leave
+    # little room (a 33B at TP=1). Safe for THIS pipeline specifically: generation only
+    # produces token ids, and the cached hidden states come from a separate bf16 HF
+    # forward in `--phase encode`, so KV precision never reaches the saved features.
+    kv_dtype = getattr(args, "vllm_kv_cache_dtype", "auto")
+    if kv_dtype and kv_dtype != "auto":
+        base_llm["kv_cache_dtype"] = kv_dtype
     base_sampling = dict(
         temperature=args.temperature,
         top_p=args.top_p,
@@ -265,14 +325,54 @@ def build_llm_and_sampling(args: argparse.Namespace):
     return llm, sampling, True
 
 
-def build_prompt_inputs(m: Any, image: Any, prompt_text: str, variant: PromptVariant):
+def load_processor_only(args: argparse.Namespace, cfg: TapConfig) -> _Models:
+    """Load the processor + config WITHOUT model weights (for ``--phase generate``).
+
+    The generate phase only needs the chat template, the tokenizer and the resolved tap
+    layers; pulling 66 GB of 32B weights onto the card would leave vLLM no room. Depth
+    and the special token ids come from the config/tokenizer, so the resulting ids are
+    identical to what ``load_models`` would produce.
+
+    Args:
+        args: Parsed CLI args (uses ``model_id`` and ``dtype``).
+        cfg: Tap config; ``resolve`` is called on it with the model depth.
+
+    Returns:
+        A ``_Models`` whose ``model`` is ``None``. Anything touching ``.model`` must not
+        run in this phase.
+    """
+    import torch
+    from transformers import AutoConfig, AutoProcessor
+
+    dtype = getattr(torch, _DTYPES[args.dtype])
+    logger.info("Loading processor + config ONLY for %s (no weights)", args.model_id)
+    conf = AutoConfig.from_pretrained(args.model_id)
+    processor = AutoProcessor.from_pretrained(args.model_id)
+
+    num_layers = int(conf.text_config.num_hidden_layers)
+    cfg.resolve(num_layers)
+    logger.info("Model depth=%d -> tap=%s (%s)", num_layers, cfg.tap_layers, cfg.policy.value)
+
+    tok = processor.tokenizer
+    image_id = int(getattr(conf, "image_token_id", QWEN3VL_IMAGE_TOKEN_ID))
+    video_id = int(getattr(conf, "video_token_id", QWEN3VL_VIDEO_TOKEN_ID))
+    close = tok.convert_tokens_to_ids("</think>")
+    think_close_id = int(close) if isinstance(close, int) and close >= 0 else QWEN3VL_THINK_CLOSE_ID
+    special_ids = torch.tensor(sorted(set(tok.all_special_ids)), dtype=torch.long)
+    return _Models(
+        None, processor, cfg.tap_layers, image_id, video_id, think_close_id, special_ids, dtype
+    )
+
+
+def build_prompt_inputs(m: Any, images: Any, prompt_text: str, variant: PromptVariant):
     """HF processor → (prompt_str for vLLM, HF prompt_token_ids, prompt_len, vis).
 
-    The text prompt drives vLLM generation (vLLM re-processes the image itself).
-    The tokenized HF ids + vision tensors drive the re-encode, so the cached hidden
-    states use HF's exact image view — identical to ``extract_one``.
+    ``images`` is a LIST of frames (length 1 for the single-frame variants). The text
+    prompt drives vLLM generation (vLLM re-processes the image(s) itself). The
+    tokenized HF ids + vision tensors drive the re-encode, so the cached hidden states
+    use HF's exact image view — identical to ``extract_one``.
     """
-    messages = build_messages(prompt_text, image, variant)
+    messages = build_messages(prompt_text, images, variant)
     prompt_str = m.processor.apply_chat_template(
         messages,
         tokenize=False,
@@ -372,6 +472,269 @@ def reencode_to_record(
     return record
 
 
+def _split_think_answer(m: Any, gen_ids: list[int]) -> tuple[str, str, bool]:
+    """Decode a generation into (think_text, answer_text, answer_closed).
+
+    Args:
+        m: Loaded models/processor bundle.
+        gen_ids: Generated token ids (no prompt).
+
+    Returns:
+        ``(think_text, answer_text, answer_closed)``. ``answer_closed`` is False when the
+        generation never emitted ``</think>`` (truncated mid-reasoning, no committed plan).
+    """
+    tok = m.processor.tokenizer
+    try:
+        cut = len(gen_ids) - gen_ids[::-1].index(m.think_close_id)
+        closed = True
+    except ValueError:
+        cut, closed = len(gen_ids), False
+    return (
+        tok.decode(gen_ids[:cut], skip_special_tokens=True),
+        tok.decode(gen_ids[cut:], skip_special_tokens=True),
+        closed,
+    )
+
+
+def phase_generate_only(args: Any, m: Any, rows: list, llm: Any, sampling: Any) -> None:
+    """vLLM-only pass: generate each clip's plan and append its token ids to a JSONL.
+
+    Only the generated ids (plus the decoded text, which is itself a deliverable) cross
+    the phase boundary — the prompt ids and vision tensors are deterministic and get
+    recomputed in ``phase_encode_only``, so nothing large is serialised.
+
+    Args:
+        args: Parsed CLI args.
+        m: Processor-only bundle from ``load_processor_only``.
+        rows: Selected dataset rows for this shard.
+        llm: The vLLM engine.
+        sampling: Sampling params (thinking budget already applied).
+    """
+    import json as _json
+    from pathlib import Path
+
+    out_jsonl = Path(args.gen_jsonl)
+    out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+
+    # Resume against EVERY jsonl in the directory, not just this shard's. The shard
+    # count is an operational choice (a 4-way TP=2 layout may be swapped for an 8-way
+    # TP=1 one mid-run), and the partitions then differ — scanning only our own file
+    # would silently regenerate clips another layout already produced.
+    done_videos: set[str] = set()
+    if not args.overwrite:
+        for path in sorted(out_jsonl.parent.glob("*.jsonl")):
+            with path.open() as fh:
+                for line in fh:
+                    try:
+                        done_videos.add(_json.loads(line)["video"])
+                    except Exception:  # noqa: BLE001 - a torn last line must not block resume
+                        continue
+    todo = [r for r in rows if str(r[VBVR_VIDEO]) not in done_videos]
+    logger.info(
+        "GENERATE shard %d/%d: %d clips, %d already done, %d to go (batch=%d)",
+        args.shard_index,
+        args.num_shards,
+        len(rows),
+        len(done_videos),
+        len(todo),
+        args.batch_size,
+    )
+
+    done = failed = n_closed = n_trunc = 0
+    t0 = time.time()
+    fh = out_jsonl.open("a")
+    try:
+        for start in range(0, len(todo), args.batch_size):
+            batch = todo[start : start + args.batch_size]
+            prepared = []
+            for row in batch:
+                try:
+                    frames = load_input_frames(
+                        row, args.base_path, args.num_input_frames, args.frame_max_side
+                    )
+                    pstr, pid, plen, _vis = build_prompt_inputs(
+                        m, frames, str(row[VBVR_PROMPT]), PromptVariant(args.prompt_variant)
+                    )
+                    mm_image = frames[0] if len(frames) == 1 else frames
+                    prepared.append(
+                        (row, plen, {"prompt": pstr, "multi_modal_data": {"image": mm_image}})
+                    )
+                except Exception as exc:  # noqa: BLE001 - one bad clip must not kill the shard
+                    failed += 1
+                    logger.warning("prep FAILED %s (%s)", row.get(VBVR_VIDEO), exc)
+            if not prepared:
+                continue
+
+            # One shared SamplingParams, exactly as the `both` path does. (A per-clip
+            # seed derived from Python's hash() would NOT be reproducible: PYTHONHASHSEED
+            # is randomised per process, so a resumed shard would sample differently.)
+            outputs = llm.generate([p[2] for p in prepared], sampling, use_tqdm=False)
+
+            for (row, plen, _req), out in zip(prepared, outputs):
+                try:
+                    comp = out.outputs[0]
+                    gen_ids = list(comp.token_ids)
+                    finish = getattr(comp, "finish_reason", None)
+                    think_text, answer_text, closed = _split_think_answer(m, gen_ids)
+                    fh.write(
+                        _json.dumps(
+                            {
+                                "video": str(row[VBVR_VIDEO]),
+                                "prompt": str(row[VBVR_PROMPT]),
+                                "gen_ids": gen_ids,
+                                "prompt_len": plen,
+                                "finish_reason": finish,
+                                "answer_closed": closed,
+                                "think_chars": len(think_text),
+                                "answer_text": answer_text,
+                            }
+                        )
+                        + "\n"
+                    )
+                    done += 1
+                    n_closed += bool(closed)
+                    n_trunc += finish == "length"
+                except Exception as exc:  # noqa: BLE001
+                    failed += 1
+                    logger.warning("gen FAILED %s (%s)", row.get(VBVR_VIDEO), exc)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+            rate = done / max(1e-9, time.time() - t0)
+            remain = (len(todo) - done) / max(1e-9, rate) / 3600.0
+            logger.info(
+                "[gen %d/%d] done=%d fail=%d closed=%.0f%% trunc=%.0f%% | %.3f clips/s "
+                "| shard ETA %.1f h",
+                min(start + args.batch_size, len(todo)),
+                len(todo),
+                done,
+                failed,
+                100.0 * n_closed / max(1, done),
+                100.0 * n_trunc / max(1, done),
+                rate,
+                remain,
+            )
+    finally:
+        fh.close()
+    logger.info(
+        "=== GENERATE_SHARD_DONE %d/%d written=%d failed=%d closed=%.1f%% -> %s ===",
+        args.shard_index,
+        args.num_shards,
+        done,
+        failed,
+        100.0 * n_closed / max(1, done),
+        out_jsonl,
+    )
+
+
+def phase_encode_only(args: Any, m: Any, cfg: Any, rows: list) -> None:
+    """HF-only pass: replay each generation through a teacher-forced forward → ``.pt``.
+
+    Reads the phase-1 JSONL, recomputes the prompt ids and vision tensors from the same
+    frame (deterministic), appends the stored generated ids, and runs the identical
+    re-encode ``phase both`` would have run — so the caches are format-compatible.
+
+    Frames are loaded from the ORIGINAL dataset row, looked up by video path — not from
+    a dict rebuilt out of the JSONL. ``load_first_frame`` honours an optional
+    ``first_frame`` column and silently falls back to decoding video frame 0 when it is
+    absent, so a reconstructed row could feed phase 2 a *different image* than phase 1
+    saw while the token count still matched, defeating the prompt_len check.
+
+    Args:
+        args: Parsed CLI args.
+        m: Full model bundle from ``load_models``.
+        cfg: Resolved tap config, stamped into each record.
+        rows: The dataset rows, used to recover each clip's full record.
+    """
+    import json as _json
+    from pathlib import Path
+
+    import torch
+
+    src = Path(args.gen_jsonl)
+    if not src.exists():
+        raise SystemExit(f"--gen-jsonl not found: {src} (run --phase generate first)")
+
+    recs = []
+    with src.open() as fh:
+        for line in fh:
+            try:
+                recs.append(_json.loads(line))
+            except Exception:  # noqa: BLE001 - tolerate a torn final line
+                continue
+    todo = [r for r in recs if args.overwrite or not cache_path_for(args.out, r["video"]).exists()]
+    by_video = {str(r[VBVR_VIDEO]): r for r in rows}
+    missing = [r["video"] for r in todo if r["video"] not in by_video]
+    if missing:
+        raise SystemExit(
+            f"{len(missing)} generated clips are absent from the dataset rows "
+            f"(e.g. {missing[0]}) — the metadata-csv does not match phase 1's."
+        )
+    logger.info(
+        "ENCODE shard %d/%d: %d generations, %d need a cache",
+        args.shard_index,
+        args.num_shards,
+        len(recs),
+        len(todo),
+    )
+
+    done = failed = 0
+    t0 = time.time()
+    for i, rec in enumerate(todo):
+        video_rel = rec["video"]
+        try:
+            row = by_video[video_rel]  # the ORIGINAL row (keeps any first_frame column)
+            frames = load_input_frames(
+                row, args.base_path, args.num_input_frames, args.frame_max_side
+            )
+            _pstr, pid, plen, vis = build_prompt_inputs(
+                m, frames, rec["prompt"], PromptVariant(args.prompt_variant)
+            )
+            if plen != rec["prompt_len"]:
+                # Deterministic prompts are the whole premise of the split; a mismatch
+                # means the processor or the frame changed between phases.
+                raise ValueError(f"prompt_len drift: gen={rec['prompt_len']} encode={plen}")
+            gen_ids = rec["gen_ids"]
+            full_ids = torch.tensor(pid + gen_ids, dtype=torch.long, device=m.model.device)
+            with torch.inference_mode():
+                record = reencode_to_record(
+                    m, full_ids, plen, len(gen_ids), vis, args, rec["prompt"]
+                )
+            record["config"] = cfg.to_dict()
+            record["video"] = video_rel
+            record["finish_reason"] = rec.get("finish_reason")
+            record["thinking_budget"] = args.thinking_budget
+            record["num_input_frames"] = args.num_input_frames
+            out_path = cache_path_for(args.out, video_rel)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out_path.with_suffix(".pt.tmp")
+            torch.save(record, tmp)
+            tmp.rename(out_path)
+            done += 1
+        except Exception as exc:  # noqa: BLE001 - one bad clip must not kill the shard
+            failed += 1
+            logger.warning("encode FAILED %s (%s)", video_rel, exc)
+        if (i + 1) % 50 == 0:
+            rate = done / max(1e-9, time.time() - t0)
+            logger.info(
+                "[enc %d/%d] done=%d fail=%d | %.3f clips/s | shard ETA %.1f h",
+                i + 1,
+                len(todo),
+                done,
+                failed,
+                rate,
+                (len(todo) - done) / max(1e-9, rate) / 3600.0,
+            )
+    logger.info(
+        "=== ENCODE_SHARD_DONE %d/%d cached=%d failed=%d -> %s ===",
+        args.shard_index,
+        args.num_shards,
+        done,
+        failed,
+        args.out,
+    )
+
+
 def main() -> None:
     """Extract + cache VLM features for the selected VBVR shard, via vLLM generation."""
     from pathlib import Path
@@ -395,9 +758,37 @@ def main() -> None:
         pool=args.pool,
         dtype=args.dtype,
     )
-    rows = select_rows(args)
+    if args.phase == "encode":
+        # The encode phase is partitioned by its SLICE FILE, not by row striding: the
+        # slice is built from the union of phase-1 jsonls (whose shard layout may differ
+        # from this job's). Letting select_rows also stride would hand shard i the rows
+        # [i::N] while its slice holds a different Nth, so almost every lookup would miss.
+        # Rows here are only a lookup table, so take them ALL.
+        shard_i, shard_n = args.shard_index, args.num_shards
+        args.shard_index, args.num_shards = 0, 1
+        rows = select_rows(args)
+        args.shard_index, args.num_shards = shard_i, shard_n
+    else:
+        rows = select_rows(args)
     if not rows:
         logger.warning("No clips selected; nothing to do.")
+        return
+
+    if args.phase != "both" and not args.gen_jsonl:
+        raise SystemExit("--gen-jsonl is required unless --phase both")
+
+    # PHASE SPLIT for models that cannot co-host vLLM + the HF re-encode (32B).
+    if args.phase == "generate":
+        m = load_processor_only(args, cfg)  # no weights -> vLLM gets the whole card
+        llm, sampling, _ = build_llm_and_sampling(args)
+        args.out.mkdir(parents=True, exist_ok=True)
+        phase_generate_only(args, m, rows, llm, sampling)
+        return
+    if args.phase == "encode":
+        m = load_models(args, cfg)  # HF only; no vLLM in this process
+        args.out.mkdir(parents=True, exist_ok=True)
+        (args.out / "extract_config.json").write_text(json.dumps(cfg.to_dict(), indent=2))
+        phase_encode_only(args, m, cfg, rows)
         return
 
     # vLLM FIRST (it profiles free GPU memory at startup), then the HF model.
@@ -432,11 +823,15 @@ def main() -> None:
         prepared = []  # (row, prompt_ids, prompt_len, vis, request)
         for row in batch:
             try:
-                image = load_first_frame(row, args.base_path)
-                pstr, pid, plen, vis = build_prompt_inputs(
-                    m, image, str(row[VBVR_PROMPT]), cfg.prompt_variant
+                frames = load_input_frames(
+                    row, args.base_path, args.num_input_frames, args.frame_max_side
                 )
-                req = {"prompt": pstr, "multi_modal_data": {"image": image}}
+                pstr, pid, plen, vis = build_prompt_inputs(
+                    m, frames, str(row[VBVR_PROMPT]), cfg.prompt_variant
+                )
+                # vLLM: single image for N==1 (unchanged), list of frames for N>1.
+                mm_image = frames[0] if len(frames) == 1 else frames
+                req = {"prompt": pstr, "multi_modal_data": {"image": mm_image}}
                 prepared.append((row, pid, plen, vis, req))
             except Exception as exc:  # noqa: BLE001 - one bad clip must not kill the shard
                 failed += 1
@@ -471,6 +866,7 @@ def main() -> None:
                 record["video"] = video_rel
                 record["finish_reason"] = finish_reason  # "stop"=natural EOS, "length"=truncated
                 record["thinking_budget"] = args.thinking_budget
+                record["num_input_frames"] = args.num_input_frames  # >1 => OBSERVED_MOTION ceiling
                 out_path = cache_path_for(args.out, video_rel)
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = out_path.with_suffix(".pt.tmp")

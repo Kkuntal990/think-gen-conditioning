@@ -1,0 +1,43 @@
+# Re-check ONLY integrity-shard 1 of 4, split 4 ways. That shard's pod was running at 1 file/s
+# (node/cephfs contention) with a 3.7h ETA while the others finished at 3-6/s; shards 0/2/3
+# already wrote their results. Index mapping: 1 + 4*i over --num-shards 16 gives {1,5,9,13},
+# whose union is exactly videos[1::4].
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cache-integrity-slice1
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: cache-integrity-slice1}
+spec:
+  completions: 4
+  parallelism: 4
+  completionMode: Indexed
+  backoffLimit: 4
+  template:
+    metadata:
+      labels: {app: think-gen, task: cache-integrity-slice1}
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: check
+        image: python:3.11-slim
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC=/outputs/think-gen-preflight-src
+          export PYTHONPATH="$SRC/src"; export PYTHONUNBUFFERED=1
+          IDX=$(( 1 + 4 * JOB_COMPLETION_INDEX ))
+          echo "sub-shard ${JOB_COMPLETION_INDEX} -> --shard-index ${IDX} --num-shards 16"
+          python "$SRC/scripts/data/check_cache_integrity.py" \
+            --cache-root /outputs/vbvr/vlm_cache/qwen3vl32b-endstate-100k \
+            --shard-index "$IDX" --num-shards 16 \
+            --out "/outputs/analysis/cache_integrity/shard-1sub-${JOB_COMPLETION_INDEX}.txt"
+        resources:
+          limits:   {cpu: "2", memory: "4Gi", ephemeral-storage: "4Gi"}
+          requests: {cpu: "2", memory: "4Gi", ephemeral-storage: "2Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}

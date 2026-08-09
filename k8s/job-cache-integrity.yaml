@@ -1,0 +1,40 @@
+# Find truncated .pt caches left by the mid-write node failure. Header-only zip check
+# (a few KB/file, not 164MB), paths from the manifest (not a 100k-file cephfs tree walk).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: cache-integrity
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: cache-integrity}
+spec:
+  completions: 4
+  parallelism: 4
+  completionMode: Indexed
+  backoffLimit: 4
+  template:
+    metadata:
+      labels: {app: think-gen, task: cache-integrity}
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: check
+        image: python:3.11-slim
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC=/outputs/think-gen-preflight-src
+          export PYTHONPATH="$SRC/src"; export PYTHONUNBUFFERED=1
+          I=${JOB_COMPLETION_INDEX}
+          python "$SRC/scripts/data/check_cache_integrity.py" \
+            --cache-root /outputs/vbvr/vlm_cache/qwen3vl32b-endstate-100k \
+            --shard-index "$I" --num-shards 4 \
+            --out "/outputs/analysis/cache_integrity/shard-${I}.txt"
+        resources:
+          limits:   {cpu: "2", memory: "4Gi", ephemeral-storage: "4Gi"}
+          requests: {cpu: "2", memory: "4Gi", ephemeral-storage: "2Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}

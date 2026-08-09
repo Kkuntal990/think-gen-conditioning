@@ -1,0 +1,152 @@
+# PHASE 2 of the 32B 100k extraction: HF-only re-encode -> the .pt hidden-state caches.
+#
+# Reads the phase-1 JSONLs (generated token ids), recomputes each clip's prompt ids and
+# vision tensors from the same frame (deterministic — phase 2 asserts prompt_len matches
+# what phase 1 recorded), and runs the identical teacher-forced forward the single-pass
+# 8B path runs. Output format is unchanged, so the connector loads these caches as-is.
+#
+# No vLLM in this process, so the HF 32B (~66 GB) gets the whole card: 8 shards x 1 A100.
+# This is one forward per clip (not autoregressive generation), so it is far cheaper than
+# phase 1 — the cost here is writing ~64 MB of bf16 hidden states per clip to cephfs.
+#
+# Resume-safe: a clip whose .pt already exists is skipped, so a preempted pod resumes.
+#
+# Partitioning: each shard builds its own slice in-pod from the union of ALL phase-1
+# jsonls (deduped by video, sorted, then every Nth), so encode parallelism is independent
+# of the generate layout — which matters here because phase 1 ran as 4x TP=2 briefly and
+# then 8x TP=1. NOTE the script is therefore invoked with the row striding DISABLED for
+# this phase (see main(): encode takes all rows as a lookup table); striding both the
+# rows and the slice would hand each pod two different eighths and match almost nothing.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: vlm-extract-32b-encode
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: vlm-extract-32b
+    phase: encode
+spec:
+  completions: 8
+  parallelism: 8
+  completionMode: Indexed
+  backoffLimit: 48
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: vlm-extract-32b
+        phase: encode
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values: ["alveo.sdsu.edu"]
+              - key: nvidia.com/gpu.product
+                operator: In
+                values: ["NVIDIA-A100-SXM4-80GB"]
+      containers:
+      - name: encode
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          SRC=/outputs/think-gen-vlmcond-src-32b-enc
+          NUM_SHARDS=8
+          POD=${JOB_COMPLETION_INDEX}
+          OUT=/outputs/vbvr/vlm_cache/qwen3vl32b-endstate-100k
+          SLICE="/tmp/encode-shard-${POD}.jsonl"
+          echo "=== 32B ENCODE pod ${POD}/${NUM_SHARDS} on $(hostname) ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+          pip install -U pip 2>&1 | tail -1
+          # PIN transformers <5 and numpy <2. Phase 1 gets away without these because vLLM
+          # drags in its own newer torch; this phase runs on the base image's torch 2.4.0,
+          # where transformers 5.x fails at import (`cannot import name 'DTensor' from
+          # torch.distributed.tensor`) and numpy 2.x breaks modules compiled against 1.x.
+          pip install "transformers>=4.57.1,<5" "qwen-vl-utils>=0.0.14" accelerate \
+            "imageio[ffmpeg]" pandas pyarrow pillow "numpy<2" 2>&1 | tail -3
+          python -c "import transformers, numpy, torch; print('transformers', transformers.__version__, '| numpy', numpy.__version__, '| torch', torch.__version__)"
+          # Build this shard's slice directly from ALL phase-1 jsonls: dedupe by video
+          # (layouts may overlap if the generate job was re-sharded), sort for a
+          # deterministic order every pod agrees on, then take every Nth. No separate
+          # merge step, so nothing can run before its input exists.
+          python - "$OUT" "$NUM_SHARDS" "$POD" "$SLICE" <<'PYEOF'
+          import glob, json, sys
+          out, n, i, dest = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+          seen = {}
+          for path in sorted(glob.glob(f"{out}/_gen/*.jsonl")):
+              with open(path) as fh:
+                  for line in fh:
+                      try:
+                          r = json.loads(line)
+                      except Exception:
+                          continue
+                      seen.setdefault(r["video"], line.rstrip("\n"))
+          keys = sorted(seen)
+          if not keys:
+              raise SystemExit(f"FATAL: no phase-1 records under {out}/_gen/")
+          with open(dest, "w") as fh:
+              for k in keys[i::n]:
+                  fh.write(seen[k] + "\n")
+          print(f"slice {i}/{n}: {len(keys[i::n])} of {len(keys)} unique generations")
+          PYEOF
+          echo "shard ${POD}: $(wc -l < ${SLICE}) generations to encode"
+          echo "stagger: sleeping $((POD * 30))s before model-load"
+          sleep $((POD * 30))
+          PYTHONPATH=$SRC/src python $SRC/scripts/data/extract_vlm_features_vllm.py \
+            --phase encode --gen-jsonl "${SLICE}" \
+            --metadata-csv /outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv \
+            --base-path /outputs/vbvr --out "${OUT}" \
+            --model-id "Qwen/Qwen3-VL-32B-Thinking" \
+            --prompt-variant endstate --tap-policy multi_with_final --tap-count 8 \
+            --pool none --two-stage --prefill-tokens 16 --postgen-tokens 768 \
+            --max-new-tokens 6144 --dtype bfloat16 --thinking-budget 2048 \
+            --device cuda \
+            --num-shards ${NUM_SHARDS} --shard-index ${POD} \
+            2>&1 | tee "${OUT}/encode.shard${POD}.log"
+          echo "=== 32B ENCODE pod ${POD} DONE ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: TOKENIZERS_PARALLELISM
+          value: "false"
+        resources:
+          limits:
+            nvidia.com/a100: "1"
+            memory: "112Gi"
+            cpu: "8"
+            ephemeral-storage: "40Gi"
+          requests:
+            nvidia.com/a100: "1"
+            memory: "96Gi"
+            cpu: "7"
+            ephemeral-storage: "30Gi"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 16Gi
