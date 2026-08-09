@@ -173,6 +173,16 @@ def main() -> None:
         "no-grad model forward per sample).",
     )
     parser.add_argument(
+        "--vlm_calib_regions",
+        choices=("attended", "reasoning"),
+        default="attended",
+        help="Token population the centering mean is fitted over. `attended` (default, the "
+        "historical behaviour) uses every cached column — ~62%% IMAGE tokens at native "
+        "resolution. `reasoning` fits on reasoning columns only, so the subtracted constant "
+        "is calibrated on the tokens that carry the plan. Independent of --reasoning_only, "
+        "which also MASKS the resampler; this only changes the fit.",
+    )
+    parser.add_argument(
         "--vlm_calib_samples",
         type=int,
         default=1000,
@@ -447,13 +457,22 @@ def main() -> None:
             # Strided shard so each rank gets an even spread across the (ordered) set.
             shard = rels[accelerator.process_index :: accelerator.num_processes]
 
+            # Which token population the centering mean is fitted over. `attended` (the
+            # historical behaviour) averages every cached column, which at native 1024^2 is
+            # ~62% IMAGE tokens — so the subtracted "massive activation" constant is largely
+            # image statistics even though it is then applied to reasoning columns too. On a
+            # 32B cache (T~2100) that imbalance is larger than it was at 8B, and feature_mean
+            # is load-bearing (docs/vlm-conditioning-rca.md), so `reasoning` makes it fittable
+            # on the reasoning columns alone without turning on --reasoning_only masking.
+            calib_reasoning = args.vlm_calib_regions == "reasoning" or args.reasoning_only
+
             def _stream_shard():
                 for r in shard:
                     rec = torch.load(
                         os.path.join(vlm_base, r), map_location="cpu", weights_only=False
                     )
                     h = rec["hidden"]  # [L, T, d_vlm]
-                    if args.reasoning_only:
+                    if calib_reasoning:
                         # Fit centering over the SAME tokens the connector attends: SELECT
                         # (not zero) the reasoning columns so partial_feature_sum's
                         # n_tokens (h.shape[1]) counts only kept tokens → correct mean.

@@ -1,0 +1,108 @@
+# Mid-run quality check on the generated plan text (owner: after ~50k clips).
+#
+# Samples 5000 random clips (seeded) from whatever generate_plan_text has written so far
+# and scores them two ways: DEGENERACY (empty/short/duplicate captions, answer_closed rate
+# — duplicate captions are fatal for conditioning because the signal becomes clip-invariant)
+# and GROUNDEDNESS via SigLIP `dir_delta` = cos(caption, FINAL frame) - cos(caption, FIRST
+# frame), the metric validated by the answer-text solve-rate test, plus pooled retrieval.
+#
+# Deliberately on the A6000 lane (NOT A100) so it never competes with the 8 A100s doing the
+# extraction. 4 shards score disjoint slices; a final `--merge` pass emits the verdict.
+# NO priorityClassName (A6000 is priority-0; `opportunistic` is H100-ONLY). NO tolerations.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: plan-text-check
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: plan-text-check}
+spec:
+  completionMode: Indexed
+  completions: 4
+  parallelism: 4
+  backoffLimit: 8
+  template:
+    metadata:
+      labels: {app: think-gen, task: plan-text-check}
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: check
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC="${SRC_DIR:-/outputs/decode-probe-v2-src}"
+          export PYTHONPATH="$SRC/src:$SRC/scripts/data:$SRC/experiments/decodability_probe"
+          export PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
+          export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+          SHARD="${JOB_COMPLETION_INDEX:-0}"
+          echo "=== plan-text-check shard $SHARD/${NUM_SHARDS} on $(hostname) ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq ffmpeg libgl1 2>&1 | tail -1
+          pip install -U pip 2>&1 | tail -1
+          # transformers MUST be PINNED here. This job does NOT install vLLM, so torch stays
+          # at the image's 2.4.0 — and transformers >=4.57 imports DTensor from
+          # torch.distributed.tensor, which does not exist in 2.4.0 =>
+          # "ImportError: cannot import name 'DTensor'" and every shard dies at import.
+          # (The extraction/probe jobs got away with >=4.57 only because installing vLLM
+          # upgrades torch as a side effect.) 4.46.3 supports DINOv2 + SigLIP and works on
+          # torch 2.4. sentencepiece+protobuf are required: SigLIP has no fast tokenizer.
+          pip install "transformers==4.46.3" sentencepiece protobuf pillow "imageio[ffmpeg]" \
+            2>&1 | tail -3
+          python -c "import sentencepiece; from transformers import AutoProcessor; \
+            AutoProcessor.from_pretrained('google/siglip-base-patch16-224'); \
+            print('preflight ok: siglip processor')"
+          python "$SRC/scripts/data/check_plan_text.py" \
+            --text-dir "${TEXT_DIR}" --base-path "${BASE_PATH}" --out-dir "${OUT_DIR}" \
+            --sample "${SAMPLE}" --shard-index "$SHARD" --num-shards "${NUM_SHARDS}" \
+            --batch-size "${BATCH_SIZE}"
+          # shard 0 waits for the others, then merges into the single verdict
+          if [ "$SHARD" = "0" ]; then
+            for i in $(seq 1 120); do
+              n=$(ls "${OUT_DIR}"/check-shard-*.json 2>/dev/null | wc -l)
+              [ "$n" -ge "${NUM_SHARDS}" ] && break
+              echo "merge-wait: $n/${NUM_SHARDS} shard files after ${i}0s"; sleep 10
+            done
+            python "$SRC/scripts/data/check_plan_text.py" --merge \
+              --text-dir "${TEXT_DIR}" --base-path "${BASE_PATH}" --out-dir "${OUT_DIR}"
+          fi
+          echo "=== PLAN_TEXT_CHECK_JOB_DONE shard $SHARD ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef: {name: hf-token, key: token, optional: true}
+        - {name: HF_HOME, value: "/outputs/cache/hf"}
+        - {name: SRC_DIR, value: "/outputs/decode-probe-v2-src"}
+        - {name: TEXT_DIR, value: "/outputs/vbvr/plan_text/endstate"}
+        - {name: BASE_PATH, value: "/outputs/vbvr"}
+        - {name: OUT_DIR, value: "/outputs/analysis/plan_text_check"}
+        - {name: SAMPLE, value: "5000"}
+        - {name: NUM_SHARDS, value: "4"}
+        - {name: BATCH_SIZE, value: "64"}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        resources:
+          # Right-sized on purpose: this job only decodes 2 frames/clip and runs SigLIP
+          # (small). Nautilus has an account-level LOW-UTILIZATION admission gate
+          # ("Your pods resources utilization is too low") that refuses new pods when
+          # requested >> used, so over-requesting here gets the job DENIED outright.
+          # Requests are lean; limits leave headroom for ffmpeg bursts.
+          # Nautilus also enforces limit/request ratio <= 1.2 on cpu+memory (it warned at
+          # 8Gi req / 16Gi limit), so keep them close.
+          limits: {nvidia.com/rtxa6000: "1", cpu: "3", memory: "9Gi", ephemeral-storage: "10Gi"}
+          requests: {nvidia.com/rtxa6000: "1", cpu: "3", memory: "8Gi", ephemeral-storage: "8Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dev-shm, mountPath: /dev/shm}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: nvidia.com/gpu.product, operator: In,
+                 values: [NVIDIA-RTX-A6000, NVIDIA-A40, NVIDIA-L40, NVIDIA-L40S]}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
+      - name: dev-shm
+        emptyDir: {medium: Memory, sizeLimit: 8Gi}

@@ -163,7 +163,7 @@ spec:
         - name: VLM_METADATA_PATH
           value: "@@VLM_METADATA_PATH@@"
         - name: VLM_CACHE_ROOT
-          value: "/outputs/vbvr/vlm_cache/qwen3vl8b-planning-100k"
+          value: "@@VLM_CACHE_ROOT@@"
         - name: VLM_CACHE_BASE
           value: "/outputs/vbvr"
         - name: META_LIMIT

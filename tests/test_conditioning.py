@@ -14,8 +14,10 @@ from think_gen.conditioning import (
     TapConfig,
     TapPolicy,
     TokenRegion,
+    answer_after_think,
     build_messages,
     cache_path_for,
+    final_state_caption,
     reasoning_token_mask,
     resolve_tap_layers,
 )
@@ -162,3 +164,106 @@ def test_reasoning_token_mask_empty_regions_keeps_nothing() -> None:
     m = reasoning_token_mask(region, regions=())
     assert m.dtype == torch.bool
     assert not bool(m.any())
+
+
+# --------------------------------------------------------------------------- #
+# answer parsing (used by generate_plan_text.py + validated by the solve-rate test)
+# --------------------------------------------------------------------------- #
+def test_answer_after_think_takes_last_close():
+    raw = "<think>a</think>mid<think>b</think>  FINAL FRAME: done.  "
+    assert answer_after_think(raw) == "FINAL FRAME: done."
+
+
+def test_answer_after_think_unclosed_returns_whole_text():
+    raw = "<think>still reasoning, hit the cap"
+    assert answer_after_think(raw) == raw.strip()
+
+
+def test_final_state_caption_prefers_summary_slot():
+    ans = (
+        "FINAL FRAME: the cube rests on the shelf. "
+        "KEY STEPS: it slides right. "
+        "SUMMARY: the cube sits on the shelf."
+    )
+    assert final_state_caption(ans) == "the cube sits on the shelf."
+
+
+def test_final_state_caption_falls_back_to_final_frame_section():
+    ans = "FINAL FRAME: the ball is at the bottom. KEY STEPS: it rolls down."
+    assert final_state_caption(ans) == "the ball is at the bottom."
+
+
+def test_final_state_caption_vlwm_final_world_state():
+    ans = "GOAL: move it. ROLLOUT: it moves. FINAL WORLD-STATE: the box is left of the cone."
+    out = final_state_caption(ans, PromptVariant.VLWM)
+    assert out == "the box is left of the cone."
+
+
+def test_final_state_caption_description_passthrough():
+    ans = "A red cube on a table."
+    assert final_state_caption(ans, PromptVariant.DESCRIPTION) == ans
+
+
+def test_final_state_caption_no_markers_returns_whole_answer():
+    ans = "the object ends up near the top-right corner"
+    assert final_state_caption(ans) == ans
+
+
+# --------------------------------------------------------------------------- #
+# ENDSTATE_ORACLE — the oracle-plan ceiling generator.
+# --------------------------------------------------------------------------- #
+# The oracle arm is only interpretable if the oracle text differs from the deployed
+# ENDSTATE text in CONTENT CORRECTNESS ONLY. These tests lock that invariant: if
+# someone edits one prompt's output schema and not the other, the ceiling silently
+# stops being comparable to the 0.5704 baseline and the experiment measures nothing.
+
+
+def _output_schema(user_template: str) -> str:
+    """The output-format half of a user prompt (everything from the first section on)."""
+    marker = "First, the FINAL FRAME:"
+    assert marker in user_template
+    return user_template[user_template.index(marker) :]
+
+
+def test_endstate_oracle_output_schema_is_byte_identical_to_endstate():
+    from think_gen.conditioning import ENDSTATE_ORACLE_USER, ENDSTATE_USER
+
+    assert _output_schema(ENDSTATE_ORACLE_USER) == _output_schema(ENDSTATE_USER)
+
+
+def test_endstate_oracle_differs_from_endstate_only_in_the_preamble():
+    from think_gen.conditioning import ENDSTATE_ORACLE_USER, ENDSTATE_USER
+
+    assert ENDSTATE_ORACLE_USER != ENDSTATE_USER
+    # ENDSTATE asks the model to predict; the oracle tells it the answer is image 2.
+    assert "Think through the full solution." in ENDSTATE_USER
+    assert "Think through the full solution." not in ENDSTATE_ORACLE_USER
+    assert "ACTUAL FINAL frame" in ENDSTATE_ORACLE_USER
+
+
+def test_endstate_oracle_system_shows_rather_than_hides_the_final_frame():
+    from think_gen.conditioning import ENDSTATE_ORACLE_SYSTEM, ENDSTATE_SYSTEM
+
+    assert "every later frame is hidden" in ENDSTATE_SYSTEM
+    assert "every later frame is hidden" not in ENDSTATE_ORACLE_SYSTEM
+    assert "ACTUAL FINAL frame" in ENDSTATE_ORACLE_SYSTEM
+
+
+def test_endstate_oracle_emits_one_image_content_per_frame_in_order():
+    msgs = build_messages(PROMPT, ["first.png", "final.png"], PromptVariant.ENDSTATE_ORACLE)
+    content = msgs[-1]["content"]
+    images = [c["image"] for c in content if c["type"] == "image"]
+    assert images == ["first.png", "final.png"]
+
+
+def test_endstate_oracle_answer_parses_through_the_summary_slot():
+    # The composition pipeline keys off these literal labels; DIFF_CEILING would not
+    # emit them, which is precisely why it is unusable as the oracle generator.
+    ans = (
+        "FINAL FRAME: the token rests in the top-left cell. "
+        "KEY STEPS: it slides up, then left. "
+        "SUMMARY: the token sits in the top-left cell."
+    )
+    assert final_state_caption(ans, PromptVariant.ENDSTATE_ORACLE) == (
+        "the token sits in the top-left cell."
+    )

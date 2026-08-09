@@ -53,7 +53,8 @@ ZERO_STAGE="2" METRICS_EVERY="100"
 STAGE=1
 DRY=""
 STAGER="think-gen-mon"   # cheap no-GPU helper pod (k8s/pod-monitor.yaml; mounts /outputs)
-SRC_DEST_ARG=""          # override PVC source-stage dir to isolate a concurrent run
+SRC_DEST_ARG=""
+CACHE_ROOT="/outputs/vbvr/vlm_cache/qwen3vl32b-endstate-100k"   # VLM feature caches (--cache-root)
 RESUME_MODE="bitexact"   # bitexact | lora | off
 LORA_RANK="32"
 LORA_TARGET_MODULES="q,k,v,o,ffn.0,ffn.2"
@@ -82,6 +83,7 @@ while [ $# -gt 0 ]; do
     --cond-dropout-table) COND_DROPOUT_TABLE="$2"; shift 2 ;;
     --name-suffix) NAME_SUFFIX="$2"; shift 2 ;;
     --fixed-scale) FIXED_SCALE="$2"; shift 2 ;;
+    --cache-root) CACHE_ROOT="$2"; shift 2 ;;
     --src-dest) SRC_DEST_ARG="$2"; shift 2 ;;
     --no-stage) STAGE=0; shift ;;
     --dry-run) DRY="--dry-run=client"; shift ;;
@@ -160,7 +162,11 @@ case "$MODE" in
     # share ONE canonical CSV across arms & runs (keyed by limit so a capped run can't
     # reuse the full one). The template reuses it if present, skipping the ~45-min cephfs
     # stat-scan; only the first cold run builds it.
-    if [ "$LIMIT" = "0" ]; then MDNAME="metadata_vlm_full"; else MDNAME="metadata_vlm_limit${LIMIT}"; fi
+    # The CSV maps video -> vlm_feature PATH, so it is only valid for the cache root it was
+    # built from. Keying it by limit alone let a 32B run silently reuse an 8B-era CSV whose
+    # paths point into a deleted directory, so fold the cache root's basename into the name.
+    CR_TAG="$(basename "$CACHE_ROOT")"
+    if [ "$LIMIT" = "0" ]; then MDNAME="metadata_vlm_full__${CR_TAG}"; else MDNAME="metadata_vlm_limit${LIMIT}__${CR_TAG}"; fi
     VLM_METADATA_PATH="/outputs/vbvr/Wan2.2-TI2V-5B/${MDNAME}.csv"
     OUTPUT_PATH="/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-${TAG}"
     ;;
@@ -199,6 +205,7 @@ sed -e "s|@@JOB_NAME@@|$JOB_NAME|g" \
     -e "s|@@ZERO_STAGE@@|$ZERO_STAGE|g" \
     -e "s|@@METRICS_EVERY@@|$METRICS_EVERY|g" \
     -e "s|@@VLM_METADATA_PATH@@|$VLM_METADATA_PATH|g" \
+    -e "s|@@VLM_CACHE_ROOT@@|$CACHE_ROOT|g" \
     -e "s|@@OUTPUT_PATH@@|$OUTPUT_PATH|g" \
     -e "s|@@TRAINABLE_ARGS@@|$TRAINABLE_ARGS|g" \
     -e "s|@@LEARNING_RATE@@|$LR|g" \

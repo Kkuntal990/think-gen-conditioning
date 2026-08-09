@@ -67,6 +67,11 @@ spec:
           python /tmp/clean_resume_patch.py /workspace/DiffSynth-Studio
           pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -3
           pip install modelscope wandb pandas pyarrow deepspeed librosa 2>&1 | tail -3
+          # PIN transformers <5: PyPI drifted to 5.x, which imports DTensor from
+          # torch.distributed.tensor — absent on this image's torch 2.4.0, so the trainer
+          # dies at import. (This manifest predates the drift; the 0.5704 baseline ran
+          # before it, which is why the bug was latent.)
+          pip install "transformers>=4.49,<5" 2>&1 | tail -2
 
           # think-gen is staged on the PVC (private repo → no in-pod git auth).
           # Not needed for pure DiffSynth training; installed if present.

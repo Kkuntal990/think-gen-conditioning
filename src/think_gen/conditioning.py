@@ -17,6 +17,7 @@ ThinkJEPA / conditioning-literature priors behind these defaults.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -74,6 +75,258 @@ DESCRIPTION_USER = "Task: {prompt}\nDescribe the scene and what the task require
 # matters versus the bare instruction.
 MINIMAL_USER = "{prompt}"
 
+# Ablation D (ENDSTATE): force an EXPLICIT, COMMITTED end-state prediction.
+#
+# Provenance / grounding (decodability-probe Lever B — the "revised system prompt
+# only" lever). The confound-free v2 probe found the free-form PLANNING reasoning
+# cache carries NO structure decodable beyond first-frame+prompt. Hypothesis: a
+# model FORCED to commit to a concrete end-state (not open-ended "thinking") emits
+# more decodable forward structure in its ANSWER span. Sources:
+#   * Envision (2512.22626): conditioning a video DiT on an EXPLICIT predicted
+#     end-state beats forward-only intent -> put the final-frame description FIRST.
+#   * VLWM (2509.02722): goal -> ordered (action, world-state-change) -> final-state
+#     CAPTION schema; we mirror it as final-frame -> ordered key steps -> summary.
+#   * PromptEOL (2307.16645): a trailing one-sentence summary acts as a compression
+#     slot the answer-span probe can tap.
+#   * NL, NOT JSON/grammar-constrained: schema constraints degrade reasoning
+#     (2408.02442), so we demand plain prose and put descriptive content BEFORE any
+#     answer field.
+# Like PLANNING, the model NEVER sees the final frame — the "final frame" it
+# describes is a PREDICTION from the first frame + task (no leakage). The extra
+# structure lives in the committed answer tail (post-gen THINK), which the probe
+# isolates as the ``reasoning_answer`` variant.
+ENDSTATE_SYSTEM = (
+    "You are an expert visual-reasoning planner. You see the FIRST FRAME of a "
+    "video and a task; every later frame is hidden. Reason step by step about how "
+    "the scene must evolve to complete the task, then COMMIT to a single concrete "
+    "prediction of how it ends. Identify the goal, the constraints (walls, rules, "
+    "object identities), and the ordered way objects move and interact. Keep the "
+    "scene layout and object identities consistent throughout. Do NOT hedge, "
+    "list alternatives, or say what 'might' happen — commit to exactly one outcome "
+    "and describe it as a definite fact. Write your answer in plain natural-language "
+    "prose — never JSON, tables, bullet keys, or bracketed fields."
+)
+ENDSTATE_USER = (
+    "Task: {prompt}\n"
+    "Think through the full solution. Then give your answer in exactly this order:\n"
+    "First, the FINAL FRAME: describe, in the present tense as if reading off a "
+    "photograph of the very last frame, how the scene looks once the task is "
+    "complete — every relevant object, where each one ends up, its state, and the "
+    "overall spatial configuration.\n"
+    "Then, the KEY STEPS: the ordered intermediate states the scene passes through "
+    "to reach that final frame, each in one sentence naming what changes.\n"
+    "Finally, a SUMMARY: one vivid present-tense sentence that captures the complete "
+    "final configuration of the last frame."
+)
+
+
+# Ablation E (VLWM): a structured world-model rollout — goal → ordered
+# (action → resulting world-state) → final configuration, as a natural-language
+# CAPTION (never JSON).
+#
+# Provenance / grounding (decodability-probe re-extraction approach #2). ENDSTATE
+# commits to the end-state first; VLWM instead makes the model roll the world
+# forward one action at a time and, crucially, state the resulting WORLD-STATE
+# (positions/configuration of every object) after each action — the schema that
+# VLWM shows is the decodable, plannable representation. Sources:
+#   * VLWM (2509.02722): a Video World Model predicts, in natural language, a GOAL
+#     then an interleaved (action -> resulting world-state) trajectory ending in a
+#     final state; the world-state captions are what carries forward-decodable
+#     structure. We mirror that schema verbatim as prose.
+#   * Envision (2512.22626): an explicit committed end-state helps -> the rollout
+#     terminates in a single committed FINAL WORLD-STATE sentence.
+#   * PromptEOL (2307.16645): that trailing one-sentence final-state is the
+#     compression slot the answer-span `last`/`summary_slot` probe taps.
+#   * NL, NOT JSON/grammar-constrained (2408.02442): schema constraints degrade
+#     reasoning, so we demand plain prose with the structure carried by wording.
+# Like PLANNING/ENDSTATE the model NEVER sees any frame past the first — the rollout
+# and final world-state are PREDICTED from the first frame + task (no leakage). The
+# committed structure lands in the post-</think> answer, which the probe isolates as
+# the ``reasoning_answer`` (answer-span) variant.
+VLWM_SYSTEM = (
+    "You are a visual world-model planner. You see the FIRST FRAME of a video and a "
+    "task; every later frame is hidden. Model the world explicitly: treat the task "
+    "as a GOAL, then roll the world forward one action at a time, and after each "
+    "action state the resulting world-state — the positions, states, and spatial "
+    "configuration of every relevant object at that moment. Keep object identities "
+    "and the scene layout consistent as the world evolves, and commit to a single "
+    "definite trajectory rather than hedging over alternatives. Write your answer in "
+    "plain natural-language prose — never JSON, tables, bullet keys, or bracketed "
+    "fields."
+)
+VLWM_USER = (
+    "Task: {prompt}\n"
+    "Think through the full solution. Then give your answer in exactly this order:\n"
+    "First, the GOAL: one sentence naming the end condition the task requires.\n"
+    "Then, the ROLLOUT: an ordered sequence of steps. Write each step as one "
+    "sentence of the form 'the <object> <does what>, so now <the resulting "
+    "world-state: where everything is and its state>'.\n"
+    "Finally, the FINAL WORLD-STATE: one vivid present-tense sentence describing the "
+    "complete configuration of the scene in the last frame."
+)
+
+# Ablation F (OBSERVED_MOTION): ThinkJEPA-style multi-frame CEILING diagnostic.
+#
+# *** NOT DEPLOYABLE at generation time. *** Only meaningful when the extractor is
+# handed MULTIPLE frames uniformly sampled across the GT video
+# (``--num-input-frames N`` > 1) — i.e. it SEES THE FUTURE. ThinkJEPA's frozen VLM
+# helps precisely because it observes clip-spanning frames (its real prompt is
+# literally "Describe this video."). This variant reproduces that setup to answer the
+# ceiling question: IS there decodable final-frame structure AT ALL when the VLM sees
+# the motion? If it decodes while single-frame ENDSTATE/VLWM do not, the deficit is
+# observed-motion (=> goal-image or a trained predictor); if even it fails, the
+# frozen-VLM-hidden-state route is capped. Labelled a ceiling EVERYWHERE it appears.
+# It expects a LIST of frames; ``build_messages`` emits one image content per frame.
+OBSERVED_MOTION_SYSTEM = (
+    "You are a careful visual analyst. You are shown several frames sampled in "
+    "temporal order from a single video. Describe what actually happens across them."
+)
+OBSERVED_MOTION_USER = (
+    "Task context: {prompt}\n"
+    "The images above are frames sampled in temporal order from ONE video. Describe "
+    "what happens across them: the motion of each object and the interactions, and — "
+    "in a final present-tense sentence — the exact configuration of the LAST frame."
+)
+
+
+# Ablation G (DELTA): deployable single-frame prompt that asks explicitly for the
+# CHANGE (first->final), not the absolute end-state.
+#
+# Provenance / grounding (decodability-probe methodology fix, 2026-07-28). The probe
+# audit found every prior deployable variant (PLANNING/ENDSTATE/VLWM) pointed its
+# compression slot at the ABSOLUTE final configuration, which is ~93% redundant with
+# the first frame (final-frame DINOv2-CLS predictable from first+prompt at cos 0.936).
+# The target was later reframed to the DELTA (final-first) but the SOURCE prompt was
+# never reframed — a source<->target mismatch. This variant closes that cell: the model
+# is asked to commit to what is DIFFERENT, so the answer-span compression slot holds the
+# delta. Sources:
+#   * DiffCap-Bench (2605.04503): the winning image-difference protocol is "describe the
+#     observable changes required to transform image 1 into image 2" (transform framing),
+#     NOT "describe the final image"; Thinking variants beat Instruct on it.
+#   * CLEVR-Change (1901.02527): the canonical delta taxonomy — appear / disappear /
+#     move (from->to) / attribute-change — plus an explicit UNCHANGED slot.
+#   * MuirBench (2406.09411) / difference-hallucination: VLMs invent changes when none
+#     exist; an explicit "unchanged" clause + an evidence guard ("only assert changes you
+#     can justify") suppress the dominant false-positive failure mode.
+#   * IDP<->FDP asymmetry (2506.06006): predicting a future difference from ONE frame is
+#     the hard (FDP) direction — this variant is the deployable, harder cell; DIFF_CEILING
+#     below is the easy (IDP) ceiling that sees both frames.
+# Like PLANNING/ENDSTATE/VLWM the model NEVER sees any frame past the first — the delta it
+# describes is PREDICTED from the first frame + task (no leakage). The committed delta lands
+# in the post-</think> answer, isolated by the probe as the ``reasoning_answer`` variant.
+DELTA_SYSTEM = (
+    "You are an expert visual-reasoning planner. You see the FIRST FRAME of a video "
+    "and a task; every later frame is hidden. Reason step by step about how the scene "
+    "must evolve to complete the task, then COMMIT to what will be DIFFERENT between "
+    "this first frame and the final frame once the task is complete. For each object "
+    "that changes, state where it starts and where it ends, and whether it appears, "
+    "disappears, moves, or changes state. Do NOT re-describe anything that stays the "
+    "same, and only assert a change you can justify from the first frame and the task. "
+    "Do NOT hedge or list alternatives — commit to exactly one outcome. Write your "
+    "answer in plain natural-language prose — never JSON, tables, bullet keys, or "
+    "bracketed fields."
+)
+DELTA_USER = (
+    "Task: {prompt}\n"
+    "Think through the full solution. Then give your answer in exactly this order:\n"
+    "First, the CHANGES: for every object that will move or change, one sentence of the "
+    "form 'the <object> moves from <start position> to <end position>' or 'the <object> "
+    "appears / disappears / changes to <new state>'. Name only what actually changes.\n"
+    "Then, UNCHANGED: one sentence naming what stays the same between the first and final "
+    "frame.\n"
+    "Finally, a SUMMARY: one vivid present-tense sentence describing ONLY the net "
+    "difference between the first frame and the final frame."
+)
+
+
+# Ablation H (DIFF_CEILING): image-difference-captioning CEILING.
+#
+# *** NOT DEPLOYABLE at generation time. *** Requires TWO frames — the FIRST and the
+# FINAL — so it SEES THE FUTURE. Use with ``--num-input-frames 2`` (uniform sampling of
+# 2 frames spanning the GT clip = [first, final]). This is the clean IDP (inverse) ceiling
+# for the DELTA target: given both frames, describe the difference — the task 2506.06006
+# shows VLMs CAN do, unlike single-frame future prediction. If an image-token/answer
+# readout decodes the delta here but NOT from single-frame DELTA, the deficit is
+# observation (=> goal-image / trained predictor); if even this fails to beat the
+# first-frame baseline, the frozen-VLM readout (or the Qwen->DINOv2 cross-space) is the
+# wall. Sources: DiffCap-Bench (2605.04503) transform-framing protocol verbatim;
+# CLEVR-Change (1901.02527) taxonomy; MuirBench (2406.09411) hallucination guard. It
+# expects a LIST of exactly two frames; ``build_messages`` emits one image content per
+# frame in order (image 1 = first, image 2 = final).
+DIFF_CEILING_SYSTEM = (
+    "You are a careful visual analyst. You are shown TWO frames from one video: image 1 "
+    "is the FIRST frame and image 2 is the FINAL frame. Describe the observable changes "
+    "required to transform image 1 into image 2. Ground every change in what is visibly "
+    "different between the two images; if something is unchanged, do not mention it, and "
+    "do not invent changes that are not visible."
+)
+DIFF_CEILING_USER = (
+    "Task context: {prompt}\n"
+    "Image 1 is the FIRST frame and image 2 is the FINAL frame of the same video. "
+    "Describe the observable changes required to transform image 1 into image 2: for each "
+    "object, whether it appears, disappears, moves (from where to where), or changes its "
+    "state or attributes. End with one present-tense sentence that summarizes the overall "
+    "difference between the first and final frame."
+)
+
+
+# Ablation I (ENDSTATE_ORACLE): the ORACLE-PLAN CEILING for the text-conditioning arm.
+#
+# *** NOT DEPLOYABLE at generation time. *** Requires TWO frames — the FIRST and the
+# FINAL — so it SEES THE FUTURE. Use with ``--num-input-frames 2`` ([first, final]).
+#
+# Why this exists and why it is NOT ``DIFF_CEILING``. The oracle arm asks one question:
+# *if the plan were perfect, does the WAN DiT score any better?* For that answer to mean
+# anything, the oracle text must differ from the deployed ENDSTATE text in **content
+# correctness ONLY** — never in schema, section labels, or framing. ``DIFF_CEILING`` fails
+# all three: it emits unlabelled delta prose, so ``build_plan_metadata.section()`` (which
+# extracts the literal labels "final frame" / "key steps" / "summary") returns EMPTY for
+# every section and the composed prompt would silently carry no plan at all; and its delta
+# framing ("the ball moves from A to B") is a different content type from ENDSTATE's
+# absolute end-state ("the ball rests at B"). A negative result under DIFF_CEILING could
+# not distinguish "a perfect plan does not help" from "we changed the schema".
+#
+# So this variant is ENDSTATE **verbatim** with exactly two edits: the system turn says the
+# final frame is SHOWN as image 2 (not hidden), and the user turn's preamble names the two
+# images instead of asking the model to think the solution through. The three output-section
+# instructions (FINAL FRAME / KEY STEPS / SUMMARY) are byte-identical to ENDSTATE, so the
+# whole downstream pipeline — ``section()``, ``final_state_caption()``, the SUMMARY-first
+# 512-token composition — is unchanged.
+#
+# Honest limitation: with two frames the KEY STEPS are still INFERRED, not observed, so this
+# is an END-STATE oracle, not a trajectory oracle. That matters little because STEPS are the
+# first clause trimmed by Wan's 512-token umT5 cap; feeding strided frames would make them
+# observed at extra decode cost.
+#
+# Generation config should stay identical to the deployed run (thinking_budget 512, same
+# sampling): parity matters more than squeezing the oracle, and the model is reading an
+# answer off image 2 rather than deriving one.
+ENDSTATE_ORACLE_SYSTEM = (
+    "You are an expert visual-reasoning analyst. You are shown TWO frames of a video: "
+    "image 1 is the FIRST frame and image 2 is the ACTUAL FINAL frame. Describe how the "
+    "scene evolves from the first frame to the final frame to complete the task. Identify "
+    "the goal, the constraints (walls, rules, object identities), and the ordered way "
+    "objects move and interact. Read the outcome off image 2 — do not guess it, and do not "
+    "assert anything image 2 does not show. Keep the scene layout and object identities "
+    "consistent throughout. Do NOT hedge, list alternatives, or say what 'might' happen — "
+    "state exactly one outcome as a definite fact. Write your answer in plain "
+    "natural-language prose — never JSON, tables, bullet keys, or bracketed fields."
+)
+ENDSTATE_ORACLE_USER = (
+    "Task: {prompt}\n"
+    "Image 1 is the FIRST frame and image 2 is the ACTUAL FINAL frame of the same video. "
+    "Give your answer in exactly this order:\n"
+    # --- the three clauses below are byte-identical to ENDSTATE_USER ---
+    "First, the FINAL FRAME: describe, in the present tense as if reading off a "
+    "photograph of the very last frame, how the scene looks once the task is "
+    "complete — every relevant object, where each one ends up, its state, and the "
+    "overall spatial configuration.\n"
+    "Then, the KEY STEPS: the ordered intermediate states the scene passes through "
+    "to reach that final frame, each in one sentence naming what changes.\n"
+    "Finally, a SUMMARY: one vivid present-tense sentence that captures the complete "
+    "final configuration of the last frame."
+)
+
 
 class PromptVariant(str, Enum):
     """Which instruction wrapper to feed the VLM (a core ablation axis)."""
@@ -81,6 +334,14 @@ class PromptVariant(str, Enum):
     PLANNING = "planning"  # primary: scene-grounded forward plan
     DESCRIPTION = "description"  # ThinkJEPA-style grounded description
     MINIMAL = "minimal"  # bare task text only
+    ENDSTATE = "endstate"  # explicit committed end-state (probe: final-frame-first)
+    VLWM = "vlwm"  # structured world-model rollout: goal->action/state->final
+    OBSERVED_MOTION = "observed_motion"  # multi-frame CEILING (sees future; NOT deployable)
+    DELTA = "delta"  # deployable 1-frame: predict the CHANGE first->final (not end-state)
+    DIFF_CEILING = "diff_ceiling"  # 2-frame image-difference CEILING (sees final; NOT deployable)
+    # 2-frame ORACLE-PLAN ceiling: ENDSTATE schema verbatim, but the final frame is SHOWN.
+    # The oracle arm's generator (sees final; NOT deployable).
+    ENDSTATE_ORACLE = "endstate_oracle"
 
 
 def build_messages(
@@ -93,16 +354,19 @@ def build_messages(
     The returned structure is the standard Qwen-VL multimodal format consumed by
     ``processor.apply_chat_template(messages, ...)``. ``image`` is passed through
     verbatim, so it may be a file path, URL, or ``PIL.Image`` — whatever the
-    caller's ``process_vision_info`` step expects.
+    caller's ``process_vision_info`` step expects. It may ALSO be a *list* of such
+    images (the OBSERVED_MOTION multi-frame ceiling): each element becomes its own
+    ``{"type": "image"}`` content entry, in order, before the instruction text.
 
     Args:
         prompt_text: VBVR ``prompt`` (the task instruction) for this clip.
-        image: the first-frame image (path / URL / PIL image).
+        image: the first-frame image (path / URL / PIL image), OR a list of frames
+            (multi-frame variants). A single image and ``[image]`` are equivalent.
         variant: which prompt wrapper to use.
 
     Returns:
         A ``messages`` list with an optional system turn and one user turn that
-        carries the image then the (formatted) instruction text.
+        carries the image(s) then the (formatted) instruction text.
     """
     if variant is PromptVariant.PLANNING:
         system, user = PLANNING_SYSTEM, PLANNING_USER.format(prompt=prompt_text)
@@ -110,22 +374,89 @@ def build_messages(
         system, user = DESCRIPTION_SYSTEM, DESCRIPTION_USER.format(prompt=prompt_text)
     elif variant is PromptVariant.MINIMAL:
         system, user = None, MINIMAL_USER.format(prompt=prompt_text)
+    elif variant is PromptVariant.ENDSTATE:
+        system, user = ENDSTATE_SYSTEM, ENDSTATE_USER.format(prompt=prompt_text)
+    elif variant is PromptVariant.VLWM:
+        system, user = VLWM_SYSTEM, VLWM_USER.format(prompt=prompt_text)
+    elif variant is PromptVariant.OBSERVED_MOTION:
+        system, user = OBSERVED_MOTION_SYSTEM, OBSERVED_MOTION_USER.format(prompt=prompt_text)
+    elif variant is PromptVariant.DELTA:
+        system, user = DELTA_SYSTEM, DELTA_USER.format(prompt=prompt_text)
+    elif variant is PromptVariant.DIFF_CEILING:
+        system, user = DIFF_CEILING_SYSTEM, DIFF_CEILING_USER.format(prompt=prompt_text)
+    elif variant is PromptVariant.ENDSTATE_ORACLE:
+        system, user = ENDSTATE_ORACLE_SYSTEM, ENDSTATE_ORACLE_USER.format(prompt=prompt_text)
     else:  # pragma: no cover - exhaustive enum
         raise ValueError(f"Unknown prompt variant: {variant}")
+
+    # Accept one image or an ordered list of frames -> one image content per frame.
+    frames = image if isinstance(image, (list, tuple)) else [image]
+    content: list[dict[str, Any]] = [{"type": "image", "image": im} for im in frames]
+    content.append({"type": "text", "text": user})
 
     messages: list[dict[str, Any]] = []
     if system is not None:
         messages.append({"role": "system", "content": [{"type": "text", "text": system}]})
-    messages.append(
-        {
-            "role": "user",
-            "content": [
-                {"type": "image", "image": image},
-                {"type": "text", "text": user},
-            ],
-        }
-    )
+    messages.append({"role": "user", "content": content})
     return messages
+
+
+# --------------------------------------------------------------------------- #
+# 1b. Parsing a generated answer back out of the raw completion
+# --------------------------------------------------------------------------- #
+# These two helpers were validated by the answer-text solve-rate test (2026-07-29):
+# the ENDSTATE *summary* slot they extract scored final-frame retrieval at 168x chance
+# (top-1 0.336 vs chance 0.002) and 0.746 on a both-frames VLM judge, on 500 bench clips.
+# They live here (with the prompts that produce the text) so generation, probing and
+# conditioning all parse the completion identically.
+
+_THINK_CLOSE = "</think>"
+
+
+def answer_after_think(text: str) -> str:
+    """Return the committed answer: everything after the LAST ``</think>``.
+
+    A Thinking model emits ``<think>...</think>`` then its committed answer. When the
+    trace never closed (generation hit the token cap mid-reasoning) there is no answer
+    span, and the whole completion is returned so the caller still gets usable text.
+
+    Args:
+        text: The raw completion from the model.
+
+    Returns:
+        The stripped post-``</think>`` span, or the stripped whole text if it never closed.
+    """
+    i = text.rfind(_THINK_CLOSE)
+    return (text[i + len(_THINK_CLOSE) :] if i >= 0 else text).strip()
+
+
+def final_state_caption(answer: str, variant: PromptVariant = PromptVariant.ENDSTATE) -> str:
+    """Extract the most final-state-descriptive slice of an answer, for a text encoder.
+
+    ENDSTATE/VLWM/DELTA answers are ordered so that a single compressed present-tense
+    sentence lands last (``SUMMARY``/``FINAL WORLD-STATE``), which is the slot a
+    64-token text encoder can consume whole. Falls back to the leading descriptive
+    section, then to the entire answer.
+
+    Args:
+        answer: The committed answer (see :func:`answer_after_think`).
+        variant: Which prompt produced it; DESCRIPTION/MINIMAL are already short
+            captions and are returned unchanged.
+
+    Returns:
+        The caption slice (stripped). Never empty unless ``answer`` is empty.
+    """
+    if variant in (PromptVariant.DESCRIPTION, PromptVariant.MINIMAL):
+        return answer.strip()
+    for pattern in (
+        r"(?:summary|final world-state)\s*[:\-]?\s*(.+)",
+        r"final frame\s*[:\-]?\s*(.+?)(?:key steps|$)",
+        r"(?:changes)\s*[:\-]?\s*(.+?)(?:unchanged|$)",
+    ):
+        m = re.search(pattern, answer, flags=re.IGNORECASE | re.DOTALL)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return answer.strip()
 
 
 # --------------------------------------------------------------------------- #

@@ -1,0 +1,100 @@
+# Judge the FACTUAL CORRECTNESS of the generated plan text against the real final frame.
+#
+# Needed because SigLIP dir_delta is provably blind to correctness: the O-24 domino family
+# scored the HIGHEST dir_delta (+0.1247) while predicting "domino 7" when ground truth is
+# "domino 2". This job shows a judge BOTH frames + the prediction and scores 0-100, giving a
+# per-clip accuracy usable as a CONDITIONING TAG (tag-don't-filter: CAD 2405.20324,
+# Korbak 2302.08582, SDXL 2307.01952 all beat filtering head-to-head).
+#
+# Stratified 80/family x 100 families = ~8000 clips, 8 shards => ~1000 each.
+# A100 lane: nvidia.com/a100 + NVIDIA-A100-SXM4-80GB affinity + the alveo.sdsu.edu exclusion,
+# NO priorityClassName (priority-0; `opportunistic` is H100-ONLY), NO tolerations.
+# Resource requests kept lean and within Nautilus's limit/request <= 1.2 ratio rule (the
+# 12cpu/64Gi extraction ask tripped the account-level low-utilization admission gate).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: judge-plan-text
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: judge-plan-text}
+spec:
+  completionMode: Indexed
+  completions: 8
+  parallelism: 8
+  backoffLimit: 16
+  template:
+    metadata:
+      labels: {app: think-gen, task: judge-plan-text}
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: judge
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC="${SRC_DIR:-/outputs/decode-probe-v2-src}"
+          export PYTHONPATH="$SRC/src:$SRC/scripts/data"
+          export PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
+          export VLLM_WORKER_MULTIPROC_METHOD=spawn
+          SHARD="${JOB_COMPLETION_INDEX:-0}"
+          echo "=== judge-plan-text shard $SHARD/${NUM_SHARDS} on $(hostname) ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq ffmpeg libgl1 2>&1 | tail -1
+          pip install -U pip 2>&1 | tail -1
+          # vLLM pulls a torch new enough for recent transformers (a transformers-only install
+          # on this image's torch 2.4.0 dies with "cannot import name 'DTensor'").
+          pip install "vllm==0.23.0" "transformers>=4.57.1" "qwen-vl-utils>=0.0.14" \
+            "imageio[ffmpeg]" pillow 2>&1 | tail -3
+          ls -d "$HF_HOME"/hub/models--*Qwen3-VL-8B* >/dev/null 2>&1 \
+            && echo "[preflight] Qwen3-VL-8B cached" \
+            || echo "!!! [preflight WARN] Qwen3-VL-8B NOT under $HF_HOME"
+          python "$SRC/scripts/data/judge_plan_text.py" \
+            --text-dir "${TEXT_DIR}" --base-path "${BASE_PATH}" --out "${OUT_DIR}" \
+            --per-family "${PER_FAMILY}" --field "${FIELD}" \
+            --shard-index "$SHARD" --num-shards "${NUM_SHARDS}" \
+            --decode-workers "${DECODE_WORKERS}" --frame-max-side "${FRAME_MAX_SIDE}" \
+            --thinking-budget "${THINKING_BUDGET}" --reasoning-parser qwen3 \
+            --max-new-tokens "${MAX_NEW_TOKENS}" --batch-size "${BATCH_SIZE}" \
+            --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-max-model-len "${MAX_MODEL_LEN}" \
+            --vllm-max-num-seqs "${BATCH_SIZE}"
+          echo "=== JUDGE_JOB_DONE shard $SHARD ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef: {name: hf-token, key: token, optional: true}
+        - {name: HF_HOME, value: "/outputs/cache/hf"}
+        - {name: SRC_DIR, value: "/outputs/decode-probe-v2-src"}
+        - {name: TEXT_DIR, value: "/outputs/vbvr/plan_text/endstate"}
+        - {name: BASE_PATH, value: "/outputs/vbvr"}
+        - {name: OUT_DIR, value: "/outputs/vbvr/plan_text/judge"}
+        - {name: PER_FAMILY, value: "80"}
+        - {name: FIELD, value: "caption"}
+        - {name: NUM_SHARDS, value: "8"}
+        - {name: DECODE_WORKERS, value: "12"}
+        - {name: FRAME_MAX_SIDE, value: "512"}
+        - {name: THINKING_BUDGET, value: "256"}
+        - {name: MAX_NEW_TOKENS, value: "768"}
+        - {name: BATCH_SIZE, value: "32"}
+        - {name: VLLM_GPU_MEM, value: "0.75"}
+        - {name: MAX_MODEL_LEN, value: "8192"}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        resources:
+          limits: {nvidia.com/a100: "1", cpu: "9", memory: "38Gi", ephemeral-storage: "20Gi"}
+          requests: {nvidia.com/a100: "1", cpu: "8", memory: "32Gi", ephemeral-storage: "16Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dev-shm, mountPath: /dev/shm}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: kubernetes.io/hostname, operator: NotIn, values: ["alveo.sdsu.edu"]}
+              - {key: nvidia.com/gpu.product, operator: In, values: ["NVIDIA-A100-SXM4-80GB"]}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
+      - name: dev-shm
+        emptyDir: {medium: Memory, sizeLimit: 8Gi}

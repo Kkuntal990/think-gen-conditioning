@@ -1,0 +1,56 @@
+# Connector pre-flight forensic on the 32B caches — CPU only, no training, no GPU.
+#
+# Answers, before any GPU is committed to a conditioned run: is the connector's preprocessing
+# well-conditioned on Qwen3-VL-32B features? The connector was tuned against 8B caches
+# (d_vlm 4096, 8 taps of 36 layers); the 32B changes d_vlm to 5120, taps 8 of 64, and carries a
+# longer sequence that is ~62% IMAGE tokens. `feature_mean` is load-bearing, so which token
+# population it is fitted over is a real design choice, not a detail.
+#
+# Resources are sized to MEASURED need (a few GB of streamed caches), not padded: Nautilus
+# throttles the whole ACCOUNT when requested-vs-used is poor, which blocked every new job while
+# the encode pods reserved 768Gi against ~142Gi used.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: connector-preflight
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: connector-preflight}
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels: {app: think-gen, task: connector-preflight}
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: preflight
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC=/outputs/think-gen-preflight-src
+          export PYTHONPATH="$SRC/src"
+          export PYTHONUNBUFFERED=1
+          echo "=== connector preflight on $(hostname) ==="
+          pip install -U pip 2>&1 | tail -1
+          # numpy<2: torch 2.4.0 is built against 1.x.
+          pip install "numpy<2" 2>&1 | tail -1
+          python -c "import torch, numpy; print('torch', torch.__version__, '| numpy', numpy.__version__)"
+          python "$SRC/scripts/analysis/connector_preflight.py" \
+            --cache-root /outputs/vbvr/vlm_cache/qwen3vl32b-endstate-100k \
+            --n-clips "${N_CLIPS}" \
+            --out /outputs/analysis/connector_preflight_32b.json \
+            2>&1 | tee /outputs/analysis/connector_preflight_32b.log
+          echo "=== PREFLIGHT_JOB_DONE ==="
+        env:
+        - {name: N_CLIPS, value: "16"}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        resources:
+          limits:   {cpu: "5", memory: "48Gi", ephemeral-storage: "16Gi"}  # cpu ratio 1.0
+          requests: {cpu: "5", memory: "40Gi", ephemeral-storage: "12Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}

@@ -1,0 +1,100 @@
+# ORACLE-PLAN CEILING, quality gate: is the "oracle" plan text actually correct?
+#
+# WHY THIS IS NOT OPTIONAL. Stage 0 asks whether a PERFECT plan moves the DiT's score. A
+# null result has two very different explanations:
+#   (a) the DiT cannot use a correct plan  -> the conditioning thesis is dead;
+#   (b) the "oracle" text was not actually correct -> a plumbing bug, and we would have
+#       killed the project on a broken input.
+# Only a quality number separates them. The oracle sees the ACTUAL final frame, so it should
+# score ~0.90+ against the deployed plans' 0.541. Anything below ~0.85 means the extraction
+# is wrong and the Stage-0 score must NOT be trusted.
+#
+# THE JUDGE IS DELIBERATELY UNCHANGED. Its system prompt says "another model, seeing ONLY
+# the first frame, predicted how the scene would end" — which is literally false for the
+# oracle (it saw both frames). That wording is left alone on purpose: the whole value of
+# this number is being on the SAME scale as the 0.541 measured over 99,958 training plans,
+# and editing the rubric or the framing would destroy that comparability. Read the result as
+# "what the 0.541 judge says about oracle text", not as an independent assessment.
+#
+# SECOND USE: this doubles as the judge's POSITIVE CONTROL. The judge has never been
+# validated — no human agreement, no self-consistency, single sample at temperature 0.6, and
+# it is the same model family as the planner (self-preference). If oracle text — written
+# while LOOKING at the answer — cannot clear ~0.90, the judge under-credits and the 0.541
+# headline is itself depressed. Either way we learn something we currently do not know.
+#
+# Launch AFTER job-oracle-bench-text.yaml completes (it consumes that job's output and
+# reuses the A100 that job frees, so it never competes with the eval on the critical path).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: oracle-bench-judge
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: oracle-bench-judge}
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {app: think-gen, task: oracle-bench-judge}
+    spec:
+      restartPolicy: Never
+      # NO priorityClassName: the A100 lane runs at priority 0. `opportunistic` is the
+      # H100-only exception and must NOT appear here.
+      containers:
+      - name: judge
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC="${SRC_DIR}"
+          export PYTHONPATH="$SRC/src:$SRC/scripts/data"
+          export PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
+          export VLLM_WORKER_MULTIPROC_METHOD=spawn
+          echo "=== oracle-bench-judge on $(hostname) ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq ffmpeg libgl1 2>&1 | tail -1
+          pip install -U pip 2>&1 | tail -1
+          pip install "vllm==0.23.0" "transformers>=4.57.1" "qwen-vl-utils>=0.0.14" \
+            "imageio[ffmpeg]" pillow 2>&1 | tail -2
+          test -d "${TEXT_DIR}" || { echo "FATAL: ${TEXT_DIR} missing - run job-oracle-bench-text first"; exit 1; }
+          python "$SRC/scripts/data/judge_plan_text.py" \
+            --text-dir "${TEXT_DIR}" --base-path "${BASE_PATH}" --out "${JUDGE_OUT}" \
+            --per-family 100000 --field caption \
+            --pred-max-chars 2000 \
+            --shard-index 0 --num-shards 1 \
+            --thinking-budget 256 --reasoning-parser qwen3 \
+            --max-new-tokens 768 --batch-size 32 \
+            --vllm-gpu-mem 0.80 --vllm-max-model-len 8192 --vllm-max-num-seqs 32 \
+            --decode-workers 8
+          echo "=== ORACLE_BENCH_JUDGE_DONE ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef: {name: hf-token, key: token, optional: true}
+        - {name: HF_HOME, value: "/outputs/cache/hf"}
+        - {name: SRC_DIR, value: "/outputs/oracle-src"}
+        - {name: TEXT_DIR, value: "/outputs/vbvr-bench/plan_text/endstate_oracle"}
+        - {name: BASE_PATH, value: "/outputs/vbvr-bench"}
+        - {name: JUDGE_OUT, value: "/outputs/vbvr-bench/plan_text/endstate_oracle_judge"}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        resources:
+          limits:   {nvidia.com/a100: "1", cpu: "7", memory: "112Gi", ephemeral-storage: "24Gi"}
+          requests: {nvidia.com/a100: "1", cpu: "6", memory: "112Gi", ephemeral-storage: "20Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dev-shm, mountPath: /dev/shm}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: nvidia.com/gpu.product, operator: In,
+                 values: ["NVIDIA-A100-SXM4-80GB", "NVIDIA-A100-80GB-PCIe"]}
+              - {key: kubernetes.io/hostname, operator: NotIn, values: ["alveo.sdsu.edu"]}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
+      - name: dev-shm
+        emptyDir: {medium: Memory, sizeLimit: 8Gi}

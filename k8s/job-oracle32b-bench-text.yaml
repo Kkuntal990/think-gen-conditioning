@@ -1,0 +1,132 @@
+# BLIND-PLAN ARM: what does a REALISTIC plan buy, versus the oracle ceiling?
+#
+# The oracle ceiling (0.6216 vs plain 0.5704, +0.0512 t=3.36) proved a PERFECT plan moves the
+# DiT. But the oracle SEES the true final frame, so it is an upper bound, not a deployable
+# result. This job generates the DEPLOYABLE plan -- `endstate`, FIRST FRAME ONLY, byte-identical
+# prompt/sampling/budget to the 99,958-clip production extraction -- for the same 500 bench
+# clips, so the eval fills in the middle of:
+#     plain 0.5704  ->  blind plan ???  ->  oracle 0.6216
+# That is the number that decides whether the text-conditioning training arm is worth 12-18h.
+#
+# It also doubles as a cheap substitute for the shuffled-plan control: the blind plan has the
+# SAME length/vocabulary/schema/richness as the oracle and differs only in CORRECTNESS, so a
+# blind score near plain means content (not prompt length) is what the DiT is using.
+#
+# H100 lane (opportunistic): keeps the oracle arm off the A100 quota, which the 100k
+# extraction holds in full. ORACLE = first frame + the TRUE final frame (2 frames).
+# only (never PCIe), alveo.sdsu.edu excluded. No taint tolerations anywhere — nodes are
+# targeted by affinity only. cpu/memory limit:request kept <= 1.2 for the admission webhook.
+# Moved off H100 because all 16 schedulable H100s were saturated; A100-SXM4-80GB has ample
+# free capacity and is the same 80 GB class, so nothing about the run changes.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: oracle32b-bench-text
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: oracle32b-bench-text}
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 3
+  template:
+    metadata:
+      labels: {app: think-gen, task: oracle32b-bench-text}
+    spec:
+      restartPolicy: Never
+      # H100 LANE — the ONLY lane where `opportunistic` is permitted (owner policy).
+      # Used here so the oracle arm does NOT compete with the 100k extraction, which
+      # holds the entire 8-GPU a100-limit quota.
+      priorityClassName: opportunistic
+      containers:
+      - name: oracle
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC="${SRC_DIR}"
+          export PYTHONPATH="$SRC/src:$SRC/scripts/data"
+          export PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
+          export VLLM_WORKER_MULTIPROC_METHOD=spawn
+          echo "=== blind-bench-text on $(hostname) ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq ffmpeg libgl1 2>&1 | tail -1
+          pip install -U pip 2>&1 | tail -1
+          pip install "vllm==0.23.0" "transformers>=4.57.1" "qwen-vl-utils>=0.0.14" \
+            "imageio[ffmpeg]" pillow 2>&1 | tail -2
+          ls -d "$HF_HOME"/hub/models--*Qwen3-VL-8B* >/dev/null 2>&1 \
+            && echo "[preflight] Qwen3-VL-8B cached" \
+            || echo "!!! [preflight WARN] Qwen3-VL-8B NOT under $HF_HOME - may download"
+
+          echo "=== [1/2] generate ORACLE plan text (sees first + FINAL frame) ==="
+          python "$SRC/scripts/data/generate_plan_text.py" \
+            --metadata-csv "${METADATA_CSV}" \
+            --base-path "${BASE_PATH}" \
+            --out "${OUT_DIR}" \
+            --prompt-variant endstate_oracle \
+            --num-input-frames 2 \
+            --shard-index 0 --num-shards 1 --limit 0 \
+            --decode-workers "${DECODE_WORKERS}" \
+            --frame-max-side "${FRAME_MAX_SIDE}" \
+            --model-id "${MODEL_ID}" --tensor-parallel 2 --thinking-budget "${THINKING_BUDGET}" --reasoning-parser qwen3 \
+            --temperature 0.6 --top-p 0.95 --top-k 20 \
+            --max-new-tokens "${MAX_NEW_TOKENS}" \
+            --batch-size "${BATCH_SIZE}" \
+            --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-max-model-len "${MAX_MODEL_LEN}" \
+            --vllm-max-num-seqs "${BATCH_SIZE}"
+
+          echo "=== [2/2] compose the eval PROMPT-MAP (SUMMARY-first, 512-token umT5 cap) ==="
+          # --mode augmented: original prompt + plan, and NO quality tag (tags exist only in
+          #   `tagged` mode and the checkpoint under test never saw one).
+          # --plain-frac 0 --steps-drop-frac 0: this is an EVAL map, so every clip must carry
+          #   its plan; the DALL-E-3-style plain blend and length jitter are TRAIN-time
+          #   regularizers and would silently un-condition a slice of the bench.
+          python "$SRC/scripts/data/build_plan_metadata.py" \
+            --metadata-csv "${METADATA_CSV}" \
+            --text-dir "${OUT_DIR}" \
+            --out "${PROMPT_MAP}" \
+            --mode augmented --plain-frac 0 --steps-drop-frac 0
+
+          echo "=== coverage gate (fails the job rather than shipping a plan-less map) ==="
+          python "$SRC/scripts/data/check_prompt_map.py" \
+            --source "${METADATA_CSV}" --map "${PROMPT_MAP}" --max-unplanned-frac 0.02
+          echo "=== BLIND_BENCH_TEXT_DONE ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef: {name: hf-token, key: token, optional: true}
+        - {name: HF_HOME, value: "/outputs/cache/hf"}
+        - {name: SRC_DIR, value: "/outputs/oracle32b-src"}
+        - {name: METADATA_CSV, value: "/outputs/vbvr-bench/bench_metadata.csv"}
+        - {name: BASE_PATH, value: "/outputs/vbvr-bench"}
+        - {name: OUT_DIR, value: "/outputs/vbvr-bench/plan_text/endstate_oracle32b"}
+        - {name: PROMPT_MAP, value: "/outputs/vbvr-bench/plan_text/prompt_map_oracle32b.csv"}
+        # --- parity with the deployed 100k extraction (k8s/job-plan-text.yaml) ---
+        - {name: MODEL_ID, value: "Qwen/Qwen3-VL-32B-Thinking"}
+        - {name: FRAME_MAX_SIDE, value: "0"}      # 0 = native res, as the validated run
+        - {name: THINKING_BUDGET, value: "2048"}   # 512 bound on 98.1% of 8B clips; 2048 leaves headroom
+        - {name: MAX_NEW_TOKENS, value: "6144"}
+        - {name: DECODE_WORKERS, value: "8"}
+        # ONE native-res image per prompt -> production batch/context (job-plan-text.yaml)
+        - {name: BATCH_SIZE, value: "16"}
+        - {name: VLLM_GPU_MEM, value: "0.80"}
+        - {name: MAX_MODEL_LEN, value: "12288"}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        resources:
+          limits:   {nvidia.com/h100: "2", cpu: "6", memory: "56Gi", ephemeral-storage: "40Gi"}
+          requests: {nvidia.com/h100: "2", cpu: "5", memory: "48Gi", ephemeral-storage: "30Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dev-shm, mountPath: /dev/shm}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: nvidia.com/gpu.product, operator: In,
+                 values: ["NVIDIA-H100-80GB-HBM3"]}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
+      - name: dev-shm
+        emptyDir: {medium: Memory, sizeLimit: 8Gi}
