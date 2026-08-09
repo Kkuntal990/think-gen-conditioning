@@ -1,0 +1,105 @@
+# Phase-1 hidden-state extraction — TEMPLATE (rendered by scripts/data/launch_planprobe.sh).
+#
+# A100 lane (see the affinity block for why the prereg's A6000 plan was abandoned).
+# NO priorityClassName (that is the H100-only exception) and NO tolerations (admin policy:
+# tolerating nautilus.io/issue lands pods on broken nodes). Target nodes via affinity only.
+#
+# Source is staged ISOLATED to /outputs/planprobe-src — never the shared /outputs/think-gen-src,
+# which other jobs import at runtime.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: planprobe-extract-@@ARM_DNS@@
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: planprobe-extract, arm: "@@ARM_DNS@@"}
+spec:
+  completions: @@NUM_SHARDS@@
+  parallelism: @@NUM_SHARDS@@
+  completionMode: Indexed
+  backoffLimit: 12
+  template:
+    metadata:
+      labels: {app: think-gen, task: planprobe-extract, arm: "@@ARM_DNS@@"}
+    spec:
+      restartPolicy: Never
+      # A100 lane. The prereg specified A6000 on the claim that 58 were free; MEASURED, this
+      # cluster has ZERO untainted A6000 or A40 nodes, and the whole 48 GB-class pool is 6
+      # L40 + 3 L40S, which would not schedule. The a100-limit quota (hard 8) is now 0/8
+      # because the VBVR generation jobs finished, and there are 15 untainted SXM4-80GB
+      # nodes. 80 GB also removes the memory pressure that motivated the phase split — the
+      # split is kept anyway, since it is strictly safer and makes the pass resumable.
+      # Priority 0 / NO priorityClassName (the opportunistic class is H100-only) and NO
+      # tolerations (admin policy). alveo.sdsu.edu is excluded per prior cluster experience.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: nvidia.com/gpu.product
+                operator: In
+                values: ["NVIDIA-A100-SXM4-80GB", "NVIDIA-A100-80GB-PCIe"]
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values: ["alveo.sdsu.edu"]
+      containers:
+      - name: extract
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC=/outputs/planprobe-src
+          export PYTHONPATH="$SRC/src:$SRC/scripts/data"
+          export PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
+          export VLLM_WORKER_MULTIPROC_METHOD=spawn
+          echo "=== planprobe-extract arm=@@ARM@@ shard=${JOB_COMPLETION_INDEX} on $(hostname) ==="
+          nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
+          apt-get update -qq && apt-get install -y -qq ffmpeg libgl1 2>&1 | tail -1
+          pip install -U pip 2>&1 | tail -1
+          # Pin transformers: PyPI drifted to 5.x, which has no DTensor on torch 2.4.0 and
+          # killed every GPU lane earlier in this project.
+          # accelerate is REQUIRED: transformers refuses `device_map` without it, and phase 2
+          # loads the HF model that way so shards stream straight to the GPU instead of
+          # through host RAM.
+          pip install "vllm==0.23.0" "transformers>=4.57.1,<5" "qwen-vl-utils>=0.0.14" \
+            accelerate "imageio[ffmpeg]" pillow 2>&1 | tail -2
+          python -c "import torch,transformers; print('torch',torch.__version__,'| tf',transformers.__version__)"
+          GPU_PRODUCT=$(python - <<'PY'
+          import torch
+          print(torch.cuda.get_device_name(0).replace(' ', '-'))
+          PY
+          )
+          echo "gpu_product=$GPU_PRODUCT"
+          python "$SRC/scripts/data/extract_plan_hidden.py" \
+            --arm "@@ARM@@" \
+            --metadata-csv /outputs/vbvr-bench/bench_metadata.csv \
+            --base-path /outputs/vbvr-bench \
+            --out-root /outputs/vbvr-bench/vlm_cache/planprobe \
+            --plan-text-root /outputs/vbvr-bench/plan_text \
+            --gpu-product "$GPU_PRODUCT" \
+            --shard-index "${JOB_COMPLETION_INDEX}" --num-shards @@NUM_SHARDS@@ \
+            --batch @@BATCH@@ --vllm-gpu-mem @@VLLM_MEM@@ --max-model-len @@MAX_LEN@@ \
+            --limit @@LIMIT@@ \
+            2>&1 | tee "/outputs/vbvr-bench/vlm_cache/planprobe/extract.@@ARM@@.shard${JOB_COMPLETION_INDEX}.log"
+        env:
+        - name: HF_TOKEN
+          valueFrom: {secretKeyRef: {name: hf-token, key: token, optional: true}}
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        # Lean ask on purpose. 56Gi/10cpu was rejected cluster-wide ("Insufficient memory")
+        # — A6000 nodes are far smaller than the A100 boxes. The pass is GPU-bound and runs
+        # vLLM and HF SEQUENTIALLY (never co-resident), so host RAM only has to hold one
+        # model's load buffers at a time. limit:request stays <= 1.2 for the admission webhook.
+        resources:
+          limits: {nvidia.com/a100: 1, cpu: "8", memory: "48Gi", ephemeral-storage: "32Gi"}
+          requests: {nvidia.com/a100: 1, cpu: "7", memory: "40Gi", ephemeral-storage: "28Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dev-shm, mountPath: /dev/shm}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
+      - name: dev-shm
+        emptyDir: {medium: Memory, sizeLimit: 16Gi}

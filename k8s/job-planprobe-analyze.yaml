@@ -1,0 +1,96 @@
+# Phase-1 analysis: build features from the caches, then PF-0 + Tests A/B/C.
+#
+# CPU-ONLY. The GPU work is the extraction; the statistics are numpy. Runs on-cluster rather
+# than locally because the .pt caches are ~73 GB per arm on the PVC — only the compact
+# features npz (~20 MB) and the results JSON are worth moving.
+#
+# An initContainer BLOCKS until both arms have all 500 cache files, so this can be applied at
+# the same time as the extraction jobs and starts the moment they finish.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: planprobe-analyze
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: planprobe-analyze}
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {app: think-gen, task: planprobe-analyze}
+    spec:
+      restartPolicy: Never
+      initContainers:
+      - name: wait-for-caches
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          ROOT=/outputs/vbvr-bench/vlm_cache/planprobe
+          NEED=500
+          MAX=14400
+          waited=0
+          echo "waiting for $NEED cache files in EACH of blind/oracle_a (max ${MAX}s)..."
+          while :; do
+            nb=$(find "$ROOT/blind"    -name '*.pt' 2>/dev/null | wc -l)
+            no=$(find "$ROOT/oracle_a" -name '*.pt' 2>/dev/null | wc -l)
+            [ "$nb" -ge "$NEED" ] && [ "$no" -ge "$NEED" ] && break
+            sleep 60; waited=$((waited+60))
+            if [ $((waited % 600)) -eq 0 ]; then echo "  ... ${waited}s blind=$nb oracle_a=$no"; fi
+            if [ "$waited" -ge "$MAX" ]; then
+              echo "TIMEOUT after ${waited}s: blind=$nb oracle_a=$no of $NEED"; exit 1
+            fi
+          done
+          echo "caches ready: blind=$nb oracle_a=$no"
+        resources:
+          limits: {cpu: "1", memory: "2Gi"}
+          requests: {cpu: "1", memory: "2Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+      containers:
+      - name: analyze
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC=/outputs/planprobe-src
+          export PYTHONPATH="$SRC/src:$SRC/scripts/data"
+          export PYTHONUNBUFFERED=1
+          OUT=/outputs/analysis/plan_probe
+          mkdir -p "$OUT"
+          echo "=== planprobe-analyze on $(hostname) ==="
+          python -c "import torch,numpy; print('torch',torch.__version__,'| numpy',numpy.__version__)"
+
+          echo "--- build features (fit-free steps only; fold-dependent steps stay in the CV loop) ---"
+          python "$SRC/scripts/analysis/plan_probe/build_features.py" \
+            --cache-root /outputs/vbvr-bench/vlm_cache/planprobe \
+            --targets "$OUT/targets.npz" \
+            --out "$OUT/features.npz" \
+            2>&1 | tee "$OUT/build_features.log"
+
+          echo "--- PF-0 ceiling gate, then Tests A/B/C ---"
+          # PF-0 STOPS the run (exit 2) if a known-perfect source cannot be detected: that is
+          # the gate whose absence made the three previous probes uninterpretable.
+          python "$SRC/scripts/analysis/plan_probe/run_plan_probe.py" \
+            --features "$OUT/features.npz" \
+            --out "$OUT/results.json" \
+            --n-perm @@N_PERM@@ --n-perm-pf0 @@N_PERM_PF0@@ \
+            2>&1 | tee "$OUT/run_plan_probe.log"
+          echo "=== PLANPROBE_ANALYZE_DONE ==="
+        env:
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: OMP_NUM_THREADS
+          value: "8"
+        resources:
+          limits: {cpu: "10", memory: "48Gi", ephemeral-storage: "16Gi"}
+          requests: {cpu: "9", memory: "40Gi", ephemeral-storage: "12Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dev-shm, mountPath: /dev/shm}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
+      - name: dev-shm
+        emptyDir: {medium: Memory, sizeLimit: 8Gi}

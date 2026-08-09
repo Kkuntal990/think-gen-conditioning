@@ -1,0 +1,71 @@
+# Phase-1 target encoding: DINOv2 embeddings of first/final frames -> Y, B, PERFECT.
+#
+# Separate from extraction because it uses a different model (DINOv2, not Qwen) and is much
+# cheaper. DINOv2 rather than Qwen's own vision tower is the D1 deviation: probing Qwen
+# hidden states against a Qwen-encoded target is an exact identity leak on the oracle arm.
+#
+# A100 lane, priority 0, NO priorityClassName, NO tolerations (admin policy).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: planprobe-targets
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: planprobe-targets}
+spec:
+  backoffLimit: 4
+  template:
+    metadata:
+      labels: {app: think-gen, task: planprobe-targets}
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: nvidia.com/gpu.product
+                operator: In
+                values: ["NVIDIA-A100-SXM4-80GB", "NVIDIA-A100-80GB-PCIe"]
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values: ["alveo.sdsu.edu"]
+      containers:
+      - name: targets
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC=/outputs/planprobe-src
+          export PYTHONPATH="$SRC/src:$SRC/scripts/data"
+          export PYTHONUNBUFFERED=1
+          echo "=== planprobe-targets on $(hostname) ==="
+          apt-get update -qq && apt-get install -y -qq ffmpeg libgl1 2>&1 | tail -1
+          pip install -U pip 2>&1 | tail -1
+          pip install "transformers>=4.57.1,<5" "imageio[ffmpeg]" pillow 2>&1 | tail -1
+          python -c "import torch,transformers; print('torch',torch.__version__,'| tf',transformers.__version__)"
+          mkdir -p /outputs/analysis/plan_probe
+          python "$SRC/scripts/analysis/plan_probe/encode_targets.py" \
+            --metadata-csv /outputs/vbvr-bench/bench_metadata.csv \
+            --base-path /outputs/vbvr-bench \
+            --out /outputs/analysis/plan_probe/targets.npz \
+            --model facebook/dinov2-large \
+            2>&1 | tee /outputs/analysis/plan_probe/encode_targets.log
+        env:
+        - name: HF_TOKEN
+          valueFrom: {secretKeyRef: {name: hf-token, key: token, optional: true}}
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        resources:
+          limits: {nvidia.com/a100: 1, cpu: "8", memory: "48Gi", ephemeral-storage: "24Gi"}
+          requests: {nvidia.com/a100: 1, cpu: "7", memory: "40Gi", ephemeral-storage: "20Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dev-shm, mountPath: /dev/shm}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
+      - name: dev-shm
+        emptyDir: {medium: Memory, sizeLimit: 8Gi}

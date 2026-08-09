@@ -1,0 +1,54 @@
+# Phase-1 probe, SHARDED. CPU-only, so it costs nothing against the GPU quota.
+#
+# The sequential runner took ~12 CPU-hours because it did every PF-0 lattice cell and every
+# permutation draw in one process. Both dimensions are embarrassingly parallel, so this runs
+# them as an Indexed Job. combine_probe.py pools the null draws, which is exactly equivalent
+# (permutation draws are exchangeable) and is checked by requiring every shard of a cell to
+# agree on the observed statistic.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: planprobe-@@STAGE@@
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: planprobe-shard, stage: "@@STAGE@@"}
+spec:
+  completions: @@N@@
+  parallelism: @@N@@
+  completionMode: Indexed
+  backoffLimit: 6
+  template:
+    metadata:
+      labels: {app: think-gen, task: planprobe-shard, stage: "@@STAGE@@"}
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: shard
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC=/outputs/planprobe-src
+          export PYTHONPATH="$SRC/src:$SRC/scripts/analysis/plan_probe"
+          export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=4
+          OUT=/outputs/analysis/plan_probe
+          mkdir -p "$OUT/shards"
+          I=${JOB_COMPLETION_INDEX}
+          @@DISPATCH@@
+          echo "shard $I -> stage=$STAGE which=${WHICH:-} centering=$CENTER rank=$RANK permshard=$PS/$PSN nperm=$NPERM"
+          python "$SRC/scripts/analysis/plan_probe/run_probe_shard.py" \
+            --features "$OUT/features.npz" \
+            --out "$OUT/shards/@@STAGE@@-$I.json" \
+            --stage "$STAGE" ${WHICH:+--which $WHICH} \
+            --centering "$CENTER" --rank "$RANK" \
+            --perm-shard "$PS" --perm-shards "$PSN" --n-perm "$NPERM"
+        env:
+        - {name: PYTHONUNBUFFERED, value: "1"}
+        resources:
+          limits: {cpu: "5", memory: "16Gi", ephemeral-storage: "8Gi"}
+          requests: {cpu: "4", memory: "14Gi", ephemeral-storage: "6Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
