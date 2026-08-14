@@ -41,7 +41,8 @@
 #                                — override to isolate a run whose source differs from an
 #                                in-flight run still importing think_gen from the PVC
 #     --no-stage                 skip re-staging source to the PVC
-#     --dry-run                  render + client-validate only
+#     --dry-run                  render + SERVER-validate only (runs admission webhooks, so it
+#                                catches a Nautilus utilization/ratio rejection without launching)
 set -euo pipefail
 
 NS="svcl-self-improve"
@@ -86,7 +87,10 @@ while [ $# -gt 0 ]; do
     --cache-root) CACHE_ROOT="$2"; shift 2 ;;
     --src-dest) SRC_DEST_ARG="$2"; shift 2 ;;
     --no-stage) STAGE=0; shift ;;
-    --dry-run) DRY="--dry-run=client"; shift ;;
+    # server-side, not client: the manifest is machine-rendered, so schema errors are unlikely,
+    # whereas the failure that actually bites is the Nautilus admission webhook rejecting the Job
+    # (account utilization, resource ratios). Only a server dry-run runs admission.
+    --dry-run) DRY="--dry-run=server"; shift ;;
     -h|--help) sed -n '2,49p' "$0"; exit 0 ;;
     *) echo "ERROR: unknown arg '$1'" >&2; exit 2 ;;
   esac

@@ -51,6 +51,16 @@ spec:
           apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
           pip install -U pip 2>&1 | tail -1
           git clone -q https://github.com/modelscope/DiffSynth-Studio.git /workspace/DiffSynth-Studio
+          # PIN to a205acb — the SAME commit the training manifests use. Unpinned, this clone
+          # tracks upstream HEAD, and upstream (diffsynth 2.1.1) made wan_video.py import
+          # `torch.nn.attention.flex_attention`, which does not exist in this image's torch 2.4.0:
+          #   ModuleNotFoundError: No module named 'torch.nn.attention.flex_attention'
+          # That killed shard 0 of the Run A eval at build_pipeline(), AFTER the cache-mode path
+          # had already verified fine. It also matters for correctness, not just importability:
+          # verify_cfg_seam() exact-anchor-checks DiffSynth's CFG structure, so a drifted version
+          # either aborts or would silently change guidance — the eval must run the trained-against
+          # code. Third unpinned-dependency failure here after transformers>=5 and opencv>=5.
+          git -C /workspace/DiffSynth-Studio checkout -q a205acb
           pip install -e /workspace/DiffSynth-Studio 2>&1 | tail -2
           # Pin transformers to 4.x: 5.x's sharding_utils imports torch.distributed.tensor.DTensor
           # (needs torch>=2.5; image is torch 2.4 -> ImportError). <5 also matches TRAINING's

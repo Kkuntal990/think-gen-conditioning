@@ -273,6 +273,19 @@ spec:
                 operator: In
                 values:
                 - @@GPU_PRODUCT@@
+              # Host denylist for nodes that hand out UNHEALTHY GPUs. node-1-3 killed Run A
+              # three times in a row (2026-08-10/11), every time with
+              #   UnexpectedAdmissionError: Allocate failed due to no healthy devices present;
+              #   cannot allocate unhealthy devices nvidia.com/a100
+              # after 1-5.5 h of successful training, i.e. the fault is intermittent, not a
+              # scheduling error we can retry our way out of. Each loss costs ~1 h of clip
+              # re-staging plus every step since the last checkpoint.
+              # Keep this list SHORT: excluding hosts shrinks a 4xA100 pool that has already
+              # cost a 16 h queue wait, so only add a node after repeated, attributed failures.
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values:
+                - node-1-3.sdsc.optiputer.net
       volumes:
       - name: outputs
         persistentVolumeClaim:

@@ -18,6 +18,175 @@ YAML, commit). Keep it concise; note only config diffs from the prior run.
 - **Result:** worked / failed + root cause
 -->
 
+## 2026-08-13 — Run A SCORED: conditioning is HEALTHY and the score is WORSE. Reasoning-hidden-state injection is a dead end.
+
+- **Goal.** Score the Run A checkpoint (32B hidden-state conditioning, the first run whose connector
+  did NOT collapse — see the 2026-08-11 entry) on VBVR-Bench with exact train/eval feature parity.
+- **Metrics (VBVR-EvalKit, 500 clips, `cv2 4.11.0` / `numpy 1.26.4` = post-repair regime, 0 error clips).**
+
+  | arm | planner | conditioning | ID | OOD | Overall | vs Run A |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | **Run A** | 32B | **hidden states + connector** | 0.6074 | 0.4625 | **0.5350** | — |
+  | plain LoRA | none | none | 0.6631 | 0.5101 | 0.5866 | **+0.0516** |
+  | Run B | 32B | plan TEXT, in training | 0.6760 | 0.5410 | 0.6085 | **+0.0735** |
+  | blind-32B | 32B | plan TEXT, eval only | 0.6638 | 0.5786 | 0.6212 | **+0.0862** |
+
+- **RESULT — DECISIVE NEGATIVE, and the most informative one yet.** Run A is **below every valid
+  comparator**, by margins outside the ~±0.039 family-clustered noise band, and **below doing
+  nothing at all** (plain LoRA, −0.0516). Damage is spread across both splits (ID −0.0557,
+  OOD −0.0476), unlike the earlier OOD-only patterns.
+- **WHY THIS ONE SETTLES IT.** Every prior conditioned run was confounded by connector collapse
+  (`between_clip_cos → ~0.99`), so a bad score could always be blamed on plumbing. Run A is the
+  first with the mechanism demonstrably WORKING — `between_clip_cos` 0.071, `effrank` 4.68 → 7.65,
+  all 10 injected blocks carrying live dose, on the strongest planner we have — and the score got
+  WORSE. Conditioning health and conditioning utility are now **decoupled**: fixing collapse does
+  not help, so collapse was never the binding constraint.
+  This corroborates two independent prior findings instead of contradicting them: the decodability
+  probe's **NO_SIGNAL** verdict (no decodable structure beyond first-frame+prompt) and the
+  incremental probe's mere **+0.0133** for hidden-over-text. A live, clip-specific but
+  UNINFORMATIVE signal is net harmful — same conclusion the s_P sweep reached.
+- **VERDICT: reasoning-hidden-state injection is a dead end.** The lever is the SIGNAL, not the
+  injection, the gate, the dropout table, or the planner scale. Text conditioning is strictly
+  better than hidden-state conditioning here (0.6085/0.6212 vs 0.5350), and eval-time text
+  injection with NO retraining (0.6212) beats everything we have trained.
+- **NOT COMPARABLE, do not cite as a Run A win:** A1/RO at 0.4997–0.5138 and the s_P sweep were
+  scored on unpinned `cv2` before the 2026-08-03 repair and were never re-scored. "Run A beats the
+  8B conditioned arms by +0.02" is NOT supported.
+- **PARITY — verified, not assumed** (this is what made the number trustworthy):
+  bench features built by the SAME manifests as Run A's training features (sed copy, only
+  name/labels + 3 data paths changed; model/`endstate`/`multi_with_final` 8 taps/two-stage/
+  thinking-budget 2048 byte-identical). 500/500 gen records, `answer_closed` **100%**;
+  500/500 caches, integrity CLEAN (verified twice), 68.9 GB; per-cache 172 MB ≈ 8×2100×5120×2 bytes
+  which independently confirms **5120-dim** features, not 4096-dim 8B; `cache_path_for` — the
+  eval's own helper — resolves for all 500 rows; ckpt `feature_mean` non-zero and identical to the
+  training banner. Eval ran in cache mode (`--vlm-cache-root`, "no VLM loaded"), so the launcher's
+  8B default was inert, and the free-gen-vs-budgeted-thinking mismatch was bypassed entirely.
+- **BUG FIXED — 3rd unpinned-dependency failure.** `k8s/job-vbvr-eval-gen-vlmcond.yaml` cloned
+  DiffSynth WITHOUT pinning, so it took upstream HEAD (2.1.1) whose `wan_video.py` imports
+  `torch.nn.attention.flex_attention` (absent in torch 2.4.0) → shard 0 died at `build_pipeline()`.
+  Now pinned to `a205acb` like the training manifests. This is a CORRECTNESS issue too, not just
+  importability: `verify_cfg_seam()` exact-anchor-checks DiffSynth's CFG structure, so a drifted
+  version either aborts or silently changes guidance. **Still unpinned elsewhere:**
+  `job-e0a-overfit`, `job-vbvr-eval`, `job-wan-1p3b-smoke`, `jupyter-dev`, `pod-vlm-overfit`.
+- **Infra:** 1 gen shard lost to a dead node (kubelet `:10250` i/o timeout); absorbed cleanly since
+  the eval skips clips whose `.mp4` exists (`if out_mp4.exists(): continue`) and `backoffLimit=24`.
+  Bench extraction resources right-sized 12 cpu/112 Gi → 4 cpu/32 Gi after measuring 125m cpu /
+  5.7 Gi actual (the 62 GiB of weights sit on the GPU; vLLM mmaps the ckpt from cephfs).
+- **Artifacts:** `/outputs/eval/vlmcond-q32ba-s24990.results.log`, 500 mp4 under
+  `/outputs/eval/vlmcond-q32ba-s24990/`, features
+  `/outputs/vbvr-bench/vlm_cache/qwen3vl32b-endstate/`, `k8s/job-bench32b-{gen,encode}.yaml`,
+  ckpt `/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-lora-q32ba/step-24990.safetensors`.
+
+## 2026-08-11 — Run A (connector on 32B features): FIRST conditioned run that does NOT collapse
+
+- **Goal.** Train the VLM→WAN connector on **Qwen3-VL-32B** hidden states (d_vlm 5120, 8 taps of
+  64 layers), one variable vs the 8B arms A1/RO which scored 0.4997–0.5138 (below plain LoRA).
+  Every prior conditioned run — LoRA, full-FT, A1, RO — ended with the connector **collapsed**
+  (`between_clip_cos → ~0.99`, i.e. conditioning identical for every clip).
+- **Config.** `launch_vlm_cond.sh --mode full --train-mode lora --gpus 4 --gpu-type a100
+  --cache-root …/qwen3vl32b-endstate-100k --name-suffix q32ba --save-steps 5000`; lr 1e-4,
+  1 epoch = 24,990 steps, N=128 latents, inject blocks 0–9, trainable 813.3M, ZeRO-2,
+  resume=bitexact. Anti-collapse stack **unchanged** from A1/RO so this is one variable:
+  `--anchor --anchor_disp_normalize --fixed_scale 0.01 --cond_dropout --cond_dropout_table default`.
+- **Metrics (`[cond-metrics]`, global step).**
+
+  | step | between_clip_cos | effrank | dose_mean | util |
+  | --- | --- | --- | --- | --- |
+  | 100 | 1.0 (init) | — | — | — |
+  | 1000 | 0.3831 | 4.68 | 0.141 | 0.0130 |
+  | 5000 (gate) | 0.0257 | 5.75 | 0.264 | 0.0156 |
+  | 13000 | 0.0572 | 7.30 | 0.476 | — |
+  | 21000 | 0.0059 | 6.16 | 0.464 | — |
+  | 24900 (final) | **0.0714** | **7.65** | 0.303–0.778 | 0.0264 |
+
+  Final also: `connector_token_norm` 69.99, anchor align −0.988 / disp −2.0 / vicreg 0.002,
+  **all 10 injected blocks carry nonzero dose** (0.14–1.33), `branch_scale` 0.01001 throughout.
+- **RESULT — the collapse is fixed.** `between_clip_cos` moved AWAY from 1.0 monotonically
+  (1.0 → 0.38 → 0.026) and `effrank` rose 4.68 → 7.65: the conditioning became *more*
+  clip-discriminative and higher-dimensional as training progressed. This is a property of the
+  **connector output**, not of the gate, so it is not an artifact of freezing the LayerScale.
+  Note post-resume readings warm up (1.0 → 0.33 → 0.05 over ~2k steps), so only settled values
+  are comparable across restarts.
+- **CORRECTION.** `--fixed_scale 0.01` **FREEZES** the per-channel LayerScale and removes it from
+  training (`train_vlm_cond.py:591` `br.scale.fill_()`, `:594` "FROZEN … not trained"). So
+  `scale_max = 0.01001` is that constant and is **NOT** evidence the branch wants more influence;
+  "raise fixed_scale next" is unsupported by this run. `dose_mean` rising 0.14 → ~0.6 with the
+  scale frozen IS meaningful — it is the connector's own output magnitude growing.
+- **CAVEAT — healthy metrics ≠ better VBVR.** A1/RO had live conditioning and still scored below
+  plain LoRA; the decodability probe found no signal beyond first-frame+prompt, and hidden adds
+  only +0.0133 over text. The eval decides. Compare ONLY against provenance-matched arms
+  (plain LoRA 0.5866, blind-32B eval-only 0.6212, Run B 0.6085) — see the 2026-08-10 entry.
+- **INFRA — 4 pod failures, all `UnexpectedAdmissionError` ("no healthy devices present; cannot
+  allocate unhealthy devices nvidia.com/a100")**: 3 on `node-1-3`, 1 on `node-2-3`, finishing on
+  `node-2-4`. So this is a **cluster-wide intermittent A100 device-health fault, not one bad node**
+  — a host denylist (added to `job-wan-ti2v-5b-vlm-cond.yaml` for node-1-3) does not fix it.
+  What contained the damage was **frequent checkpointing + bitexact resume**, validated ORGANICALLY
+  5×: losses per failure fell 4,700 → 2,300 → ~1,000 steps as the committed floor climbed
+  (5000 → 10000 → 20000). Each retry also re-stages 100k clips (~1 h) because `/localdata` is a
+  per-pod emptyDir. NOTE `SAVE_STEPS` > the failure interval risks a **livelock**: attempts 1–2
+  both died before the next commit and repeatedly resumed from the same step 5000.
+- **Throughput** ~1.9–2.1 s/it (≈3.7× the 8B conditioned runs' ~7 s/it). Memory sawtooths to
+  ~157 Gi then reclaims to ~98 Gi with restartCount 0 — that is **reclaimable page cache** from
+  streaming clips off `/localdata`, NOT a leak, and not a pre-OOM signal.
+- **Artifacts:** `/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-vlmcond-lora-q32ba/step-24990.safetensors`
+  (1.63 GB, 737 tensors = 57 connector + 680 LoRA/branch), `conditioning_metrics.jsonl`,
+  `k8s/job-wan-ti2v-5b-vlm-cond.yaml`, wandb `sccn/think-get`.
+- **BLOCKER for the eval:** no **32B** bench feature cache exists (all five under
+  `/outputs/vbvr-bench/vlm_cache/` are `qwen3vl8b-*`). `launch_vbvr_eval_vlmcond.sh` defaults to
+  8B/`planning`/free-gen thinking, which would feed **4096-dim** features to a **5120-dim**
+  connector. Needs a 32B/`endstate` bench extraction, then eval via `--vlm-cache-dir` for exact
+  train/eval parity (and no VLM loaded per shard).
+
+## 2026-08-10 — PLAN-TRAINED DiT (Run B): training on plans does NOT beat injecting them at eval
+
+- **Goal.** Remove the standing confound: every plan-vs-plain number so far was measured on a
+  DiT that had **never seen a plan in training**, making them lower bounds. Run B is the first
+  DiT trained with plans in the prompt, so it tests whether that confound was hiding a gain.
+- **Config (one variable vs the plain LoRA r32 recipe).** Only `DATASET_METADATA_PATH` differs:
+  `metadata_plan32b.csv` instead of `metadata.csv`. Everything else identical — Wan2.2-TI2V-5B,
+  LoRA r32 on `q,k,v,o,ffn.0,ffn.2`, lr 1e-4, 1 epoch, `dataset_repeat 1`, `grad_accum 1`,
+  per-GPU batch 1, 4×A100 ZeRO-2, 384×384/209, NVMe staging. 24,990 steps = one clean epoch
+  over 99,958 clips, ~11 h.
+  The plan text is **BLIND 32B** (first frame + task prompt only, `thinking_budget 2048`) — the
+  same phase-1 generate pass that fed the hidden-state caches. Composition: `--mode augmented`
+  (no quality tag; judge scores were unavailable, `score_missing: 99958`), SUMMARY-first with the
+  FINAL FRAME section dropped and a hard char cap → p90 ≈ 315 umT5 tokens, only **2** of 99,958
+  rows truncated (`text_len=512` truncates silently, so ordering matters). Regularizers
+  `--plain-frac 0.10` (10,106 rows keep the untouched prompt) and `--steps-drop-frac 0.15`
+  (10,451 rows omit KEY STEPS), which keep the model able to run plan-free for plan-CFG.
+- **Metrics (VBVR-EvalKit, 500 clips, pinned `cv2 4.11.0` / `numpy 1.26.4` → post-repair regime).**
+
+  | arm | planner | plan in training? | ID | OOD | Overall |
+  | --- | --- | --- | --- | --- | --- |
+  | plain LoRA | none | no | 0.6631 | 0.5101 | 0.5866 |
+  | blind, eval only | 8B | no | 0.6206 | 0.5403 | 0.5805 |
+  | blind, eval only | **32B** | no | 0.6638 | 0.5786 | **0.6212** |
+  | **Run B** | **32B** | **yes** | **0.6760** | **0.5410** | **0.6085** |
+  | oracle, eval only | 8B + true final frame | no | 0.7085 | 0.6325 | 0.6705 |
+
+- **RESULT — NEGATIVE against the correct comparator.** The matched arm is **blind 32B at eval
+  only (0.6212)**, not plain LoRA and not blind 8B. Run B is **-0.0127 below it**: training the
+  DiT on plans did **not** beat simply feeding the same 32B plans to the un-retrained plain LoRA.
+  Decomposed vs blind-32B: **ID +0.0122, OOD -0.0376** — plan-training traded OOD away for a
+  little ID, netting slightly negative. Both deltas sit inside the ~±0.039 family-clustered
+  noise band, so the honest verdict is **no improvement detected**, not a loss.
+  Against plain LoRA, Run B is +0.0219 — but eval-time 32B injection already earns +0.0346 with
+  **zero** retraining, so training captured *less* of the available gain.
+- **METHODOLOGICAL TRAP (cost me a wrong conclusion first).** Arms differ in **planner scale**
+  as well as in the variable under test. Comparing Run B against blind **8B** (0.5805) produced
+  a false story — "plan-training repairs the in-domain damage" — when that damage is an **8B
+  artifact**: blind-32B already has ID 0.6638 ≈ plain's 0.6631, so with a 32B planner there is
+  no ID damage to repair. **Always annotate planner provenance per arm before differencing.**
+  For the same reason the 0.6705 ceiling is **8B**-with-answer, so "% of headroom closed" is not
+  computable for 32B plans — the 32B ceiling is still unmeasured and needs the 32B oracle arm
+  (`k8s/job-oracle32b-bench-text.yaml`), as the redesign note already states.
+- **Not yet done:** the paired family-clustered significance test. Per-clip JSONs are persisted
+  for both arms, so it is runnable on CPU.
+- **Artifacts:** `/outputs/checkpoints/wan22-ti2v5b-vbvr-100k-lora-plan32b/step-24990.safetensors`
+  (161 MB), `/outputs/eval/plan32b-s24990/` (500 mp4) + `plan32b-s24990.results.log`,
+  per-clip `/outputs/tools/VBVR-EvalKit/evaluation_results/plan32b-s24990/`,
+  `k8s/job-wan-ti2v-5b-lora-plan32b.yaml`, `k8s/job-plan-metadata-100k.yaml`, wandb `sccn/think-get`.
+
 ## 2026-08-07 — A1 CONTROL: the 32B's headline gain is SCALE, but the two levers act on different splits
 
 - **Goal.** A2 raised model size (8B→32B) and thinking budget (512→2048) together, so its
