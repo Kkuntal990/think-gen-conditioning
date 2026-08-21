@@ -1,0 +1,172 @@
+# PHASE 1 of the 32B PERCEPTION extraction: vLLM-only text GENERATION (no hidden states).
+#
+# WHY A PERCEPTION ARM AT ALL (2026-08-13 pivot). Conditioning the DiT on VLM
+# *predictions* is a proven dead end here: the planner sees only (first frame, task
+# prompt) — exactly what the DiT is already conditioned on — so it can add NO information,
+# only re-expression. That is what the endstate arms measured (hidden-state Run A 0.5350 <
+# plain LoRA 0.5866) and what the decodability probe proved directly (NO_SIGNAL on all 500
+# bench clips). The pivot, following BindWeave (ICLR 2026, arXiv:2510.00438) and ELLA
+# (arXiv:2403.05135), is to stop asking the VLM to PREDICT and start asking it to PERCEIVE:
+# make the symbolic parse of the first frame explicit and bound to the task's vocabulary.
+# Wan's umT5 never sees the frame, and the first-frame VAE latent carries appearance but is
+# not a symbol table — counts, discrete identities, attributes, spatial relations, board
+# structure and noun→object binding are the gap this arm extracts.
+#
+# This manifest is a deliberate MINIMAL-DIFF copy of k8s/job-bench32b-gen.yaml: same model,
+# same sampling, same sharding, same resources, same fp8-KV/TP=1 layout. Exactly three
+# things move — the job name/labels, `--prompt-variant endstate` -> `perception`, and the
+# output directory — plus the thinking budget, which becomes an env knob (below). Anything
+# else changing here would confound the endstate-vs-perception comparison, which is the
+# only reason this job exists.
+#
+# SEPARATE OUTPUT DIR. `qwen3vl32b-perception`, never `qwen3vl32b-endstate`: the gen JSONLs
+# are APPEND-ONLY and resume by skipping clips already present, so a shared dir would not
+# error — it would silently interleave two prompt variants into one arm and label the mix
+# "endstate". A distinct dir makes that impossible.
+#
+# THINKING BUDGET IS AN ENV VAR (the one intentional new knob). 2048 is kept as the
+# default so this job is byte-equivalent to the endstate arm out of the box, but perception
+# is a DESCRIPTION task, not a reasoning task, and the budget is the obvious ablation axis
+# (0 / 512 / 2048): a long think trace may buy nothing over just reading the frame, and 0
+# would make the arm ~4x cheaper. Change the `THINKING_BUDGET` env value below (or
+# `kubectl set env`) — nothing else needs to move.
+#
+# Why a phase split at all: Qwen3-VL-32B-Thinking is ~66 GB in bf16, so vLLM and the
+# HF re-encode model CANNOT share an 80 GB card the way they do for the 8B. Phase 1
+# gives vLLM the whole GPU; phase 2 (job-vlm-extract-32b-encode.yaml) gives the HF
+# model the whole GPU. Only the generated token ids cross the boundary (a JSONL) —
+# the prompt ids and vision tensors are deterministic and recomputed in phase 2.
+#
+# TP=1 FALLBACK LAYOUT. TP=2 is faster per shard, but a 2-GPU pod needs both GPUs free
+# ON ONE NODE, and Nautilus's A100s are fragmented: shard 0 scheduled in 5 min while
+# shards 1-3 sat Pending 30+ min, which would strand 75% of the data. Single-GPU pods
+# schedule reliably (the VBVR eval placed 8 of them across 6 nodes). fp8 KV recovers
+# roughly half the concurrency TP=1 gives up -- and is safe HERE specifically because
+# this phase only emits token ids; the cached hidden states come from a separate bf16
+# HF forward in phase 2, so KV precision never reaches the saved features.
+#
+# 8 pods x 1 A100 = 8 GPUs = exactly the `a100-limit` quota. Priority 0 (no
+# priorityClassName) per the A100 lane convention. Resume-safe: the shard's JSONL is
+# append-only and already-generated clips are skipped, so a preempted pod resumes.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bench32b-perception-gen
+  namespace: svcl-self-improve
+  labels:
+    app: think-gen
+    task: bench32b-perception
+    phase: generate
+spec:
+  completions: 8
+  parallelism: 8
+  completionMode: Indexed
+  backoffLimit: 48          # preemptible; resume skips already-generated clips
+  template:
+    metadata:
+      labels:
+        app: think-gen
+        task: bench32b-perception
+        phase: generate
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: NotIn
+                values: ["alveo.sdsu.edu"]
+              - key: nvidia.com/gpu.product
+                operator: In
+                values: ["NVIDIA-A100-SXM4-80GB"]
+      containers:
+      - name: extract
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e
+          set -o pipefail
+          SRC=/outputs/think-gen-vlmcond-src-32b
+          NUM_SHARDS=8
+          POD=${JOB_COMPLETION_INDEX}
+          OUT=/outputs/vbvr-bench/vlm_cache/qwen3vl32b-perception
+          GEN_JSONL="${OUT}/_gen/tp1-shard-$(printf "%03d" ${POD}).jsonl"
+          echo "=== 32B GEN pod ${POD}/${NUM_SHARDS} on $(hostname) ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq git ffmpeg libgl1 2>&1 | tail -2
+          pip install -U pip 2>&1 | tail -1
+          pip install "vllm==0.23.0" "transformers>=4.57.1" "qwen-vl-utils>=0.0.14" \
+            accelerate "imageio[ffmpeg]" pandas pyarrow pillow 2>&1 | tail -4
+          # Stagger cold-starts: 4 pods scanning the 66GB model dir at once floods the
+          # cephfs MDS. Space the model-load phase out.
+          echo "stagger: sleeping $((POD * 45))s before model-load"
+          sleep $((POD * 45))
+          mkdir -p "${OUT}/_gen"
+          echo "=== generate shard ${POD} -> ${GEN_JSONL} ==="
+          PYTHONPATH=$SRC/src python $SRC/scripts/data/extract_vlm_features_vllm.py \
+            --phase generate --gen-jsonl "${GEN_JSONL}" \
+            --metadata-csv /outputs/vbvr-bench/bench_metadata.csv \
+            --base-path /outputs/vbvr-bench --out "${OUT}" \
+            --model-id "Qwen/Qwen3-VL-32B-Thinking" \
+            --prompt-variant perception --tap-policy multi_with_final --tap-count 8 \
+            --pool none --two-stage --prefill-tokens 16 --postgen-tokens 768 \
+            --max-new-tokens 6144 --dtype bfloat16 \
+            --thinking-budget ${THINKING_BUDGET} --reasoning-parser qwen3 \
+            --temperature 0.6 --top-p 0.95 --top-k 20 \
+            --device cuda --limit 0 \
+            --batch-size 64 --vllm-gpu-mem 0.94 \
+            --vllm-max-model-len 8192 --vllm-max-num-seqs 32 \
+            --tensor-parallel 1 --vllm-kv-cache-dtype fp8 \
+            --num-shards ${NUM_SHARDS} --shard-index ${POD} \
+            2>&1 | tee "${OUT}/gen.shard${POD}.log"
+          echo "=== 32B GEN pod ${POD} DONE ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-token
+              key: token
+              optional: true
+        # The 32B is already in the PVC HF cache from the bench arm — reuse it rather
+        # than re-downloading 66GB per pod into a node-local emptyDir.
+        - name: HF_HOME
+          value: "/outputs/cache/hf"
+        # Ablation axis (0 / 512 / 2048). 2048 = the endstate arm's value, kept as the
+        # default so the two arms differ ONLY in prompt variant unless deliberately swept.
+        # Referenced bare (`${THINKING_BUDGET}`) with no shell fallback on purpose: a
+        # deleted env entry then fails loudly in argparse instead of silently reverting.
+        - name: THINKING_BUDGET
+          value: "2048"
+        - name: VLLM_WORKER_MULTIPROC_METHOD
+          value: "spawn"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: TOKENIZERS_PARALLELISM
+          value: "false"
+        resources:
+          limits:
+            nvidia.com/a100: "1"
+            memory: "38Gi"
+            cpu: "5"
+            ephemeral-storage: "30Gi"
+          requests:
+            nvidia.com/a100: "1"
+            memory: "32Gi"
+            cpu: "4"
+            ephemeral-storage: "26Gi"
+        volumeMounts:
+        - name: outputs
+          mountPath: /outputs
+        - name: dev-shm
+          mountPath: /dev/shm
+      volumes:
+      - name: outputs
+        persistentVolumeClaim:
+          claimName: think-gen-outputs-pvc
+      - name: dev-shm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 32Gi

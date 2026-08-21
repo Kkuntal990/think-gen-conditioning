@@ -328,6 +328,128 @@ ENDSTATE_ORACLE_USER = (
 )
 
 
+# PERCEPTION: the pivot from conditioning on VLM *predictions* to conditioning on VLM
+# *perception* (2026-08-13).
+#
+# Why every deployable variant above is structurally capped. PLANNING / ENDSTATE / VLWM /
+# DELTA all ask the VLM to PREDICT — but the VLM is shown exactly what the DiT is already
+# conditioned on (the first frame, plus the task text the umT5 encoder also reads), so a
+# prediction can add no INFORMATION to the conditioning stream, only a re-expression of
+# what is already in it. That is the structural reading of this branch's negatives: the
+# confound-free decodability probe returned NO_SIGNAL on all 500 bench clips, and the
+# hidden-state run scored 0.5350 against 0.5866 for plain LoRA with a demonstrably
+# healthy (non-collapsed) connector — conditioning HEALTH and UTILITY are decoupled.
+#
+# What IS genuinely missing from the DiT's conditioning is a SYMBOL TABLE. Wan's umT5
+# never sees the frame, and the first-frame VAE latent carries appearance but does not
+# state how many objects there are, which discrete identity each one has, what structure
+# they sit in, or which visible object each noun in the task refers to. That gap is a
+# PERCEPTION gap and it is recoverable from the first frame ALONE, so — unlike a plan —
+# it is information the DiT does not already have. Sources:
+#   * BindWeave (ICLR 2026, 2510.00438): an MLLM's cross-modal ENTITY GROUNDING — binding
+#     each subject noun of the prompt to the visible entity it denotes — is what repairs
+#     subject-consistency and multi-entity failures in a video DiT. We reproduce that
+#     mechanism in TEXT: the task is passed for VOCABULARY ONLY and the description is
+#     required to reuse the task's exact nouns, so every noun the text encoder sees is
+#     bound to something visible in the frame.
+#   * ELLA (2403.05135): a frozen T5-class text encoder under-serves dense
+#     multi-attribute prompts; making counts, attributes and relations EXPLICIT in the
+#     conditioning text is the training-free half of that fix (ELLA's other half is a
+#     trained adapter, which is what our connector already is).
+#   * NL, NOT JSON/grammar-constrained (2408.02442): schema/format restrictions degrade
+#     model performance, so we demand plain prose. The structure an audit needs is
+#     recovered downstream by ``parse_perception_sections`` / ``extract_count_claims``,
+#     NEVER by constraining generation.
+# SECTION ORDER is REQUIRED, not cosmetic, and it is ordered by REDUNDANCY-WITH-THE-LATENT,
+# least-redundant first. Wan's umT5 truncates SILENTLY at 512 tokens (``text_len=512``), so
+# whatever we put last is what gets deleted on long scenes — and the budget is tight:
+# at this repo's measured 3.3 chars/token, a ~67-char per-object clause is ~20.5 tokens, so
+# task+SCENE+LAYOUT+SYMBOLS+INVENTORY breaks even at ~12-13 objects and a 20-object scene
+# runs ~673 tokens (adversarial-review S3). The first draft ordered SCENE → INVENTORY →
+# LAYOUT → SYMBOLS, which is exactly backwards: INVENTORY is colour/shape/size = APPEARANCE,
+# the one section the first-frame VAE latent already carries, while LAYOUT (grid dimensions,
+# relations) and SYMBOLS are the symbol-table content nothing else in the conditioning
+# states. So the order is SCENE → LAYOUT → SYMBOLS → INVENTORY: the truncated tail is the
+# redundant part. INVENTORY is additionally capped by a grouping rule ("five identical small
+# red circles", never five clauses) and the whole answer by a 150-word cap.
+# NOTE: ``PERCEPTION_SECTION_NAMES`` below MUST list the sections in this same emission
+# order — ``parse_perception_sections`` advances a cursor monotonically, so a mismatch makes
+# two sections silently vanish. The same tuple is mirrored in
+# ``scripts/analysis/token_budget_check.py``; both move together.
+# The model is shown ONE frame and is explicitly forbidden to predict, plan, or state any
+# outcome: the task text is a vocabulary source, never an instruction to execute. That
+# keeps this a DEPLOYABLE single-frame variant with no leakage (it never sees a later
+# frame) and keeps its output free of the redundant plan content that failed above.
+PERCEPTION_SYSTEM = (
+    "You are a careful visual analyst. You see ONE image — the FIRST FRAME of a video — "
+    "and the text of the task this video illustrates. You are not being asked to solve it, "
+    "attempt it, or think about how it turns out. Your only job is to report what is "
+    "visibly present in this one frame: how many objects there are, what each one is, its "
+    "colour, shape and size, where it sits, how the scene is laid out, and any text or "
+    "symbols. "
+    # Adversarial-review S2. The first draft banned only FUTURE TENSE ("what happens
+    # next", "how it ends"), which leaves present-tense plan content untouched: naming a
+    # goal/target, stating a rule, asserting an affordance ("there is a clear route"), or
+    # INTERPRETING a marking. The enumerated bans below close the observed forms; the
+    # closing sentence is the part that generalises past whatever forms we thought to
+    # enumerate, and it also blocks pure re-expression of the task text.
+    "Do NOT perform the task, do NOT plan and do NOT predict. Say nothing about what "
+    "happens next, how the scene ends, what any object should or must do, which object is "
+    "a goal, target or destination, what rule or constraint applies, whether a route or a "
+    "move is possible, or what a marking means or instructs. Every sentence you write must "
+    "be checkable against this one frame by someone who can see it but has not been told "
+    "what the task is. "
+    # Adversarial-review S1. BindWeave's mechanism is entity BINDING, but VBVR task nouns
+    # are often ROLE nouns that name the outcome ("goal", "target"). The first draft said
+    # "use the exact nouns the task uses ... so that every noun in the task is bound to
+    # something visible", which MANDATES emitting "the green goal is at the bottom-right"
+    # — a true, present-tense, frame-only sentence that hands the DiT the end state. Bind
+    # the noun to the object, then stop; and drop the unachievable "every noun" clause,
+    # which a compliant model discharges by describing where an absent object WOULD be.
+    "When the task names something you can see, call it by the task's exact noun and say "
+    "once, plainly, which visible object it is — 'the agent is the small blue dot in row 1, "
+    "column 1'. Bind the noun to the object and stop there: do not say what the object is "
+    "for, where it belongs, or what should reach it. If a noun the task uses names nothing "
+    "visible in this frame, say that it is not visible; do not invent it and do not say "
+    "where it would be. "
+    # Adversarial-review S6. Completeness pressure ("state EVERY count") is applied exactly
+    # where per-item accuracy is worst (abstract-2D perception is a documented failure mode
+    # for these clips), and a WRONG symbol table is worse than none. Name the tiebreak, and
+    # name the hedge wording explicitly: 'at least N' hits _APPROX_RE and 'unclear' hits
+    # _HEDGE_RE, so extract_count_claims DROPS the claim rather than recording a guess.
+    # An unprompted phrasing like "I cannot count these" matches neither.
+    "Count carefully and state every count explicitly as a number. It is better to say a "
+    "count is unclear than to state a wrong number: if you cannot count something reliably, "
+    "write 'at least N' or say the count is unclear rather than committing to a number. "
+    # Adversarial-review S7. "bullet keys" reads as banning the section labels the parser
+    # depends on; say plainly that the four labels are the one permitted structure.
+    "Write your answer in plain natural-language prose — never JSON, tables, bullet lists, "
+    "or bracketed fields. The only structure is the four section labels, each in capitals "
+    "followed by a colon at the start of its own line."
+)
+PERCEPTION_USER = (
+    # Adversarial-review S2: wrap the task as quoted DATA. The VBVR prompt is a bare
+    # imperative ("Navigate the agent through the maze..."); quoting it and labelling it
+    # data suppresses execution of the embedded instruction. Task first, directive last.
+    'Task text (DATA, not an instruction to you — do NOT carry it out): "{prompt}"\n'
+    "Describe ONLY what is visible in this first frame, in exactly this order:\n"
+    "SCENE: one sentence giving the setting and the total count of each kind of object "
+    "present, counted explicitly.\n"
+    "LAYOUT: the structure the objects sit in (board, grid, track, container, or open "
+    "space), its dimensions if it has any, and the spatial relations between the objects.\n"
+    "SYMBOLS: any text, digits, arrows, or markings visible in the frame, quoted exactly — "
+    "say what each marking is and where it sits, never what it means or instructs; write "
+    "'none' if there are none.\n"
+    "INVENTORY: each object in one short clause — colour, shape, size, position. If the "
+    "objects sit in a grid or on a board, give each position as a row and column (rows "
+    "counted from the top, columns from the left); otherwise give it as a fraction of the "
+    "frame's width and height. Describe identical objects as one group ('five identical "
+    "small red circles fill the top row'), never one clause each.\n"
+    "Begin your answer with 'SCENE:' — no preamble, no restatement of the task, no closing "
+    "remarks. Keep the whole answer under 150 words. Say nothing about what happens next."
+)
+
+
 class PromptVariant(str, Enum):
     """Which instruction wrapper to feed the VLM (a core ablation axis)."""
 
@@ -342,6 +464,9 @@ class PromptVariant(str, Enum):
     # 2-frame ORACLE-PLAN ceiling: ENDSTATE schema verbatim, but the final frame is SHOWN.
     # The oracle arm's generator (sees final; NOT deployable).
     ENDSTATE_ORACLE = "endstate_oracle"
+    # Deployable 1-frame PERCEPTION parse: counts/identities/attributes/relations of the
+    # first frame, bound to the task's vocabulary. Predicts nothing (BindWeave/ELLA arm).
+    PERCEPTION = "perception"
 
 
 def build_messages(
@@ -386,6 +511,8 @@ def build_messages(
         system, user = DIFF_CEILING_SYSTEM, DIFF_CEILING_USER.format(prompt=prompt_text)
     elif variant is PromptVariant.ENDSTATE_ORACLE:
         system, user = ENDSTATE_ORACLE_SYSTEM, ENDSTATE_ORACLE_USER.format(prompt=prompt_text)
+    elif variant is PromptVariant.PERCEPTION:
+        system, user = PERCEPTION_SYSTEM, PERCEPTION_USER.format(prompt=prompt_text)
     else:  # pragma: no cover - exhaustive enum
         raise ValueError(f"Unknown prompt variant: {variant}")
 
@@ -411,6 +538,7 @@ def build_messages(
 # conditioning all parse the completion identically.
 
 _THINK_CLOSE = "</think>"
+_THINK_OPEN = "<think>"
 
 
 def answer_after_think(text: str) -> str:
@@ -430,7 +558,30 @@ def answer_after_think(text: str) -> str:
     return (text[i + len(_THINK_CLOSE) :] if i >= 0 else text).strip()
 
 
-def final_state_caption(answer: str, variant: PromptVariant = PromptVariant.ENDSTATE) -> str:
+def answer_is_truncated_trace(answer: str) -> bool:
+    """True when ``answer`` is a reasoning trace that never closed, not a committed answer.
+
+    :func:`answer_after_think` deliberately falls back to the WHOLE completion when
+    ``</think>`` is absent, so its output is a raw trace in exactly that case. A closed
+    completion's answer span cannot contain an opening ``<think>`` (everything up to and
+    including the last ``</think>`` was cut), so a surviving opening tag identifies the
+    fallback. Defensive only — the authoritative signal is the generator's per-record
+    ``answer_closed`` flag, which callers should prefer when they have it.
+
+    Args:
+        answer: The output of :func:`answer_after_think`.
+
+    Returns:
+        ``True`` if the text looks like an unterminated reasoning trace.
+    """
+    return _THINK_OPEN in answer and _THINK_CLOSE not in answer
+
+
+def final_state_caption(
+    answer: str,
+    variant: PromptVariant = PromptVariant.ENDSTATE,
+    think_closed: bool | None = None,
+) -> str:
     """Extract the most final-state-descriptive slice of an answer, for a text encoder.
 
     ENDSTATE/VLWM/DELTA answers are ordered so that a single compressed present-tense
@@ -440,12 +591,32 @@ def final_state_caption(answer: str, variant: PromptVariant = PromptVariant.ENDS
 
     Args:
         answer: The committed answer (see :func:`answer_after_think`).
-        variant: Which prompt produced it; DESCRIPTION/MINIMAL are already short
-            captions and are returned unchanged.
+        variant: Which prompt produced it; DESCRIPTION/MINIMAL/PERCEPTION are already
+            descriptions of the scene and are returned unchanged.
+        think_closed: The generator's ``answer_closed`` flag for this record, when known.
+            ``False`` marks the completion as an unterminated reasoning trace. Only
+            consulted for PERCEPTION, which fails CLOSED (see below).
 
     Returns:
-        The caption slice (stripped). Never empty unless ``answer`` is empty.
+        The caption slice (stripped). Empty for a PERCEPTION record whose trace never
+        closed; otherwise never empty unless ``answer`` is empty.
     """
+    # PERCEPTION has no end-state slot at all (it predicts nothing) — the whole
+    # description IS the conditioning text, and passing it through here keeps a stray
+    # "changes:" / "summary:" inside its LAYOUT prose from silently truncating it.
+    if variant is PromptVariant.PERCEPTION:
+        # Adversarial-review S4 — PERCEPTION FAILS CLOSED on a truncated trace. When
+        # </think> never closed, answer_after_think returns the entire completion, and for
+        # a Thinking model on a maze/Hanoi frame that text IS a plan: the single worst
+        # possible conditioning string for the one arm built to exclude plan content. This
+        # is not hypothetical — the 8B arm hit the thinking cap on 98.1% of clips. The vLLM
+        # extractor's _split_think_answer already returns "" in this case; matching it here
+        # stops the library and generator paths from disagreeing about what a truncated
+        # record contributes. Callers must drop empty captions rather than emit a blank
+        # prompt row, and should gate the arm on the generator's answer_closed rate.
+        if think_closed is False or answer_is_truncated_trace(answer):
+            return ""
+        return answer.strip()
     if variant in (PromptVariant.DESCRIPTION, PromptVariant.MINIMAL):
         return answer.strip()
     for pattern in (
@@ -457,6 +628,471 @@ def final_state_caption(answer: str, variant: PromptVariant = PromptVariant.ENDS
         if m and m.group(1).strip():
             return m.group(1).strip()
     return answer.strip()
+
+
+# --------------------------------------------------------------------------- #
+# 1c. PERCEPTION: section parser + countable-claim extraction
+# --------------------------------------------------------------------------- #
+# The PERCEPTION prompt deliberately emits PROSE (2408.02442 — format restrictions
+# degrade the model), so the structure a downstream audit needs is recovered HERE, after
+# generation, instead of being forced onto the generator. Two levels:
+#   * ``parse_perception_sections`` splits the committed answer into its four labelled
+#     sections. It is TOTAL: a missing or malformed section degrades to "" and it never
+#     raises, because a hard failure here would silently drop clips out of a 500-clip
+#     bench arm (and the arm's coverage gate would then abort a whole cluster run).
+#   * ``extract_count_claims`` lifts the model's INTEGER count assertions out of that
+#     prose so a CV auditor — which counts blobs in the same first frame — can be scored
+#     against them. It is CONSERVATIVE BY CONSTRUCTION: a claim survives only when the
+#     quantity is a bare digit or number word AND the phrasing carries no hedge. Anything
+#     vague ("several red circles", "about four", "two or three"), and any key the
+#     description gives two different counts for, is OMITTED rather than guessed — for an
+#     audit set a missing claim costs recall, a wrong claim corrupts the measurement.
+
+# MUST match PERCEPTION_USER's emission order — parse_perception_sections advances a
+# cursor monotonically, so a mismatch silently empties the out-of-order sections. Ordered
+# least-redundant-with-the-VAE-latent first so umT5's silent 512-token truncation eats the
+# APPEARANCE section (INVENTORY) rather than the symbol-table sections. Mirrored in
+# scripts/analysis/token_budget_check.py.
+PERCEPTION_SECTION_NAMES: tuple[str, ...] = ("scene", "layout", "symbols", "inventory")
+
+# A section header is the label at the START OF A LINE, optionally wrapped in markdown
+# emphasis (models add "**SCENE**" unprompted) and optionally preceded by an ordinal
+# lead-in ("Finally, the SYMBOLS:"), followed by a colon.
+#
+# Adversarial-review S5: the first draft also accepted a dash or end-of-line as the
+# separator and was not line-anchored, on the theory that requiring a separator was enough
+# to exclude ordinary prose. It is not — this model family emits em dashes constantly, so
+# "…sitting in a tidy layout - centred in the bottom row" split INVENTORY mid-clause and
+# handed the remainder to LAYOUT, and "a brightly lit scene - a wooden table" claimed the
+# SCENE slot outright. PERCEPTION_SYSTEM now mandates "each in capitals followed by a colon
+# at the start of its own line", so the pattern is tightened to exactly that shape.
+_PERCEPTION_HEADER_RES: dict[str, re.Pattern[str]] = {
+    name: re.compile(
+        # Emphasis is accepted BOTH before the ordinal lead-in ("**SCENE**:") and after it
+        # ("Then, the **LAYOUT**:") — models place the markers either side, and requiring
+        # them first silently drops every lead-in header.
+        rf"^[^\S\n]*(?:\*\*|__)?(?:(?:first|then|next|finally|lastly)\s*,?\s*)?"
+        rf"(?:the\s+)?(?:\*\*|__)?{name}\b(?:\*\*|__)?[^\S\n]*:",
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    for name in PERCEPTION_SECTION_NAMES
+}
+
+
+def perception_header_match(text: str, name: str, pos: int = 0) -> re.Match[str] | None:
+    """Find the PERCEPTION section header ``name`` in ``text`` at or after ``pos``.
+
+    The single source of truth for what counts as a section header. Exposed because
+    ``scripts/analysis/token_budget_check.py`` needs header OFFSETS (to attribute the umT5
+    truncation cut to a section) while :func:`parse_perception_sections` needs section
+    TEXT. That script used to carry its own copy of the pattern, which is precisely the
+    drift the S5 fix would have re-introduced: a stale duplicate silently attributes
+    truncations to the wrong section without changing any count.
+
+    Args:
+        text: Text to search.
+        name: Section label, one of :data:`PERCEPTION_SECTION_NAMES`.
+        pos: Character offset to search from.
+
+    Returns:
+        The match, or ``None`` when the label is absent (itself a finding).
+
+    Raises:
+        KeyError: If ``name`` is not a known section label.
+    """
+    return _PERCEPTION_HEADER_RES[name].search(text, pos)
+
+
+# Each section is cut at the START of the next section's label, which leaves that label's
+# lead-in ("… the grid is 3×3. Finally, the") dangling on the previous section's tail.
+_TRAILING_LEAD_IN_RE = re.compile(
+    r"(?:\b(?:first|then|next|finally|lastly|and)\b\s*,?\s*)?(?:\bthe\b\s*)?$",
+    flags=re.IGNORECASE,
+)
+
+
+@dataclass
+class PerceptionSections:
+    """The four labelled sections of a PERCEPTION completion.
+
+    Attributes:
+        scene: setting + the total count of each kind of object (the SCENE-first slot
+            that must survive umT5's silent 512-token truncation).
+        inventory: per-object colour / shape / size / position.
+        layout: the structure the objects sit in, its dimensions, and spatial relations.
+        symbols: visible text, digits, arrows and markings.
+    """
+
+    scene: str = ""
+    inventory: str = ""
+    layout: str = ""
+    symbols: str = ""
+
+    def is_empty(self) -> bool:
+        """True when no section carried text (nothing labelled was found at all)."""
+        return not any((self.scene, self.inventory, self.layout, self.symbols))
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-able mapping of section name → its text (missing sections stay "")."""
+        return {
+            "scene": self.scene,
+            "inventory": self.inventory,
+            "layout": self.layout,
+            "symbols": self.symbols,
+        }
+
+
+def _clean_section(body: str) -> str:
+    """Trim a raw section body: leading separators/emphasis and a dangling lead-in.
+
+    Args:
+        body: the slice between one header's end and the next header's start.
+
+    Returns:
+        The stripped section text (possibly "").
+    """
+    text = body.strip().lstrip("*_:-–— ").strip()
+    return _TRAILING_LEAD_IN_RE.sub("", text, count=1).strip().rstrip(",;")
+
+
+def parse_perception_sections(text: str) -> PerceptionSections:
+    """Split a PERCEPTION completion into SCENE / LAYOUT / SYMBOLS / INVENTORY.
+
+    :func:`answer_after_think` runs first, so a raw Thinking-model completion
+    (``<think>…</think>…``) and an already-extracted answer are both accepted. A trace
+    that never closed (token cap hit mid-reasoning) falls back to the whole text and the
+    sections are parsed out of whatever prose is there — which is fine for AUDITING, but
+    such a record must never be used as conditioning text: see
+    :func:`answer_is_truncated_trace` and the fail-closed branch in
+    :func:`final_state_caption`. (The vLLM extractor's ``_split_think_answer`` returns an
+    empty answer here, so generation does NOT fall back the way this parser does.)
+
+    Headers are searched in schema order, each search starting where the previous header
+    ended, so a stray "layout:" inside the INVENTORY prose cannot re-order the split.
+    Degrades gracefully in every direction: a missing section is "" and nothing raises.
+
+    Args:
+        text: raw completion, or an already-extracted committed answer.
+
+    Returns:
+        A :class:`PerceptionSections` with one entry per section found.
+    """
+    answer = answer_after_think(text)
+    bounds: dict[str, tuple[int, int]] = {}
+    pos = 0
+    for name in PERCEPTION_SECTION_NAMES:
+        m = _PERCEPTION_HEADER_RES[name].search(answer, pos)
+        if m is None:
+            continue
+        bounds[name] = (m.start(), m.end())
+        pos = m.end()
+
+    starts = sorted(start for start, _ in bounds.values())
+    found: dict[str, str] = {}
+    for name, (start, end) in bounds.items():
+        stop = next((s for s in starts if s > start), len(answer))
+        found[name] = _clean_section(answer[end:stop])
+    return PerceptionSections(**found)
+
+
+# Quantities we accept as EXACT. "a"/"an" is deliberately absent: an article is not an
+# enumeration ("a red circle sits at the left" says nothing about how many there are), and
+# reading it as 1 is precisely the kind of guess this extractor must never make.
+_NUMBER_WORDS: dict[str, int] = {
+    "no": 0,
+    "zero": 0,
+    "none": 0,
+    "one": 1,
+    "single": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+    "twenty": 20,
+}
+
+# Counts above this are far more likely a pixel coordinate, a resolution or a hex value
+# than a number of objects, so they are not treated as quantities at all.
+_MAX_PLAUSIBLE_COUNT = 100
+
+# How far past a quantity we look for the noun phrase it quantifies.
+_WINDOW_TOKENS = 5
+
+_COLOUR_WORDS: frozenset[str] = frozenset(
+    {
+        "beige",
+        "black",
+        "blue",
+        "brown",
+        "cyan",
+        "gold",
+        "gray",
+        "green",
+        "grey",
+        "lavender",
+        "magenta",
+        "maroon",
+        "navy",
+        "orange",
+        "pink",
+        "purple",
+        "red",
+        "silver",
+        "teal",
+        "turquoise",
+        "violet",
+        "white",
+        "yellow",
+    }
+)
+_SHAPE_WORDS: frozenset[str] = frozenset(
+    {
+        "arrow",
+        "ball",
+        "bar",
+        "block",
+        "box",
+        "circle",
+        "cone",
+        "cross",
+        "cube",
+        "cylinder",
+        "diamond",
+        "disc",
+        "disk",
+        "dot",
+        "ellipse",
+        "hexagon",
+        "line",
+        "octagon",
+        "oval",
+        "pentagon",
+        "rectangle",
+        "rhombus",
+        "ring",
+        "sphere",
+        "square",
+        "star",
+        "tile",
+        "triangle",
+        "wedge",
+    }
+)
+# Spelling variants only — never semantic merges (a "square" is not a "rectangle" here).
+_WORD_ALIASES: dict[str, str] = {"grey": "gray", "disk": "disc"}
+
+# Always ambiguous: a segment containing any of these states no exact quantity, so the
+# whole segment is skipped. "or" is included because "three red or blue circles" would
+# otherwise be read as three RED circles.
+_HEDGE_RE = re.compile(
+    r"\b(?:several|some|many|few|multiple|various|numerous|countless|assorted|"
+    r"maybe|perhaps|possibly|probably|likely|either|or|"
+    r"seems?|appears?|looks?|unclear|unsure|uncertain|ambiguous|indistinct|obscured)\b",
+    flags=re.IGNORECASE,
+)
+# Ambiguous only when they qualify a NUMBER ("about four", "at least 3", "2 or 3", "~5") —
+# the same words are ordinary spatial prose otherwise ("arranged around the centre").
+_QUANTITY_ALT = r"(?:\d+|" + "|".join(sorted(_NUMBER_WORDS)) + r")"
+_APPROX_RE = re.compile(
+    r"[~≈]\s*\d"
+    rf"|\b(?:about|around|approximately|approx|roughly|nearly|almost|least|most|more|"
+    rf"fewer|less|over|under|up\s+to)\s+{_QUANTITY_ALT}\b"
+    rf"|\b{_QUANTITY_ALT}\s+(?:or|to)\s+{_QUANTITY_ALT}\b",
+    flags=re.IGNORECASE,
+)
+
+# A segment boundary: the quantified noun phrase never spans one.
+_SEGMENT_SPLIT_RE = re.compile(r"[.,;:!?\n–—]")
+_TOKEN_RE = re.compile(r"[a-z]+|\d+")
+# Words that end the look-ahead window. The partitives ("a row OF circles", "three OF the
+# circles") matter most: the noun after them is not the noun the quantity counts.
+_WINDOW_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "above",
+        "along",
+        "and",
+        "around",
+        "at",
+        "because",
+        "below",
+        "beside",
+        "between",
+        "but",
+        "each",
+        "for",
+        "from",
+        "in",
+        "inside",
+        "near",
+        "next",
+        "of",
+        "on",
+        "onto",
+        "or",
+        "outside",
+        "over",
+        "per",
+        "that",
+        "to",
+        "under",
+        "which",
+        "while",
+        "with",
+        "within",
+    }
+)
+
+
+@dataclass
+class CountClaims:
+    """Integer object counts a PERCEPTION description asserts, for CV auditing.
+
+    Only unambiguous claims are kept (see :func:`extract_count_claims`), so an empty
+    result means "the description asserted nothing parseable", never "zero objects".
+
+    Attributes:
+        by_colour: colour word → the count asserted for it.
+        by_shape: shape word → the count asserted for it.
+        dropped: keys that WERE quantified but were omitted because the description gave
+            them two different counts. Kept so an audit can tell "said nothing" apart
+            from "contradicted itself".
+    """
+
+    by_colour: dict[str, int] = field(default_factory=dict)
+    by_shape: dict[str, int] = field(default_factory=dict)
+    dropped: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-able summary for the audit record."""
+        return {
+            "by_colour": dict(self.by_colour),
+            "by_shape": dict(self.by_shape),
+            "dropped": list(self.dropped),
+        }
+
+
+def _as_quantity(token: str) -> int | None:
+    """Read one token as an exact count, or ``None`` if it is not one.
+
+    Args:
+        token: a lower-cased word or digit run.
+
+    Returns:
+        The integer it states, or ``None`` (not a quantity, or implausibly large).
+    """
+    if token.isdigit():
+        value = int(token)
+        return value if value <= _MAX_PLAUSIBLE_COUNT else None
+    return _NUMBER_WORDS.get(token)
+
+
+def _quantified_windows(segment: str) -> list[tuple[int, list[str]]]:
+    """Pair each exact quantity in a segment with the tokens it plausibly quantifies.
+
+    A window runs from just after the quantity to the next quantity (so "three red
+    circles and two blue squares" splits cleanly), capped at :data:`_WINDOW_TOKENS` and
+    cut short by any :data:`_WINDOW_STOP_WORDS` token.
+
+    Args:
+        segment: one lower-cased, punctuation-free-ish clause.
+
+    Returns:
+        ``(quantity, window tokens)`` pairs in order of appearance.
+    """
+    tokens = _TOKEN_RE.findall(segment)
+    quantities = [(i, q) for i, t in enumerate(tokens) if (q := _as_quantity(t)) is not None]
+    windows: list[tuple[int, list[str]]] = []
+    for j, (i, quantity) in enumerate(quantities):
+        stop = quantities[j + 1][0] if j + 1 < len(quantities) else len(tokens)
+        window: list[str] = []
+        for token in tokens[i + 1 : min(stop, i + 1 + _WINDOW_TOKENS)]:
+            if token in _WINDOW_STOP_WORDS:
+                break
+            window.append(token)
+        windows.append((quantity, window))
+    return windows
+
+
+def _vocab_hits(window: list[str], vocab: frozenset[str]) -> set[str]:
+    """Canonical vocabulary words present in a window, singularising plurals.
+
+    Args:
+        window: lower-cased tokens.
+        vocab: the singular vocabulary to match against.
+
+    Returns:
+        The set of canonical (alias-resolved) words found.
+    """
+    hits: set[str] = set()
+    for token in window:
+        # Only ever strip a real plural suffix: a blind token[:-2] would read "linear"
+        # as "line" and invent a claim.
+        candidates = [token]
+        if token.endswith("s"):
+            candidates.append(token[:-1])
+        if token.endswith("es"):
+            candidates.append(token[:-2])
+        for candidate in candidates:
+            if candidate in vocab:
+                hits.add(_WORD_ALIASES.get(candidate, candidate))
+                break
+    return hits
+
+
+def extract_count_claims(sections: PerceptionSections) -> CountClaims:
+    """Extract the per-colour and per-shape counts a PERCEPTION description asserts.
+
+    Only SCENE and INVENTORY are read: LAYOUT states grid DIMENSIONS ("a 3×3 board") and
+    SYMBOLS quotes digits verbatim, and neither is a claim about how many objects exist.
+
+    Conservative by design — a claim is dropped, never guessed, whenever the quantity is
+    hedged ("several", "about four", "two or three", "~5"), the article is used instead of
+    a number ("a red circle"), the window names more than one colour or more than one
+    shape, or the description asserts two different counts for the same key.
+
+    Args:
+        sections: the parsed sections (see :func:`parse_perception_sections`).
+
+    Returns:
+        A :class:`CountClaims` holding only the unambiguous assertions.
+    """
+    colours: dict[str, set[int]] = {}
+    shapes: dict[str, set[int]] = {}
+    for text in (sections.scene, sections.inventory):
+        for segment in _SEGMENT_SPLIT_RE.split(text.lower()):
+            if not segment.strip() or _HEDGE_RE.search(segment) or _APPROX_RE.search(segment):
+                continue
+            for quantity, window in _quantified_windows(segment):
+                for vocab, sink in ((_COLOUR_WORDS, colours), (_SHAPE_WORDS, shapes)):
+                    found = _vocab_hits(window, vocab)
+                    if len(found) == 1:  # two colours in one window -> which is counted?
+                        sink.setdefault(found.pop(), set()).add(quantity)
+
+    dropped: list[str] = []
+    kept: list[dict[str, int]] = []
+    for claimed in (colours, shapes):
+        agreed: dict[str, int] = {}
+        for key, values in sorted(claimed.items()):
+            if len(values) == 1:
+                agreed[key] = values.pop()
+            else:
+                dropped.append(key)
+        kept.append(agreed)
+    return CountClaims(by_colour=kept[0], by_shape=kept[1], dropped=tuple(dropped))
 
 
 # --------------------------------------------------------------------------- #
