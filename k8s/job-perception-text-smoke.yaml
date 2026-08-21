@@ -1,0 +1,129 @@
+# SMOKE of job-perception-text.yaml: 1 GPU, LIMIT rows, ISOLATED output dir so it can
+# never be mistaken for (or merged into) the real 100k extraction. Gate the full run on
+# this: read the answers for plan leakage, run token_budget_check.py for umT5 overflow,
+# and parse_perception_sections for section recovery.
+# Generate VLM PERCEPTION TEXT for the ~100k VBVR training clips (the perception arm).
+#
+# The pivot (2026-08-21). Conditioning on VLM PREDICTIONS is a measured dead end: the VLM
+# is shown exactly what the DiT already has (first frame + task text), so a prediction adds
+# no INFORMATION, only re-expression, and Run A scored 0.5350 against 0.5866 for plain LoRA
+# with a demonstrably healthy connector. What IS missing from Wan's conditioning is a
+# SYMBOL TABLE of the first frame — counts, discrete identities, grid coordinates,
+# relations, symbols — which umT5 never sees and the first-frame VAE latent does not state.
+# That is what --prompt-variant perception extracts (BindWeave 2510.00438 / ELLA 2403.05135).
+#
+# PLANNER SCALE IS 32B, DELIBERATELY. The arms this must beat are blind-32B (0.6212) and
+# Run B (0.6085), both 32B. Extracting perception with the 8B default would reproduce the
+# exact provenance trap that manufactured a false finding on 2026-08-10 — arms differing in
+# planner scale as well as in the variable under test. Do not "save time" by dropping to 8B.
+#
+# TEXT ONLY — no hidden-state caches (those are the disproven channel). Output is ~KB/clip.
+#
+# INDEXED Job: each pod takes `--shard-index $JOB_COMPLETION_INDEX --num-shards ${NUM_SHARDS}`.
+# `parallelism` is set BELOW `completions` so the job runs in waves and never claims more
+# than its share of the 8-A100 quota while another training job holds the rest.
+# Each shard APPENDS its own JSONL and skips clips already written, so a preempted pod
+# resumes instead of restarting — backoffLimit is generous on purpose.
+#
+# A100 lane: resource key `nvidia.com/a100`, nodeAffinity NVIDIA-A100-SXM4-80GB ONLY (no
+# PCIe) plus the alveo.sdsu.edu exclusion (stuck cephfs node), and NO priorityClassName
+# (priority 0 / admitted; `opportunistic` is H100-ONLY and must never appear here).
+# NO tolerations of any kind (admin policy). Reads staged source from an ISOLATED PVC dir
+# (/outputs/perception-src), never the shared training source.
+#
+# SMOKE FIRST. Set LIMIT to a few hundred and NUM_SHARDS/completions/parallelism to 1, then
+# read the output for (a) plan leakage, (b) umT5 token overflow, (c) section parseability,
+# before committing 100k clips of GPU. scripts/analysis/token_budget_check.py is the gate.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: perception-text-smoke
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: perception-text-smoke}
+spec:
+  completionMode: Indexed
+  completions: 1
+  parallelism: 1
+  backoffLimit: 1          # preemptible + resumable: retries pick up mid-shard
+  template:
+    metadata:
+      labels: {app: think-gen, task: perception-text-smoke}
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: gen
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC="${SRC_DIR:-/outputs/decode-probe-v2-src}"
+          export PYTHONPATH="$SRC/src:$SRC/scripts/data"
+          export PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false
+          export VLLM_WORKER_MULTIPROC_METHOD=spawn
+          SHARD="${JOB_COMPLETION_INDEX:-0}"
+          echo "=== perception-text shard $SHARD/${NUM_SHARDS} on $(hostname) ==="
+          nvidia-smi -L || true
+          apt-get update -qq && apt-get install -y -qq ffmpeg libgl1 2>&1 | tail -1
+          pip install -U pip 2>&1 | tail -1
+          pip install "vllm==0.23.0" "transformers>=4.57.1" "qwen-vl-utils>=0.0.14" \
+            "imageio[ffmpeg]" pillow 2>&1 | tail -3
+          # preflight: weights must already be on the PVC under HF_HOME (no slow download)
+          ls -d "$HF_HOME"/hub/models--*Qwen3-VL-32B* >/dev/null 2>&1 \
+            && echo "[preflight] Qwen3-VL-32B cached" \
+            || echo "!!! [preflight WARN] Qwen3-VL-32B NOT under $HF_HOME — may download"
+          python "$SRC/scripts/data/generate_plan_text.py" \
+            --metadata-csv "${METADATA_CSV}" \
+            --base-path "${BASE_PATH}" \
+            --out "${OUT_DIR}" \
+            --prompt-variant "${PROMPT_VARIANT}" \
+            --model-id "${MODEL_ID}" \
+            --shard-index "$SHARD" --num-shards "${NUM_SHARDS}" \
+            --limit "${LIMIT}" \
+            --decode-workers "${DECODE_WORKERS}" \
+            --frame-max-side "${FRAME_MAX_SIDE}" \
+            --thinking-budget "${THINKING_BUDGET}" --reasoning-parser qwen3 \
+            --temperature 0.6 --top-p 0.95 --top-k 20 --max-new-tokens "${MAX_NEW_TOKENS}" \
+            --batch-size "${BATCH_SIZE}" \
+            --vllm-gpu-mem "${VLLM_GPU_MEM}" --vllm-max-model-len "${MAX_MODEL_LEN}" \
+            --vllm-max-num-seqs "${BATCH_SIZE}"
+          echo "=== PERCEPTION_TEXT_JOB_DONE shard $SHARD ==="
+        env:
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef: {name: hf-token, key: token, optional: true}
+        - {name: HF_HOME, value: "/outputs/cache/hf"}
+        - {name: SRC_DIR, value: "/outputs/perception-src"}
+        - {name: METADATA_CSV, value: "/outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv"}
+        - {name: BASE_PATH, value: "/outputs/vbvr"}
+        - {name: OUT_DIR, value: "/outputs/vbvr/plan_text/perception32b_SMOKE"}
+        - {name: PROMPT_VARIANT, value: "perception"}
+        - {name: MODEL_ID, value: "Qwen/Qwen3-VL-32B-Thinking"}
+        - {name: NUM_SHARDS, value: "1"}
+        - {name: LIMIT, value: "200"}   # SMOKE: validate the prompt before 100k of GPU
+        - {name: DECODE_WORKERS, value: "16"}
+        - {name: FRAME_MAX_SIDE, value: "0"}     # 0 = native res (matches the validated run)
+        - {name: THINKING_BUDGET, value: "1024"}   # describing a frame needs far less than the 2048 the ENDSTATE arm used; ablate 0/512/1024 on the smoke
+        - {name: MAX_NEW_TOKENS, value: "2048"}    # thinking budget + a <=150-word answer (~200 tok)
+        - {name: BATCH_SIZE, value: "16"}     # 32B bf16 is ~62GB resident; 64 was an 8B setting
+        - {name: VLLM_GPU_MEM, value: "0.90"} # 32B needs more than the 8B arm's 0.75
+        - {name: MAX_MODEL_LEN, value: "8192"}
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        resources:
+          limits: {nvidia.com/a100: "1", cpu: "12", memory: "64Gi", ephemeral-storage: "20Gi"}
+          requests: {nvidia.com/a100: "1", cpu: "12", memory: "64Gi", ephemeral-storage: "16Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+        - {name: dev-shm, mountPath: /dev/shm}
+      affinity:
+        nodeAffinity:   # 80GB SXM4 A100 only; skip the stuck-cephfs node
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - {key: kubernetes.io/hostname, operator: NotIn, values: ["alveo.sdsu.edu"]}
+              - {key: nvidia.com/gpu.product, operator: In, values: ["NVIDIA-A100-SXM4-80GB"]}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
+      - name: dev-shm
+        emptyDir: {medium: Memory, sizeLimit: 8Gi}

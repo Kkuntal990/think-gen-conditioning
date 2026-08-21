@@ -1,0 +1,61 @@
+# Build the PERCEPTION-conditioned metadata CSV for the 100k VBVR training clips.
+# Mirrors job-plan-metadata-100k.yaml exactly except for the text dir and the output
+# CSV; the --mode/--plain-frac/--steps-drop-frac regularisers are held IDENTICAL so the
+# perception arm differs from Run B in the SIGNAL only, not in the composition recipe.
+# NOTE --steps-drop-frac drops the KEY STEPS section, which the perception schema does
+# not have; it is a no-op here but is kept so the two arms share one code path.
+# Build the PLAN-CONDITIONED training metadata for the 100k VBVR train set.
+#
+# Joins the phase-1 32B plan text onto the existing video,prompt CSV so the DiT can be trained
+# to actually USE a plan. Every plan-vs-plain number we have so far was measured on a DiT that
+# had never seen a plan in training, which makes them lower bounds; this removes that confound.
+#
+# Train-time (NOT eval) settings: keep the DALL-E-3-style plain blend and the steps-drop jitter
+# so the model stays able to run without a plan (needed for plan-CFG at eval and to avoid
+# becoming plan-dependent). The eval prompt maps deliberately use --plain-frac 0.
+#
+# CPU-only, minutes. Resources sized to actual use — Nautilus throttles the whole account when
+# requested-vs-used is poor.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: perception-metadata-100k
+  namespace: svcl-self-improve
+  labels: {app: think-gen, task: plan-metadata-100k}
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels: {app: think-gen, task: plan-metadata-100k}
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: build
+        image: pytorch/pytorch:2.4.0-cuda12.4-cudnn9-devel
+        command: ["bash", "-c"]
+        args:
+        - |
+          set -e; set -o pipefail
+          SRC=/outputs/perception-src
+          export PYTHONPATH="$SRC/src"; export PYTHONUNBUFFERED=1
+          echo "=== build plan-conditioned train metadata ==="
+          python "$SRC/scripts/data/build_plan_metadata.py" \
+            --metadata-csv /outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv \
+            --text-dir /outputs/vbvr/plan_text/perception32b \
+            --out /outputs/vbvr/Wan2.2-TI2V-5B/metadata_perception32b.csv \
+            --mode augmented \
+            --plain-frac 0.10 --steps-drop-frac 0.15 \
+            --max-unplanned-frac 0.02 \
+            2>&1 | tee /outputs/analysis/plan_metadata_100k.log
+          echo "=== rows ==="; wc -l < /outputs/vbvr/Wan2.2-TI2V-5B/metadata_plan32b.csv
+          echo "=== PLAN_METADATA_DONE ==="
+        env:
+        - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        resources:
+          limits:   {cpu: "2", memory: "12Gi", ephemeral-storage: "8Gi"}
+          requests: {cpu: "2", memory: "10Gi", ephemeral-storage: "6Gi"}
+        volumeMounts:
+        - {name: outputs, mountPath: /outputs}
+      volumes:
+      - name: outputs
+        persistentVolumeClaim: {claimName: think-gen-outputs-pvc}
