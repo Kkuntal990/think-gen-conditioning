@@ -18,6 +18,68 @@ YAML, commit). Keep it concise; note only config diffs from the prior run.
 - **Result:** worked / failed + root cause
 -->
 
+## 2026-08-25 — Perception-arm SMOKE: all gates pass, after three defects that would each have cost a run
+
+- **Goal.** Validate the perception extraction end to end on 200 clips before committing ~520
+  GPU-hours of 32B extraction across 100k. Gates: plan leakage, umT5 token budget, section
+  parseability, truncated-trace rate, family coverage.
+- **Config (diffs from the plan arm).** `--prompt-variant perception`, `THINKING_BUDGET 1024`
+  (down from 2048 — describing a frame needs far less than predicting one), `BATCH_SIZE 16`,
+  resources trimmed 12cpu/64Gi → 6cpu/24Gi (GPU-bound step; the old ask only cost scheduling).
+  Sampling is `rows[0::500]` via `NUM_SHARDS=500 LIMIT=0`, not `--limit 200`.
+- **Artifacts.** `/outputs/vbvr/plan_text/perception32b_SMOKE_strat/` (200 rows + manifest),
+  reports `/outputs/analysis/gates/smoke_strat/`, `k8s/job-perception-text-smoke.yaml`,
+  commit `e31d4d5`.
+- **Metrics (all 100 families, 2 clips each).**
+
+  | gate | result |
+  | --- | --- |
+  | coverage | 200 rows, 100 families, 0 empty, 0 unclosed | 
+  | plan leakage | 0/200 flagged |
+  | composed umT5 budget (exact tokenizer) | p50 213, p90 337, **max 476 / 512**, 0 overflow |
+  | sections lost | none |
+
+- **RESULT — PASS, but only after three fixes, none of which announced itself as a failure.**
+
+  1. **The metadata builder inverted the training signal.** `build_plan_metadata.py` parses the
+     PLAN schema (`FINAL FRAME / KEY STEPS / SUMMARY`). Perception text has none of those, so
+     `section(answer, "summary")` returned nothing, the code fell through to the caption
+     fallback — which for this variant is the entire answer — and wrapped it in a `SUMMARY_LEAD`.
+     All seven of those assert the END state. The composed prompt read *"…Move the object up
+     off-screen, then return to the center. **The clip finishes with** SCENE: a plain light gray
+     background…"* — telling Wan the clip ends in the state it starts in, on **100% of augmented
+     rows across all 100 families**. It would plausibly have scored below plain LoRA and been
+     written up as "perception does not help". Fixed with a perception recipe (`PERCEPTION_LEADS`)
+     plus manifest-based variant detection that **fails rather than guesses** (`e474138`).
+  2. **The smoke was reading one family.** `--limit N` takes the FIRST N rows and `metadata.csv`
+     is family-contiguous (~1000 rows/generator), so every gate was validated against G-11 alone.
+     Its composed max read 131 tokens and looked entirely safe; stratified across real families
+     it is 3.4× that. Fixed with the stride, no code change (`ef7866e`).
+  3. **The character cap does not bound the token budget.** `CHARS_PER_TOKEN = 3.3` assumes ≥3.3
+     chars/token; measured on real composed prompts the densest families are **G-163 at 2.88** and
+     **G-27 at 2.98**. At 2.88 a prompt sitting on the 1584-char cap is **550 tokens** — 38 over,
+     and umT5 truncates **silently**. The smoke passed with 0 overflow *only because the dense
+     families happen to be short*: the longest composed row was **1581 chars against a 1584 cap**,
+     and G-27 came within 69 tokens of the budget on 2 samples, against 1000 clips per family in
+     the real run. Lowering `CHARS_PER_TOKEN` globally was **rejected** — it over-trims the
+     sparse-but-long families and discards symbol-table content, which is the point of the arm.
+     The cap is now EXACT when a tokenizer is given; `--tokenizer` is **required** for perception
+     and `fit_to_token_budget()` drops a whole trailing SECTION before cutting inside one
+     (`e31d4d5`).
+
+- **A gate passing is not the same as a gate being sound.** Defect 3 was found *after* the budget
+  gate reported PASS, by asking what the safety margin actually was rather than accepting the
+  verdict. Two of the three were invisible to every check that existed at the time.
+- **Tooling added.** `scripts/analysis/perception_leak_check.py` (5 categories, per-family
+  localisation; its first 5 real flags were all false positives — spatial "at the end of the
+  x-axis" and "adjacent to the next" — and were excluded with regression tests) and
+  `scripts/analysis/run_perception_gates.sh` (the whole chain). Tests 349 → 381.
+- **NOT LAUNCHED.** The 100k extraction is an owner decision: ~520 GPU-hours, 65h wall on 8 A100,
+  competing for the same scarce A100s as the seed-noise arms. It should wait on that measurement,
+  which may show the bench cannot resolve a BindWeave-sized +0.0245 at n=500 at all.
+
+---
+
 ## 2026-08-13 — Run A SCORED: conditioning is HEALTHY and the score is WORSE. Reasoning-hidden-state injection is a dead end.
 
 - **Goal.** Score the Run A checkpoint (32B hidden-state conditioning, the first run whose connector
