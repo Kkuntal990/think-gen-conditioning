@@ -101,7 +101,7 @@ spec:
         - {name: MODEL_ID, value: "Qwen/Qwen3-VL-32B-Thinking"}
         - {name: NUM_SHARDS, value: "1"}
         - {name: LIMIT, value: "200"}   # SMOKE: validate the prompt before 100k of GPU
-        - {name: DECODE_WORKERS, value: "16"}
+        - {name: DECODE_WORKERS, value: "8"}
         - {name: FRAME_MAX_SIDE, value: "0"}     # 0 = native res (matches the validated run)
         - {name: THINKING_BUDGET, value: "1024"}   # describing a frame needs far less than the 2048 the ENDSTATE arm used; ablate 0/512/1024 on the smoke
         - {name: MAX_NEW_TOKENS, value: "2048"}    # thinking budget + a <=150-word answer (~200 tok)
@@ -109,9 +109,14 @@ spec:
         - {name: VLLM_GPU_MEM, value: "0.90"} # 32B needs more than the 8B arm's 0.75
         - {name: MAX_MODEL_LEN, value: "8192"}
         - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+        # LEAN on purpose. This step is GPU-BOUND (vLLM generation); the CPU only feeds
+        # ffmpeg first-frame decodes, which are I/O-bound threads. The 12/64Gi inherited
+        # from the 8B manifest bought nothing and cost scheduling: this project has
+        # already lost hours to over-requests shrinking the eligible node set, and the
+        # Nautilus account-utilization webhook penalises idle requested capacity.
         resources:
-          limits: {nvidia.com/a100: "1", cpu: "12", memory: "64Gi", ephemeral-storage: "20Gi"}
-          requests: {nvidia.com/a100: "1", cpu: "12", memory: "64Gi", ephemeral-storage: "16Gi"}
+          limits: {nvidia.com/a100: "1", cpu: "6", memory: "24Gi", ephemeral-storage: "20Gi"}
+          requests: {nvidia.com/a100: "1", cpu: "6", memory: "24Gi", ephemeral-storage: "16Gi"}
         volumeMounts:
         - {name: outputs, mountPath: /outputs}
         - {name: dev-shm, mountPath: /dev/shm}
