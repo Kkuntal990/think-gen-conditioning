@@ -121,3 +121,23 @@ def test_report_round_trips_to_json():
         [{"video": "G-1/t/c/gt.mp4", "answer_text": CLEAN}], "test", 0.05, show=1
     )
     assert json.loads(json.dumps(rep.to_dict()))["passed"] is True
+
+
+# --- false positives observed in real stratified output (2026-08-25) ------------------
+# Each of these was flagged by the first version of the screen and is spatial, not
+# temporal. A screen whose hits are all noise gets ignored, which is the same as no gate.
+
+
+def test_spatial_end_of_is_not_a_prediction():
+    assert _cats("a black rightward arrow at the end of the x-axis") == set()
+    assert _cats("small caps sit at the ends of the bars") == set()
+
+
+def test_adjacent_to_the_next_is_spatial():
+    assert _cats("each square positioned adjacent to the next from left to right") == set()
+
+
+def test_end_state_verbs_are_still_flagged_after_the_exclusion():
+    assert "prediction" in _cats("the clip ends with the dot centered")
+    assert "prediction" in _cats("the motion concludes at the top-left")
+    assert "prediction" in _cats("the ball moves next, then halts")

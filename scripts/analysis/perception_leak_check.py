@@ -51,12 +51,16 @@ LEAK_PATTERNS: dict[str, tuple[tuple[str, str], ...]] = {
         (r"\bwill\b", "future tense"),
         (r"\bwould\b", "conditional future"),
         (r"\bis\s+(?:about|going)\s+to\b", "imminent action"),
-        (r"\b(?:ends?|ending|finishes?|finishing|concludes?)\b", "states the end state"),
+        # "ends" (verb) not bare "end": "a black arrow at the END of the x-axis" is spatial
+        # and was 2 of the first 5 flags, all false. "ends of the bars" stays excluded too.
+        (r"\b(?:ends|ending|finishes|finishing|concludes)\b(?!\s+of\b)", "states the end state"),
         (r"\beventually\b", "temporal projection"),
         (r"\bafterwards?\b", "temporal sequencing"),
         (r"\bsubsequently\b", "temporal sequencing"),
-        # "next to" is spatial and extremely common in legitimate layout description.
-        (r"\bnext\b(?!\s+to\b)", "temporal 'next'"),
+        # "next to" is spatial and extremely common in legitimate layout description, and so
+        # is "adjacent TO THE NEXT square from left to right" -- both were observed false
+        # positives. The lookbehind is fixed-width, which re requires.
+        (r"(?<!to the )\bnext\b(?!\s+to\b)", "temporal 'next'"),
         (r"\bfinal(?:ly|\s+(?:frame|state|position))\b", "names the final state"),
     ),
     # Assigns purpose to an object. The frame shows a square; it does not show that the
