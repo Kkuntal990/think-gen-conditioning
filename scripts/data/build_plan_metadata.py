@@ -386,12 +386,17 @@ def compose_perception(
         body = "\n".join(text for _, text in keep)
     if not body:
         return prompt.strip()
-    text = f"{prompt.strip()} {rng.choice(PERCEPTION_LEADS)} {_decap(body)}"
+    # NEWLINE, not a space, after the lead. The section-header matcher is line-anchored, so
+    # an inline "... The first frame shows SCENE: ..." hides SCENE from token_budget_check:
+    # it reported section presence scene=0 on a composed CSV where every row had one, which
+    # would mis-attribute the lost section if the budget were ever exceeded. Costs ~1 token
+    # and the body already uses newlines between sections.
+    text = f"{prompt.strip()} {rng.choice(PERCEPTION_LEADS)}\n{_decap(body)}"
     if len(text) <= max_chars:
         return text
     # Over budget: trim from the TAIL at a section boundary so a whole section is lost
     # rather than half a sentence. Falls back to a sentence cut inside the last section.
-    head = f"{prompt.strip()} {rng.choice(PERCEPTION_LEADS)} "
+    head = f"{prompt.strip()} {rng.choice(PERCEPTION_LEADS)}\n"
     if len(head) >= max_chars:
         return prompt.strip()[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;")
     room = max_chars - len(head)

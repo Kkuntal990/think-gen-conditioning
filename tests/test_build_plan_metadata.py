@@ -289,3 +289,16 @@ def test_detect_text_variant_refuses_mixed_variants(tmp_path):
     (tmp_path / "manifest-001.json").write_text('{"variant": "endstate"}', encoding="utf-8")
     with pytest.raises(ValueError, match="mixes prompt variants"):
         bpm.detect_text_variant(str(tmp_path))
+
+
+def test_compose_perception_puts_the_first_label_on_its_own_line():
+    """token_budget_check's header matcher is line-anchored.
+
+    An inline "... The first frame shows SCENE: ..." made it report scene presence 0 on a
+    composed CSV where every row had one, which would mis-attribute the lost section if the
+    umT5 budget were ever exceeded.
+    """
+    rng = random.Random(7)
+    text = bpm.compose_perception("Move the object.", PERCEPTION_ANSWER, rng, 0.0, 2000)
+    scene_line = next(ln for ln in text.split("\n") if "SCENE:" in ln)
+    assert scene_line.lstrip().startswith("SCENE:")
