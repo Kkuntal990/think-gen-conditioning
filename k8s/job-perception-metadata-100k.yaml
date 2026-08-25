@@ -1,9 +1,22 @@
 # Build the PERCEPTION-conditioned metadata CSV for the 100k VBVR training clips.
-# Mirrors job-plan-metadata-100k.yaml exactly except for the text dir and the output
-# CSV; the --mode/--plain-frac/--steps-drop-frac regularisers are held IDENTICAL so the
-# perception arm differs from Run B in the SIGNAL only, not in the composition recipe.
-# NOTE --steps-drop-frac drops the KEY STEPS section, which the perception schema does
-# not have; it is a no-op here but is kept so the two arms share one code path.
+# Mirrors job-plan-metadata-100k.yaml except for the text dir and the output CSV; the
+# --mode/--plain-frac/--steps-drop-frac regularisers are held IDENTICAL so the perception
+# arm differs from Run B in the SIGNAL only.
+#
+# THE COMPOSITION RECIPE IS NOT SHARED, and this was a live bug until 2026-08-25. Every
+# entry in build_plan_metadata.py's SUMMARY_LEADS asserts the END state ("The video ends
+# with", "By the end,", "Outcome:"). Perception text describes the FIRST frame, and
+# `section(answer, "summary")` finds nothing in it, so the builder fell through to the
+# caption fallback -- the whole answer -- and framed it with an end-state lead. Measured on
+# real smoke output, the composed prompt read "The clip finishes with SCENE: The scene is a
+# plain light gray background...": Wan would have been told the clip FINISHES in the state
+# it STARTS in, on 100% of augmented rows across all 100 families. It would very likely have
+# scored below plain LoRA and been read as "perception does not help".
+#
+# build_plan_metadata.py now auto-detects the variant from the extraction manifest-*.json
+# and FAILS rather than guessing. --steps-drop-frac is reused as the perception section
+# dropout (one of LAYOUT/SYMBOLS; SCENE and INVENTORY are the symbol table and are never
+# dropped), so the two arms still share one length-variety knob.
 # Build the PLAN-CONDITIONED training metadata for the 100k VBVR train set.
 #
 # Joins the phase-1 32B plan text onto the existing video,prompt CSV so the DiT can be trained

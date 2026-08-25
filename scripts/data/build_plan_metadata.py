@@ -48,7 +48,18 @@ import json
 import logging
 import random
 import re
+import sys
 from pathlib import Path
+
+# The perception section labels and their header matcher live in conditioning.py, which is
+# the single source of truth for the VLM side. Importing rather than re-deriving them is
+# deliberate: a duplicated regex here already drifted from the extraction prompt once.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+
+from think_gen.conditioning import (  # noqa: E402  (needs the sys.path line above)
+    PERCEPTION_SECTION_NAMES,
+    perception_header_match,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -97,6 +108,25 @@ STEPS_LEADS = (
     "The progression:",
     "Step by step,",
 )
+# PERCEPTION text describes the FIRST frame, so it needs its own lead-ins. Every entry in
+# SUMMARY_LEADS asserts the END state ("The video ends with", "By the end,", "Outcome:"),
+# and running perception text through them told Wan the clip FINISHES in the state it
+# actually STARTS in -- i.e. that nothing changes -- on 100% of augmented rows across all
+# 100 families. Verified on real smoke output before this existed: the composed prompt read
+# "The clip finishes with SCENE: The scene is a plain light gray background...". That would
+# have trained the arm to hold still and we would have read it as "perception does not help".
+PERCEPTION_LEADS = (
+    "The clip opens with",
+    "At the start,",
+    "Initially,",
+    "The first frame shows",
+    "Opening state:",
+    "It begins with",
+)
+# Sections the length-variety dropout may remove. SCENE and INVENTORY are the symbol table
+# -- counts and discrete identities -- which is the entire reason this arm exists, so they
+# are never dropped.
+PERCEPTION_DROPPABLE = ("layout", "symbols")
 QUALITY_BINS = ("very low", "low", "medium", "high", "very high")
 
 
@@ -132,6 +162,14 @@ def parse_args() -> argparse.Namespace:
         type=float,
         default=0.02,
         help="Abort if more than this fraction of rows ended up with no plan.",
+    )
+    p.add_argument(
+        "--text-variant",
+        default="auto",
+        choices=["auto", "plan", "perception"],
+        help="composition recipe. 'auto' (default) reads it from the extraction "
+        "manifest-*.json and fails rather than guessing: perception text describes the "
+        "FIRST frame and plan text the LAST, so the wrong recipe inverts the signal.",
     )
     p.add_argument("--no-strip-provenance", action="store_true")
     p.add_argument("--seed", type=int, default=0)
@@ -287,6 +325,118 @@ def compose(
     return f"{head} {tail}".strip().rstrip(" ,;")
 
 
+def split_perception_sections(answer: str) -> list[tuple[str, str]]:
+    """Split perception text into ``(section_name, full_text_including_label)`` pairs.
+
+    Uses the SAME header matcher the extraction prompt and the token-budget gate use
+    (``think_gen.conditioning.perception_header_match``) so a lead-in the model emits
+    ("Then, the **LAYOUT**:") cannot be recognised by one and missed by another.
+
+    Args:
+        answer: The model's perception answer.
+
+    Returns:
+        Pairs in emission order. Empty if no section header is found at all.
+    """
+    hits: list[tuple[int, str]] = []
+    for name in PERCEPTION_SECTION_NAMES:
+        m = perception_header_match(answer, name)
+        if m is not None:
+            hits.append((m.start(), name))
+    hits.sort()
+    out: list[tuple[str, str]] = []
+    for i, (start, name) in enumerate(hits):
+        end = hits[i + 1][0] if i + 1 < len(hits) else len(answer)
+        chunk = answer[start:end].strip()
+        if chunk:
+            out.append((name, chunk))
+    return out
+
+
+def compose_perception(
+    prompt: str,
+    answer: str,
+    rng: random.Random,
+    drop_frac: float,
+    max_chars: int,
+) -> str:
+    """Render the perception-augmented prompt: task first, then the FIRST-frame description.
+
+    Args:
+        prompt: The original VBVR task prompt (never truncated).
+        answer: The model's perception text (SCENE / LAYOUT / SYMBOLS / INVENTORY).
+        rng: Seeded RNG for lead-in and length variety.
+        drop_frac: Probability of dropping one droppable section for length variety.
+        max_chars: Total character budget for the result.
+
+    Returns:
+        The composed prompt string, guaranteed within ``max_chars``.
+    """
+    sections = split_perception_sections(answer)
+    if not sections:
+        # No parseable header: keep the text whole rather than silently emitting a plain
+        # row. A malformed answer is still a first-frame description.
+        body = answer.strip()
+    else:
+        keep = list(sections)
+        if drop_frac > 0 and rng.random() < drop_frac:
+            droppable = [i for i, (n, _) in enumerate(keep) if n in PERCEPTION_DROPPABLE]
+            if droppable:
+                keep.pop(rng.choice(droppable))
+        body = "\n".join(text for _, text in keep)
+    if not body:
+        return prompt.strip()
+    text = f"{prompt.strip()} {rng.choice(PERCEPTION_LEADS)} {_decap(body)}"
+    if len(text) <= max_chars:
+        return text
+    # Over budget: trim from the TAIL at a section boundary so a whole section is lost
+    # rather than half a sentence. Falls back to a sentence cut inside the last section.
+    head = f"{prompt.strip()} {rng.choice(PERCEPTION_LEADS)} "
+    if len(head) >= max_chars:
+        return prompt.strip()[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;")
+    room = max_chars - len(head)
+    tail = _decap(body)[:room]
+    cut = max(tail.rfind("\n"), tail.rfind(". "))
+    if cut > 40:
+        tail = tail[: cut + 1]
+    else:
+        tail = tail.rsplit(" ", 1)[0]
+    return f"{head}{tail}".strip().rstrip(" ,;")
+
+
+def detect_text_variant(text_dir: str) -> str:
+    """Read the extraction manifests and return the single variant they agree on.
+
+    Provenance mixups have manufactured false findings on this project twice, so a
+    disagreement or a missing manifest is a hard failure, never a default.
+
+    Args:
+        text_dir: Directory of ``*.jsonl`` shards written by generate_plan_text.py.
+
+    Returns:
+        The variant string recorded by the extractor (e.g. ``perception``).
+
+    Raises:
+        ValueError: If no manifest is found or the shards disagree.
+    """
+    variants: set[str] = set()
+    for p in sorted(Path(text_dir).glob("manifest-*.json")):
+        try:
+            variants.add(str(json.loads(p.read_text(encoding="utf-8")).get("variant") or ""))
+        except Exception:  # noqa: BLE001 - a corrupt manifest is a disagreement
+            variants.add("<unreadable>")
+    variants.discard("")
+    if not variants:
+        raise ValueError(
+            f"no readable manifest-*.json under {text_dir} — refusing to guess the prompt "
+            f"variant. The composition recipe differs per variant (perception describes the "
+            f"FIRST frame, endstate the LAST), so guessing wrong inverts the training signal."
+        )
+    if len(variants) > 1:
+        raise ValueError(f"{text_dir} mixes prompt variants {sorted(variants)} — refusing to build")
+    return variants.pop()
+
+
 def load_scores(judge_dir: str) -> dict[str, float]:
     """Load per-clip judge scores from a dir of judge-*.jsonl."""
     scores: dict[str, float] = {}
@@ -337,6 +487,12 @@ def main() -> None:
                     continue
                 plans[r["video"]] = r
     logger.info("loaded %d plan records", len(plans))
+
+    variant = args.text_variant
+    if variant == "auto":
+        variant = detect_text_variant(args.text_dir)
+    is_perception = variant == "perception"
+    logger.info("text variant: %s (recipe=%s)", variant, "perception" if is_perception else "plan")
 
     per_clip = load_scores(args.judge_dir)
     fam_fallback = family_means(load_scores(args.judge_fallback_dir) or per_clip)
@@ -404,6 +560,20 @@ def main() -> None:
                 continue
 
             answer = rec.get("answer_text") or ""
+
+            if is_perception:
+                # NOT the plan path. `section(answer, "summary")` finds nothing in
+                # perception text, so the old code fell through to the caption fallback --
+                # which for this variant is the whole answer -- and then framed it with a
+                # SUMMARY_LEAD asserting the END state. See PERCEPTION_LEADS.
+                text = compose_perception(prompt, answer, rng, args.steps_drop_frac, max_chars)
+                if len(text) >= max_chars:
+                    stats["truncated"] += 1
+                w.writerow({CSV_VIDEO: video, CSV_PROMPT: text})
+                stats["augmented"] += 1
+                lengths.append(len(text))
+                continue
+
             # The caption fallback comes from final_state_caption()'s own regexes, which
             # have the same lead-in-leak problem, so it needs the same tail cleanup.
             summary = section(answer, "summary") or clean_tail((rec.get("caption") or "").strip())

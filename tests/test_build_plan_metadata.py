@@ -205,3 +205,87 @@ def test_clean_tail_restores_terminal_punctuation():
 def test_clean_tail_on_empty_stays_empty():
     assert bpm.clean_tail("") == ""
     assert bpm.clean_tail("  the ") == ""
+
+
+# --- perception variant -------------------------------------------------------------
+# The perception recipe exists because running perception text through the PLAN recipe
+# framed a FIRST-frame description with a SUMMARY_LEAD ("The clip finishes with ..."),
+# i.e. told Wan the video ends in the state it starts in, on 100% of augmented rows.
+
+PERCEPTION_ANSWER = (
+    "SCENE: a plain light gray background containing one object.\n"
+    "LAYOUT: the object is centered horizontally and vertically.\n"
+    "SYMBOLS: none\n"
+    "INVENTORY: one red equilateral triangle of medium size at the center."
+)
+
+
+def test_split_perception_sections_returns_all_four_in_order():
+    got = bpm.split_perception_sections(PERCEPTION_ANSWER)
+    assert [name for name, _ in got] == ["scene", "layout", "symbols", "inventory"]
+    # each chunk keeps its own label and does not bleed into the next
+    scene = dict(got)["scene"]
+    assert scene.startswith("SCENE:") and "LAYOUT" not in scene
+
+
+def test_split_perception_sections_empty_without_headers():
+    assert bpm.split_perception_sections("no labels at all") == []
+
+
+def test_compose_perception_never_uses_an_end_state_lead():
+    rng = random.Random(0)
+    for _ in range(50):
+        text = bpm.compose_perception("Move the object.", PERCEPTION_ANSWER, rng, 0.0, 2000)
+        for lead in bpm.SUMMARY_LEADS:
+            assert lead not in text, f"end-state lead {lead!r} leaked into perception text"
+        assert any(lead in text for lead in bpm.PERCEPTION_LEADS)
+
+
+def test_compose_perception_keeps_prompt_first_and_all_sections():
+    rng = random.Random(1)
+    text = bpm.compose_perception("Move the object.", PERCEPTION_ANSWER, rng, 0.0, 2000)
+    assert text.startswith("Move the object.")
+    for label in ("SCENE:", "LAYOUT:", "SYMBOLS:", "INVENTORY:"):
+        assert label in text
+
+
+def test_compose_perception_dropout_never_removes_the_symbol_table():
+    """SCENE and INVENTORY carry the counts and identities the arm exists to supply."""
+    rng = random.Random(2)
+    dropped_any = False
+    for _ in range(200):
+        text = bpm.compose_perception("Move it.", PERCEPTION_ANSWER, rng, 1.0, 2000)
+        assert "SCENE:" in text and "INVENTORY:" in text
+        if "LAYOUT:" not in text or "SYMBOLS:" not in text:
+            dropped_any = True
+    assert dropped_any, "drop_frac=1.0 should have removed a droppable section"
+
+
+def test_compose_perception_respects_char_cap():
+    rng = random.Random(3)
+    for cap in (60, 120, 240, 400):
+        text = bpm.compose_perception("Move the object.", PERCEPTION_ANSWER, rng, 0.0, cap)
+        assert len(text) <= cap, f"cap {cap} exceeded: {len(text)}"
+
+
+def test_compose_perception_falls_back_to_whole_answer_without_headers():
+    rng = random.Random(4)
+    text = bpm.compose_perception("Move it.", "a red triangle sits centered", rng, 0.0, 2000)
+    assert "red triangle" in text
+
+
+def test_detect_text_variant_reads_the_manifest(tmp_path):
+    (tmp_path / "manifest-000.json").write_text('{"variant": "perception"}', encoding="utf-8")
+    assert bpm.detect_text_variant(str(tmp_path)) == "perception"
+
+
+def test_detect_text_variant_refuses_to_guess_without_a_manifest(tmp_path):
+    with pytest.raises(ValueError, match="refusing to guess"):
+        bpm.detect_text_variant(str(tmp_path))
+
+
+def test_detect_text_variant_refuses_mixed_variants(tmp_path):
+    (tmp_path / "manifest-000.json").write_text('{"variant": "perception"}', encoding="utf-8")
+    (tmp_path / "manifest-001.json").write_text('{"variant": "endstate"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="mixes prompt variants"):
+        bpm.detect_text_variant(str(tmp_path))
