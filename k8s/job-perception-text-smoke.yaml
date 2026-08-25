@@ -1,5 +1,5 @@
-# SMOKE of job-perception-text.yaml: 1 GPU, LIMIT rows, ISOLATED output dir so it can
-# never be mistaken for (or merged into) the real 100k extraction. Gate the full run on
+# SMOKE of job-perception-text.yaml: 1 GPU, 200 STRATIFIED rows (2 per family, all 100),
+# ISOLATED output dir so it can never be mistaken for (or merged into) the real 100k run. Gate the full run on
 # this: read the answers for plan leakage, run token_budget_check.py for umT5 overflow,
 # and parse_perception_sections for section recovery.
 # Generate VLM PERCEPTION TEXT for the ~100k VBVR training clips (the perception arm).
@@ -31,9 +31,10 @@
 # NO tolerations of any kind (admin policy). Reads staged source from an ISOLATED PVC dir
 # (/outputs/perception-src), never the shared training source.
 #
-# SMOKE FIRST. Set LIMIT to a few hundred and NUM_SHARDS/completions/parallelism to 1, then
-# read the output for (a) plan leakage, (b) umT5 token overflow, (c) section parseability,
-# before committing 100k clips of GPU. scripts/analysis/token_budget_check.py is the gate.
+# SMOKE FIRST. Read the output for (a) plan leakage, (b) umT5 token overflow, (c) section
+# parseability, (d) the truncated-trace rate, before committing 100k clips of GPU.
+# scripts/analysis/token_budget_check.py is the gate. See the NUM_SHARDS note below for why
+# the sampling is a stride and not a --limit: a --limit smoke reads ONE family.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -96,11 +97,18 @@ spec:
         - {name: SRC_DIR, value: "/outputs/perception-src"}
         - {name: METADATA_CSV, value: "/outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv"}
         - {name: BASE_PATH, value: "/outputs/vbvr"}
-        - {name: OUT_DIR, value: "/outputs/vbvr/plan_text/perception32b_SMOKE"}
+        - {name: OUT_DIR, value: "/outputs/vbvr/plan_text/perception32b_SMOKE_strat"}
         - {name: PROMPT_VARIANT, value: "perception"}
         - {name: MODEL_ID, value: "Qwen/Qwen3-VL-32B-Thinking"}
-        - {name: NUM_SHARDS, value: "1"}
-        - {name: LIMIT, value: "200"}   # SMOKE: validate the prompt before 100k of GPU
+        # STRATIFIED SMOKE, and this is the whole point of the odd-looking numbers.
+        # `--limit N` truncates to the FIRST N rows, and metadata.csv is family-CONTIGUOUS
+        # (~1000 rows per generator), so the obvious `LIMIT=200, NUM_SHARDS=1` smoke reads
+        # 200 clips of G-11 and nothing else -- one prompt style out of 100, which cannot
+        # gate a 100-family run. generate_plan_text.py shards as `rows[idx::num_shards]`,
+        # so LIMIT=0 + NUM_SHARDS=500 + the Job's single completion index 0 selects
+        # rows[0::500]: verified n=200, families=100, exactly 2 per family, none missed.
+        - {name: NUM_SHARDS, value: "500"}
+        - {name: LIMIT, value: "0"}
         - {name: DECODE_WORKERS, value: "8"}
         - {name: FRAME_MAX_SIDE, value: "0"}     # 0 = native res (matches the validated run)
         - {name: THINKING_BUDGET, value: "1024"}   # describing a frame needs far less than the 2048 the ENDSTATE arm used; ablate 0/512/1024 on the smoke
