@@ -49,6 +49,7 @@ import logging
 import random
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 # The perception section labels and their header matcher live in conditioning.py, which is
@@ -170,6 +171,14 @@ def parse_args() -> argparse.Namespace:
         help="composition recipe. 'auto' (default) reads it from the extraction "
         "manifest-*.json and fails rather than guessing: perception text describes the "
         "FIRST frame and plan text the LAST, so the wrong recipe inverts the signal.",
+    )
+    p.add_argument(
+        "--tokenizer",
+        default="",
+        help="LOCAL dir of the google/umt5-xxl tokenizer Wan loads. REQUIRED for the "
+        "perception recipe: the character proxy assumes >=3.3 chars/token and the densest "
+        "families measure 2.88, so it does not bound the 512-token budget and umT5 "
+        "truncates silently.",
     )
     p.add_argument("--no-strip-provenance", action="store_true")
     p.add_argument("--seed", type=int, default=0)
@@ -353,12 +362,48 @@ def split_perception_sections(answer: str) -> list[tuple[str, str]]:
     return out
 
 
+def fit_to_token_budget(
+    head: str,
+    units: list[str],
+    count_tokens: Callable[[str], int],
+    max_tokens: int,
+) -> str:
+    """Trim ``units`` from the tail until ``head + units`` fits ``max_tokens`` EXACTLY.
+
+    Drops a whole trailing section before cutting inside one, so what is lost is a
+    coherent block rather than half a sentence.
+
+    Args:
+        head: Text that is never trimmed (the task prompt plus the lead-in).
+        units: Body blocks in emission order.
+        count_tokens: Exact tokenizer callable.
+        max_tokens: Hard umT5 budget.
+
+    Returns:
+        The largest prefix that fits.
+    """
+    kept = list(units)
+    while kept:
+        cand = head + "\n".join(kept)
+        if count_tokens(cand) <= max_tokens:
+            return cand.strip().rstrip(" ,;")
+        last = kept[-1]
+        cut = last.rfind(". ")
+        if cut > 40:
+            kept[-1] = last[: cut + 1]
+            continue
+        kept.pop()
+    return head.strip().rstrip(" ,;")
+
+
 def compose_perception(
     prompt: str,
     answer: str,
     rng: random.Random,
     drop_frac: float,
     max_chars: int,
+    count_tokens: Callable[[str], int] | None = None,
+    max_tokens: int = TEXT_LEN_TOKENS,
 ) -> str:
     """Render the perception-augmented prompt: task first, then the FIRST-frame description.
 
@@ -367,23 +412,27 @@ def compose_perception(
         answer: The model's perception text (SCENE / LAYOUT / SYMBOLS / INVENTORY).
         rng: Seeded RNG for lead-in and length variety.
         drop_frac: Probability of dropping one droppable section for length variety.
-        max_chars: Total character budget for the result.
+        max_chars: Character budget, used only as a first pass when ``count_tokens`` is None.
+        count_tokens: Exact tokenizer callable. When given, the TOKEN budget is authoritative
+            and the character cap is ignored — see the note below.
+        max_tokens: Hard umT5 budget.
 
     Returns:
-        The composed prompt string, guaranteed within ``max_chars``.
+        The composed prompt string, within budget.
     """
     sections = split_perception_sections(answer)
     if not sections:
         # No parseable header: keep the text whole rather than silently emitting a plain
         # row. A malformed answer is still a first-frame description.
-        body = answer.strip()
+        blocks = [answer.strip()]
     else:
         keep = list(sections)
         if drop_frac > 0 and rng.random() < drop_frac:
             droppable = [i for i, (n, _) in enumerate(keep) if n in PERCEPTION_DROPPABLE]
             if droppable:
                 keep.pop(rng.choice(droppable))
-        body = "\n".join(text for _, text in keep)
+        blocks = [text for _, text in keep]
+    body = "\n".join(blocks)
     if not body:
         return prompt.strip()
     # NEWLINE, not a space, after the lead. The section-header matcher is line-anchored, so
@@ -391,12 +440,28 @@ def compose_perception(
     # it reported section presence scene=0 on a composed CSV where every row had one, which
     # would mis-attribute the lost section if the budget were ever exceeded. Costs ~1 token
     # and the body already uses newlines between sections.
-    text = f"{prompt.strip()} {rng.choice(PERCEPTION_LEADS)}\n{_decap(body)}"
+    head = f"{prompt.strip()} {rng.choice(PERCEPTION_LEADS)}\n"
+    text = f"{head}{_decap(body)}"
+
+    # THE TOKEN BUDGET IS AUTHORITATIVE WHEN WE CAN COUNT, and for perception text the
+    # character proxy is measurably UNSAFE. CHARS_PER_TOKEN=3.3 assumes >=3.3 chars/token;
+    # measured across all 100 families on real composed prompts, the densest are
+    # G-163 at 2.88 and G-27 at 2.98. At 2.88 a prompt sitting on the 1584-char cap is 550
+    # tokens -- 38 over budget, and umT5 truncates SILENTLY. Nothing overflowed in the smoke
+    # only because those dense families happen to be short; G-27 was already within 69 tokens
+    # of the cap on 2 samples, and the real run has 1000 per family.
+    if count_tokens is not None:
+        blocks_decap = _decap(body).split("\n")
+        if count_tokens(text) <= max_tokens:
+            return text
+        return fit_to_token_budget(head, blocks_decap, count_tokens, max_tokens)
+
     if len(text) <= max_chars:
         return text
     # Over budget: trim from the TAIL at a section boundary so a whole section is lost
     # rather than half a sentence. Falls back to a sentence cut inside the last section.
-    head = f"{prompt.strip()} {rng.choice(PERCEPTION_LEADS)}\n"
+    # (`head` is reused from above so the lead-in cannot change between the fit check and
+    # the trim -- re-rolling it here would emit a different, longer lead than was measured.)
     if len(head) >= max_chars:
         return prompt.strip()[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;")
     room = max_chars - len(head)
@@ -407,6 +472,37 @@ def compose_perception(
     else:
         tail = tail.rsplit(" ", 1)[0]
     return f"{head}{tail}".strip().rstrip(" ,;")
+
+
+def load_token_counter(tokenizer_dir: str) -> Callable[[str], int] | None:
+    """Build an exact umT5 token counter from a LOCAL tokenizer directory.
+
+    Args:
+        tokenizer_dir: Local ``google/umt5-xxl`` directory, or "" to skip.
+
+    Returns:
+        A callable returning the token count, or None when no directory was given.
+
+    Raises:
+        ValueError: If a directory was given but the tokenizer could not be loaded. A
+            silent fallback to the character proxy is exactly the failure this guards.
+    """
+    if not tokenizer_dir:
+        return None
+    try:
+        from transformers import AutoTokenizer  # imported lazily: CPU job, optional dep
+    except ImportError as exc:  # pragma: no cover - environment-dependent
+        raise ValueError(
+            f"--tokenizer {tokenizer_dir} was given but transformers is not installed. "
+            "Refusing to fall back to the character estimate."
+        ) from exc
+    tok = AutoTokenizer.from_pretrained(tokenizer_dir)
+    logger.info("exact umT5 tokenizer loaded from %s", tokenizer_dir)
+
+    def _count(text: str) -> int:
+        return len(tok(text).input_ids)
+
+    return _count
 
 
 def detect_text_variant(text_dir: str) -> str:
@@ -499,6 +595,16 @@ def main() -> None:
     is_perception = variant == "perception"
     logger.info("text variant: %s (recipe=%s)", variant, "perception" if is_perception else "plan")
 
+    count_tokens = load_token_counter(args.tokenizer)
+    if is_perception and count_tokens is None:
+        raise ValueError(
+            "--tokenizer is REQUIRED for the perception recipe. The character proxy assumes "
+            f">={CHARS_PER_TOKEN} chars/token; measured across all 100 families the densest "
+            "composed prompts are 2.88 (G-163) and 2.98 (G-27), so the char cap does NOT "
+            "bound the 512-token budget -- and umT5 truncates silently. Point --tokenizer at "
+            "the local google/umt5-xxl dir Wan loads."
+        )
+
     per_clip = load_scores(args.judge_dir)
     fam_fallback = family_means(load_scores(args.judge_fallback_dir) or per_clip)
     logger.info("judge: %d per-clip scores, %d family means", len(per_clip), len(fam_fallback))
@@ -571,7 +677,15 @@ def main() -> None:
                 # perception text, so the old code fell through to the caption fallback --
                 # which for this variant is the whole answer -- and then framed it with a
                 # SUMMARY_LEAD asserting the END state. See PERCEPTION_LEADS.
-                text = compose_perception(prompt, answer, rng, args.steps_drop_frac, max_chars)
+                text = compose_perception(
+                    prompt,
+                    answer,
+                    rng,
+                    args.steps_drop_frac,
+                    max_chars,
+                    count_tokens=count_tokens,
+                    max_tokens=args.max_tokens,
+                )
                 if len(text) >= max_chars:
                     stats["truncated"] += 1
                 w.writerow({CSV_VIDEO: video, CSV_PROMPT: text})

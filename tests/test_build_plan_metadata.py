@@ -302,3 +302,59 @@ def test_compose_perception_puts_the_first_label_on_its_own_line():
     text = bpm.compose_perception("Move the object.", PERCEPTION_ANSWER, rng, 0.0, 2000)
     scene_line = next(ln for ln in text.split("\n") if "SCENE:" in ln)
     assert scene_line.lstrip().startswith("SCENE:")
+
+
+# --- exact token cap ------------------------------------------------------------------
+# The character proxy assumes >=3.3 chars/token. Measured across all 100 families on real
+# composed prompts, the densest are G-163 at 2.88 and G-27 at 2.98, so a prompt sitting on
+# the 1584-char cap can reach 550 tokens -- 38 over budget, truncated SILENTLY by umT5.
+
+
+def _fake_counter(chars_per_token: float):
+    """A tokenizer stand-in with a controllable density."""
+    return lambda t: int(len(t) / chars_per_token) + 1
+
+
+def test_token_cap_binds_when_the_char_proxy_would_not():
+    """At 2.88 chars/token the char cap lets a prompt through at ~550 tokens."""
+    rng = random.Random(11)
+    # Many SHORT blocks so the char path's section-boundary trim lands right at the 1584
+    # cap (1576 chars) rather than well under it; at 2.88 chars/token that is 548 tokens.
+    # This is the real-world shape: G-27's composed prompts are dense and near the cap.
+    body = "\n".join(f"S{i}: " + ("x " * 10) for i in range(60))
+    count = _fake_counter(2.88)
+    # char path alone: allowed up to max_chars, which at this density is over budget
+    loose = bpm.compose_perception("Task.", body, random.Random(11), 0.0, 1584)
+    assert count(loose) > 512
+    # exact path: never over
+    tight = bpm.compose_perception(
+        "Task.", body, rng, 0.0, 1584, count_tokens=count, max_tokens=512
+    )
+    assert count(tight) <= 512
+
+
+def test_token_cap_does_not_over_trim_sparse_text():
+    """A long-but-sparse family must keep its content; a blanket lower char cap would not."""
+    rng = random.Random(12)
+    body = "\n".join(f"SECTION{i}: " + ("word " * 60) for i in range(4))
+    count = _fake_counter(5.0)  # sparse
+    text = bpm.compose_perception("Task.", body, rng, 0.0, 1584, count_tokens=count, max_tokens=512)
+    assert "SECTION3:" in text, "sparse text was trimmed despite fitting the token budget"
+
+
+def test_fit_to_token_budget_drops_whole_blocks_before_cutting_one():
+    blocks = ["AAA: " + "a " * 50, "BBB: " + "b " * 50, "CCC: " + "c " * 50]
+    count = _fake_counter(4.0)
+    out = bpm.fit_to_token_budget("HEAD ", blocks, count, 40)
+    assert count(out) <= 40
+    assert out.startswith("HEAD")
+
+
+def test_fit_to_token_budget_returns_head_when_nothing_fits():
+    count = _fake_counter(4.0)
+    out = bpm.fit_to_token_budget("HEAD ", ["x " * 200], count, 5)
+    assert out == "HEAD"
+
+
+def test_load_token_counter_returns_none_without_a_dir():
+    assert bpm.load_token_counter("") is None

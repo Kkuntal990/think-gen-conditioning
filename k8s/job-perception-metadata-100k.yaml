@@ -51,17 +51,28 @@ spec:
           set -e; set -o pipefail
           SRC=/outputs/perception-src
           export PYTHONPATH="$SRC/src"; export PYTHONUNBUFFERED=1
-          echo "=== build plan-conditioned train metadata ==="
+          # The EXACT umT5 tokenizer is required for the perception recipe, so it is
+          # installed here rather than trusting the character proxy. Measured across all
+          # 100 families, the densest composed prompts are 2.88 chars/token (G-163) and
+          # 2.98 (G-27) against the proxy's assumed 3.3 -- the char cap does NOT bound the
+          # 512-token budget, and umT5 truncates silently. build_plan_metadata.py REFUSES
+          # to run the perception recipe without it.
+          pip install -q "transformers>=4.57,<5" sentencepiece 2>&1 | tail -2
+          echo "=== build perception-conditioned train metadata ==="
           python "$SRC/scripts/data/build_plan_metadata.py" \
             --metadata-csv /outputs/vbvr/Wan2.2-TI2V-5B/metadata.csv \
             --text-dir /outputs/vbvr/plan_text/perception32b \
             --out /outputs/vbvr/Wan2.2-TI2V-5B/metadata_perception32b.csv \
+            --tokenizer /outputs/models/Wan2.2-TI2V-5B/google/umt5-xxl \
             --mode augmented \
             --plain-frac 0.10 --steps-drop-frac 0.15 \
             --max-unplanned-frac 0.02 \
-            2>&1 | tee /outputs/analysis/plan_metadata_100k.log
-          echo "=== rows ==="; wc -l < /outputs/vbvr/Wan2.2-TI2V-5B/metadata_plan32b.csv
-          echo "=== PLAN_METADATA_DONE ==="
+            2>&1 | tee /outputs/analysis/perception_metadata_100k.log
+          # Read back the file we actually wrote. This line named metadata_plan32b.csv --
+          # the PLAN arm's output -- so it would have reported the wrong file's row count,
+          # or failed, while the perception CSV went unchecked.
+          echo "=== rows ==="; wc -l < /outputs/vbvr/Wan2.2-TI2V-5B/metadata_perception32b.csv
+          echo "=== PERCEPTION_METADATA_DONE ==="
         env:
         - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
         resources:
