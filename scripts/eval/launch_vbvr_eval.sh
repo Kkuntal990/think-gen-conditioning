@@ -32,6 +32,11 @@
 #   --prompt-map PATH   CSV (video,prompt) on the PVC overriding each sample's prompt.txt.
 #                       Used by the oracle-plan ceiling to feed plan-augmented prompts to
 #                       an already-trained checkpoint. Empty (default) = use prompt.txt.
+#   --seed N            Generation seed (default 1 = the authors' protocol, and what
+#                       every arm scored to date used). Vary this ONLY to measure the
+#                       seed-noise floor: two runs of the same checkpoint on the same
+#                       GPU type differing only in --seed bound how small an effect this
+#                       bench can resolve at all. Never compare arms across seeds.
 #   --shards N          Number of 1-GPU shards / Indexed-Job parallelism (default 8).
 #   --max-pixels P      Resolution cap in pixels (default 0 = full native, up to
 #                       1024^2 = authors' protocol). >0 lowers the score (deviation).
@@ -58,6 +63,7 @@ DIT_PATH=""
 LORA_PATH=""
 LORA_ALPHA="1.0"
 NUM_SHARDS="8"
+SEED="1"
 MAX_PIXELS="0"
 GT_BASE="/outputs/vbvr-bench"
 MODEL_DIR="/outputs/models/Wan2.2-TI2V-5B"
@@ -75,6 +81,7 @@ while [ $# -gt 0 ]; do
     --lora) LORA_PATH="$2"; shift 2 ;;
     --lora-alpha) LORA_ALPHA="$2"; shift 2 ;;
     --shards) NUM_SHARDS="$2"; shift 2 ;;
+    --seed) SEED="$2"; shift 2 ;;
     --max-pixels) MAX_PIXELS="$2"; shift 2 ;;
     --gt-base) GT_BASE="$2"; shift 2 ;;
     --model-dir) MODEL_DIR="$2"; shift 2 ;;
@@ -97,6 +104,9 @@ fi
 if [ -n "$DIT_PATH" ] && [ -n "$LORA_PATH" ]; then
   echo "ERROR: --dit and --lora are mutually exclusive" >&2; exit 2
 fi
+if ! printf '%s' "$SEED" | grep -Eq '^[0-9]+$'; then
+  echo "ERROR: --seed must be a non-negative integer (got '$SEED')" >&2; exit 2
+fi
 
 K8S_DIR="$(cd "$(dirname "$0")/../../k8s" && pwd)"
 case "$GPU_TYPE" in
@@ -112,6 +122,7 @@ render() {
   sed -e "s|@@RUN_NAME@@|$RUN_NAME|g" \
       -e "s|@@PROMPT_MAP@@|$PROMPT_MAP|g" \
       -e "s|@@NUM_SHARDS@@|$NUM_SHARDS|g" \
+      -e "s|@@SEED@@|$SEED|g" \
       -e "s|@@DIT_PATH@@|$DIT_PATH|g" \
       -e "s|@@LORA_PATH@@|$LORA_PATH|g" \
       -e "s|@@LORA_ALPHA@@|$LORA_ALPHA|g" \
@@ -124,8 +135,21 @@ render() {
 
 apply() {
   local tmpl="$1" what="$2"
-  echo "=== $what (run='$RUN_NAME', gpu=$GPU_TYPE, shards=$NUM_SHARDS, max_pixels=$MAX_PIXELS, dit='${DIT_PATH:-BASE}', lora='${LORA_PATH:-none}', prompt_map='${PROMPT_MAP:-none}') ==="
-  render "$tmpl" | kubectl apply -n "$NS" $DRY_RUN -f -
+  echo "=== $what (run='$RUN_NAME', gpu=$GPU_TYPE, shards=$NUM_SHARDS, seed=$SEED, max_pixels=$MAX_PIXELS, dit='${DIT_PATH:-BASE}', lora='${LORA_PATH:-none}', prompt_map='${PROMPT_MAP:-none}') ==="
+  # A surviving @@TOKEN@@ has already cost this project a run: an unsubstituted flag
+  # renders as a literal and argparse either dies or -- worse -- silently takes a
+  # duplicate flag's LAST value, which once produced a BLIND arm labelled `oracle`.
+  # Fail before apply, not after 8 shards of GPU.
+  # Comment lines are skipped: every template's header says "the @@TOKEN@@ placeholders
+  # must be substituted", and that documentation is not a defect.
+  local rendered leftover
+  rendered="$(render "$tmpl")"
+  # `|| true` is load-bearing: a clean render makes `grep -o` exit 1, and under
+  # `set -euo pipefail` that aborts the launcher on the SUCCESS path -- i.e. the guard
+  # would silently stop every eval from ever being applied.
+  leftover="$(printf '%s' "$rendered" | grep -v '^[[:space:]]*#' | grep -o '@@[A-Z_]*@@' | sort -u | tr '\n' ' ' || true)"
+  [ -z "$leftover" ] || { echo "ERROR: unsubstituted placeholders in $tmpl: $leftover" >&2; exit 3; }
+  printf '%s' "$rendered" | kubectl apply -n "$NS" $DRY_RUN -f -
 }
 
 case "$MODE" in
