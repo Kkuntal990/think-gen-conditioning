@@ -1,67 +1,75 @@
-# think-gen
+# think-gen-conditioning
 
-Research on **video reasoning**: a VLM extracts long-context, reasoning-level
-information from a video and conditions a **video generation model (WAN)** to
-improve video reasoning — adapting arXiv:2603.22281 by replacing its JEPA model
-with WAN. Trained/evaluated on the **VBVR dataset**
-([Video-Reason/VBVR-Dataset](https://huggingface.co/datasets/Video-Reason/VBVR-Dataset),
-arXiv:2602.20159).
+**VLM→WAN conditioning for video reasoning.** A VLM (Qwen3-VL) reads the first frame and
+the task prompt of a [VBVR](https://huggingface.co/datasets/Video-Reason/VBVR-Dataset)
+(arXiv:2602.20159) clip and emits reasoning output; that output conditions a
+**Wan2.2-TI2V-5B** video-generation model during training and/or inference. The idea adapts
+arXiv:2603.22281 by replacing its JEPA predictor with WAN. Metric: VBVR-Bench `mean_score`
+from the authors' rule-based VBVR-EvalKit.
 
-> **Status (2026-06-27): VLM→WAN conditioning underway (Approach B).** Extracted
-> frozen **Qwen3-VL-8B-Thinking** reasoning features for the full **100k** VBVR
-> training set — a **two-stage v2 cache** per clip (prefill view: image+instruction
-> +first-16 think; post-gen view: last-768 think; 8-layer tap *including* the final
-> layer; `</think>` forced at a 512 thinking-budget via vLLM). The connector + WAN
-> patch now read the v2 cache (stage-aware, prefill-dominant). **Next (in progress):**
-> conditioned SFT — **LoRA** (rank 32, lr 1e-4) on the DiT + trained connector +
-> gated cross-attn branches (~670M trainable), 384²/209, prefill+postgen, matched to
-> the **0.5704 LoRA baseline** except for the conditioning; then VBVR-Bench. See
-> [`experiments.md`](experiments.md) and
-> [`docs/vlm-wan-conditioning-plan.md`](docs/vlm-wan-conditioning-plan.md).
->
-> **Baseline (2026-06-20), Phases 0–5** — [DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio)
-> fine-tuned **Wan2.2-TI2V-5B** on the balanced 100k VBVR (1 epoch); native-res
-> VBVR-Bench `mean_score` (500 samples):
->
-> | Model (100k) | Overall | In-Domain | Out-of-Domain |
-> |---|---|---|---|
-> | base (zero-shot) | 0.2955 | 0.3339 | 0.2572 |
-> | full-FT | **0.5636** | 0.6594 | 0.4677 |
-> | LoRA r32 | **0.5704** | 0.6631 | 0.4778 |
->
-> Fine-tuning ~doubles the base (+90–93%), and **rank-32 LoRA matches full FT** (161 MB
-> adapter vs 9.3 GB weights). At the matched 100k budget our 5B reaches **~91% of the
-> A14B-LoRA** (paper Table 4 @100k = 0.623) with ~3× fewer active params. See
-> [`docs/baseline-plan.md`](docs/baseline-plan.md).
+> **Provenance.** Split out of [`think-gen`](https://github.com/Kkuntal990/vbvr-realignment)
+> on 2026-09-01. `main` here is the former `experiment/vlm-wan-conditioning` branch with its
+> full history; `archive/prefill-only` is the stale early branch. The dataset work
+> (training-prompt de-leak, VBVR-Natural bench) stayed in that repo, now named
+> **`vbvr-realignment`**. Both share the Nautilus cluster, the `/outputs` PVC and the EvalKit
+> harness.
 
-## Why DiffSynth-Studio (not ms-swift / verl)
+## Status (2026-09-01)
 
-WAN is a flow-matching Diffusion Transformer. ms-swift and verl train only
-autoregressive LLMs/VLMs and cannot train diffusion video models.
-DiffSynth-Studio is the de facto WAN trainer (LoRA + full FT, DeepSpeed ZeRO-3,
-FP8, layer-by-layer offload, sequence parallelism). Full findings + citations:
-[`docs/wan-stack-research.md`](docs/wan-stack-research.md).
+| Arm (Wan2.2-TI2V-5B, 100k VBVR, re-scored EvalKit) | Overall |
+|---|---|
+| base (zero-shot) | 0.3026 |
+| full-FT | 0.5791 |
+| LoRA r32 (the plain baseline) | **0.5866** |
+| **Run A** — connector on 32B **hidden states**, healthy mechanism | 0.5350 |
+| **Run B** — DiT trained on 32B **plan text** | 0.6085 |
+| **blind-32B plan text at eval time, zero retraining** | **0.6212** |
+| A14B dual-LoRA (scale comparator, no conditioning) | 0.6261 |
+
+- **Hidden-state injection is a measured dead end** (2026-08-13): the connector was
+  demonstrably live and the score was still below plain LoRA. Health and utility are
+  decoupled; the decodability probe found no decodable structure in a one-frame plan beyond
+  first-frame + prompt. Do not iterate on the injection path.
+- **Plan text dominates**, and the best number in the project needs no retraining. The
+  oracle-plan ceiling is +0.084; correctness pays In-Domain, the OOD gain is generic prose.
+- **Current arm — perception text** (a symbol table of the first frame, 32B planner). The
+  200-clip stratified smoke passed every gate on 2026-08-25; the 100k extraction (~520 GPU-h)
+  is an owner decision and has **not** been launched.
+- The family-clustered noise band on the 500-sample bench is **±0.04**; deltas inside it are
+  not results. Full log: [`experiments.md`](experiments.md).
 
 ## Layout
 
 | Path | Contents |
 |------|----------|
-| `src/think_gen/` | Library: VBVR→DiffSynth data conversion, VLM-conditioning (prompt/tap config, connector, WAN patch), eval/metrics |
-| `scripts/` | CLI entry points (data prep, VLM feature extraction, train, eval) |
-| `k8s/` | PVC, helper pod, and training Job manifests (namespace `svcl-self-improve`) |
-| `docs/` | Design + research notes |
-| `experiments.md` | Run log |
+| `src/think_gen/` | `connector.py` (Perceiver connector), `wan_patch.py` (runtime DiT patch), `conditioning.py` (VLM prompt / taps / cache schema), `anchor_losses.py`, `instrumentation.py`, `plan_cfg.py`, `planprobe/` (decodability probe), `data.py` |
+| `scripts/data/` | VLM feature / plan-text / perception-text extraction (vLLM), metadata builders, cache checks |
+| `scripts/train/` | `train_vlm_cond.py` (DiffSynth integration), `launch_vlm_cond.sh`, overfit harness, clean-resume patch |
+| `scripts/eval/` | conditioned + plain VBVR-Bench eval launchers, paired/clustered comparison, re-score verification |
+| `scripts/analysis/` | health gates, connector forensics, perception gates, plan-probe pipeline |
+| `experiments/` | decodability probe v1/v2 |
+| `k8s/` | Job/pod manifests (namespace `svcl-self-improve`) |
+| `project-slides/` | the 27-slide ThinkGen deck |
+| `experiments.md` | run log (newest first) |
+
+`CLAUDE.md`, `AGENTS.md` and `docs/` are local-only (gitignored) by project convention.
 
 ## Develop
 
 ```bash
-uv sync --extra dev
-ruff format src/ tests/ scripts/ && ruff check src/ tests/ scripts/
-uv run pytest tests/ -v
+uv sync --extra dev          # tests run with stubs — no torch needed locally
+ruff format src tests scripts && ruff check src tests scripts
+uv run pytest tests -v
 ```
 
-## Compute
+Cluster runs go through the launchers (`scripts/train/launch_vlm_cond.sh`,
+`scripts/eval/launch_vbvr_eval_vlmcond.sh`, `scripts/data/launch_vlm_extract_vllm.sh`),
+which stage this repo to `/outputs/think-gen-vlmcond-src` on the shared PVC and render the
+`k8s/` templates. The Python package is still named `think_gen`; PVC paths depend on it.
 
-4×A100-80GB on Nautilus. Feasible to train under a ~8B trainable-param budget:
-Wan2.1-T2V-1.3B and Wan2.2-TI2V-5B (full FT). Larger WAN variants
-(Wan2.1-14B, Wan2.2-A14B MoE) are LoRA-only.
+## Stack
+
+WAN is a flow-matching Diffusion Transformer, so it is trained with
+[DiffSynth-Studio](https://github.com/modelscope/DiffSynth-Studio) (pinned commit
+`a205acb`, LoRA + full FT, ZeRO-2); ms-swift / verl cannot train it. The VLM side uses
+vLLM for extraction. Compute: 4–8×A100-80GB (priority 0) and opportunistic H100 on Nautilus.

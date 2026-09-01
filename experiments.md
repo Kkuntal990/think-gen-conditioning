@@ -1,6 +1,11 @@
 # Experiments
 
-Run log for think-gen training/eval. One entry per run, newest first.
+Run log for the VLM→WAN conditioning line of work. One entry per run, newest first.
+
+> Split out of `think-gen` on 2026-09-01 (this repo's `main` is the former
+> `experiment/vlm-wan-conditioning` branch). Entries up to 2026-06-20 are the shared
+> Wan2.2-TI2V-5B baseline and also appear in `vbvr-realignment/experiments.md`; ⚠ entries
+> dated before 2026-08-03 carry pre-re-score numbers (see the 2026-08-03 re-score entry).
 
 Each entry records (per `CLAUDE.md` conventions): final metrics, what worked /
 what failed + root cause, and artifacts (output dir on the PVC, wandb run, k8s
