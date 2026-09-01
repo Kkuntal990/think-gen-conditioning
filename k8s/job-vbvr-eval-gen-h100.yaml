@@ -99,15 +99,21 @@ spec:
           value: "/outputs/cache/torch"
         - name: PYTHONUNBUFFERED
           value: "1"
+        # 112Gi was stale and contradicted this template's own rationale: it drops
+        # --offload precisely so the model stays on the 80GB GPU instead of in host RAM,
+        # which is why the A100 no-offload template asks 32Gi. The oversized request only
+        # shrank the eligible node set and dragged the account's requested-vs-used ratio,
+        # which Nautilus throttles on. Matched to the A100 lane (ratio 1.19, under the 1.2
+        # limit/request cap the admission webhook enforces).
         resources:
           limits:
             nvidia.com/h100: "1"
-            memory: "112Gi"
+            memory: "38Gi"
             cpu: "6"
             ephemeral-storage: "24Gi"
           requests:
             nvidia.com/h100: "1"
-            memory: "112Gi"
+            memory: "32Gi"
             cpu: "5"
             ephemeral-storage: "20Gi"
         volumeMounts:
