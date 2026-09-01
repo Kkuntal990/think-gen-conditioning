@@ -318,7 +318,7 @@
         <span>Updated&nbsp; <b>June 28, 2026</b></span>
         <span>Stage&nbsp; <b>VLM→WAN conditioning</b></span>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">01 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">01 / 27</span></div>
     </div>
   </section>
 
@@ -352,7 +352,7 @@
           <span class="tag">pixel-based verification</span><span class="tag">high logical density</span>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">02 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">02 / 27</span></div>
     </div>
   </section>
 
@@ -373,7 +373,7 @@
           <div class="panel flat"><div class="p-head"><span class="p-title">Out-of-Domain</span></div><ul class="ticks"><li>50 <b>novel families</b> testing transfer · 250 samples</li></ul></div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">03 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">03 / 27</span></div>
     </div>
   </section>
 
@@ -407,7 +407,7 @@
         </div>
         <div class="callout"><b>Why 5B:</b> a full-parameter run that fits our cluster, keeps the VideoRLVR base architecture, and slashes cost versus A14B — without giving up native-resolution evaluation.</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">04 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">04 / 27</span></div>
     </div>
   </section>
 
@@ -438,7 +438,7 @@
         </div>
         <div class="cite">500 samples (250 ID / 250 OOD) · step-24990 · <b>A14B (0.5739) ties 5B LoRA (0.5704)</b> — scale buys ~nothing at 100k; both ~7.9% below the paper's matched-100k 0.623</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">05 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">05 / 27</span></div>
     </div>
   </section>
 
@@ -466,7 +466,7 @@
         </div>
         <div class="callout"><b>The pivot:</b> scaling data alone is exhausted — closing the ID→OOD gap needs an explicit reasoning signal, not more samples.</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">06 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">06 / 27</span></div>
     </div>
   </section>
 
@@ -500,7 +500,7 @@
         </div>
         <div class="callout"><b>Cache the reasoning, not the words:</b> we re-encode this full sequence and store the frozen hidden states. <code>&lt;/think&gt;</code> is forced at a 512-token budget → <b>100% closure</b>, ~12.3% answer-truncation across 100k clips.</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">07 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">07 / 27</span></div>
     </div>
   </section>
 
@@ -552,7 +552,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">08 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">08 / 27</span></div>
     </div>
   </section>
 
@@ -585,7 +585,7 @@
         </div>
         <div class="cite">Robustness: for the ~10–15% of clips whose reasoning truncates, the byte-identical prefill view stays intact → prefill-dominant conditioning is safe.</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">09 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">09 / 27</span></div>
     </div>
   </section>
 
@@ -623,7 +623,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">10 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">10 / 27</span></div>
     </div>
   </section>
 
@@ -657,7 +657,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">11 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">11 / 27</span></div>
     </div>
   </section>
 
@@ -694,7 +694,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">12 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">12 / 27</span></div>
     </div>
   </section>
 
@@ -721,7 +721,7 @@
         </div>
         <div class="callout warn"><b>The open problem:</b> VLM-conditioning <b>regressed −0.0196</b> vs the LoRA base — concentrated In-Domain (−0.0345), OOD essentially flat (−0.005). Fine-tuning ties across 5B↔A14B; the plan didn't help. Why?</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">13 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">13 / 27</span></div>
     </div>
   </section>
 
@@ -763,7 +763,7 @@
         </div>
         <div class="callout"><b>But the plan is good:</b> cached VLM tokens are task-identifiable at <b>90–100%</b> via kNN (chance 4.2%), including the reasoning region alone. <b>This is not a bad-plan problem.</b></div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">14 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">14 / 27</span></div>
     </div>
   </section>
 
@@ -799,7 +799,7 @@
           <div class="cite">the trained dose still injected a <b>1–23% constant-bias distractor</b> into all 10 blocks — a real distractor, plausibly part of the ID drop.</div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">15 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">15 / 27</span></div>
     </div>
   </section>
 
@@ -836,7 +836,7 @@
         </div>
         <div class="callout"><b>Verdict — NO-GO, but diagnostic gold:</b> the connector produces a genuinely useful plan at init and the optimizer discards it within ~500 steps. A <b>keep-the-good-plan-alive</b> problem, not a bad-plan problem. (Plumbing fixes — mean-centering, zero-init out_vlm, k/v warm-start, 0.01 LayerScale — resolved the June gradient starvation; muting persists.)</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">16 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">16 / 27</span></div>
     </div>
   </section>
 
@@ -868,7 +868,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">17 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">17 / 27</span></div>
     </div>
   </section>
 
@@ -886,7 +886,7 @@
           <div class="metric hi"><span class="k">Fix 4 · inference</span><span class="val" style="font-size:clamp(15px,2.1cqw,23px)">nested plan-CFG · s_P</span><span class="sub">a dedicated, dial-able plan axis</span></div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">18 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">18 / 27</span></div>
     </div>
   </section>
 
@@ -917,7 +917,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">19 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">19 / 27</span></div>
     </div>
   </section>
 
@@ -949,7 +949,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">20 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">20 / 27</span></div>
     </div>
   </section>
 
@@ -989,7 +989,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">21 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">21 / 27</span></div>
     </div>
   </section>
 
@@ -1027,7 +1027,7 @@
           </div>
         </div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">22 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">22 / 27</span></div>
     </div>
   </section>
 
@@ -1052,7 +1052,7 @@
         </div>
         <div class="callout"><b>Diagnostic win:</b> <b>both</b> runs are un-collapsed — between-clip cos ≈ <b>0.03</b> vs the RCA's <b>0.99</b>, token-diverse (128 latents no longer degenerate to one), and the gate holds at <b>0.01</b>. The anchor losses + frozen scale did what they were designed to do.</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">23 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">23 / 27</span></div>
     </div>
   </section>
 
@@ -1078,7 +1078,155 @@
         </div>
         <div class="callout warn"><b>Honest read:</b> training-time collapse is fixed (prev slide), yet the VBVR-Bench score still trails the LoRA baseline (0.5704) and pre-fix v1 (0.5508); s<sub>P</sub> 0.5→1.5 barely moves it. The plan is <b>alive but not yet informative at the output</b> — an output-attribution problem, not collapse. RO ≥ A1 tracks RO's healthier connector.</div>
       </div>
-      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">24 / 24</span></div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">24 / 27</span></div>
+    </div>
+  </section>
+
+  <!-- 25 · EVALKIT RE-SCORE — CORRECTED NUMBERS -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">Correction · August 3, 2026</div>
+      <h2 class="s-title">EvalKit Re-Score: <span class="accent">Every Number Above Is Stale</span></h2>
+      <p class="lede">VBVR-EvalKit was crashing on a subset of samples and <b>swallowing the exception as <code>score = 0.0</code></b>. All 17 evals were re-scored against one fixed EvalKit — <b>0 errors on 500/500 for every run</b>. Every table earlier in this deck uses the pre-fix column.</p>
+      <div class="body-wrap">
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>Model (100k VBVR, native-res, step-24990)</th><th>In-Domain</th><th>Out-Domain</th><th>Overall</th><th>was</th><th>Δ</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">5B Base (zero-shot)</td><td class="m">0.3339</td><td class="m">0.2713</td><td class="m">0.3026</td><td class="m">0.2955</td><td class="m cell-pos">+0.0071</td></tr>
+              <tr><td class="mono">5B Full-FT</td><td class="m">0.6594</td><td class="m">0.4987</td><td class="m">0.5791</td><td class="m">0.5636</td><td class="m cell-pos">+0.0155</td></tr>
+              <tr><td class="mono">5B LoRA r32 · SFT baseline</td><td class="m">0.6631</td><td class="m">0.5101</td><td class="m">0.5866</td><td class="m">0.5704</td><td class="m cell-pos">+0.0162</td></tr>
+              <tr class="ours"><td class="mono">A14B dual-LoRA (ours)</td><td class="m">0.7054</td><td class="m">0.5469</td><td class="m">0.6261</td><td class="m">0.5739</td><td class="m cell-pos">+0.0522</td></tr>
+              <tr><td class="mono">A14B-LoRA · paper @100k</td><td class="m">0.701</td><td class="m">0.545</td><td class="m">0.623</td><td class="m">—</td><td class="m">ref</td></tr>
+              <tr><td class="mono">VBVR-Reorg LoRA · stock bench</td><td class="m">0.6623</td><td class="m">0.4848</td><td class="m">0.5736</td><td class="m">0.5289</td><td class="m cell-pos">+0.0447</td></tr>
+              <tr class="ours"><td class="mono">VBVR-Reorg LoRA · matched bench</td><td class="m">0.6417</td><td class="m">0.5437</td><td class="m">0.5927</td><td class="m">0.5461</td><td class="m cell-pos">+0.0466</td></tr>
+              <tr><td class="mono">VLM-cond v1 · pre-fix (muted)</td><td class="m">0.6286</td><td class="m">0.5046</td><td class="m">0.5666</td><td class="m">0.5508</td><td class="m cell-pos">+0.0158</td></tr>
+              <tr><td class="mono">RO · fixes, s<sub>P</sub> = 1.5</td><td class="m">0.6135</td><td class="m">0.4975</td><td class="m">0.5555</td><td class="m">0.5138</td><td class="m cell-pos">+0.0417</td></tr>
+              <tr><td class="mono">A1 · fixes, s<sub>P</sub> = 1.5</td><td class="m">0.5921</td><td class="m">0.4818</td><td class="m">0.5370</td><td class="m">0.4945</td><td class="m cell-pos">+0.0425</td></tr>
+              <tr><td class="mono">RO · aligned dropout, s<sub>P</sub> = 1.5</td><td class="m">0.6255</td><td class="m">0.4648</td><td class="m">0.5452</td><td class="m">0.4997</td><td class="m cell-pos">+0.0455</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="cols c2">
+          <div class="panel">
+            <div class="p-head"><span class="p-title">Three crash-to-zero bugs</span></div>
+            <ul class="ticks">
+              <li><code>name 'safe_distance' is not defined</code> — an upstream one-line bug: <code>Out_of_Domain_50_part1.py</code> calls it 3× but never imports it. <b>10 samples, every run.</b></li>
+              <li><code>invalid index to scalar variable</code> (10) + <code>cannot unpack non-iterable numpy.int32</code> (15) — numpy-scalar breakage across <b>5 In-Domain Knowledge tasks</b> (O-18 refraction, O-19 mirror, O-23 dominoes, O-34 dot-to-dot, O-53 clock).</li>
+              <li>Root cause of the inconsistency: the scorer installs EvalKit <b>unpinned</b>, so the numeric stack drifted between scoring dates. Runs scored on different days were never comparable.</li>
+            </ul>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-title">What this reverses</span></div>
+            <ul class="ticks">
+              <li><b>The "Knowledge collapse" never happened.</b> Reorg Knowledge 0.3332 → <b>0.5450</b>, <i>above</i> the baseline's 0.5212. It was 25 crashed samples in exactly the O-* physics tasks the RCA named as the mechanism.</li>
+              <li><b>Scale does buy something, and we reproduce the paper.</b> A14B 0.6261 vs 5B 0.5866 = <b>+6.7%</b>; vs the paper's matched-100k <b>0.623</b> we are +0.003 <i>above</i> (ID 0.7054/0.701, OOD 0.5469/0.545). Slides 05, 06, 13 assert the opposite.</li>
+              <li><b>VBVR-Reorganized is a modest win, not a −7.3% regression.</b> On matched prompts <b>0.5927 vs 0.5866</b>: ID −3.2%, OOD <b>+6.6%</b> (0.5437, best of any 5B trained run).</li>
+              <li><b>Survives:</b> the VLM-cond ordering is unchanged and still below baseline — but the damage is <b>Perception (−0.061) and Transformation (−0.051)</b>, not Knowledge (+0.010).</li>
+            </ul>
+          </div>
+        </div>
+        <div class="cite">Re-scored 2026-08-03; arithmetic verified (LoRA: 10 samples 0 → 0.8094 ⇒ +0.0162 exactly). s<sub>P</sub> = 0.5 cells also complete: <b>RO 0.5497 · A1 0.5251</b>. Categories for the baseline: Abstraction 0.7003 · Transformation 0.6073 · Spatiality 0.5957 · Knowledge 0.5212 · Perception 0.5122.</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">25 / 27</span></div>
+    </div>
+  </section>
+
+  <!-- 26 · ORACLE vs BLIND — THE CEILING EXPERIMENT -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">The Ceiling Experiment · Prompt-Only</div>
+      <h2 class="s-title">Oracle vs Blind: <span class="accent">Does a Good Plan Help WAN At All?</span></h2>
+      <p class="lede">One <b>frozen</b> checkpoint — the 0.5866 LoRA baseline — generated four times. <b>Nothing changes but the text.</b> No retraining, no connector, no conditioning branch: the plan is delivered through WAN's own umT5 prompt path, so this measures the <i>headroom</i> the whole VLM→WAN thesis is chasing.</p>
+      <div class="body-wrap">
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>Prompt fed to the frozen baseline</th><th>In-Domain</th><th>Out-Domain</th><th>Overall</th><th>Δ ID</th><th>Δ OOD</th><th>Δ Overall</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">stock VBVR-Bench prompt</td><td class="m">0.6631</td><td class="m">0.5101</td><td class="m">0.5866</td><td class="m">—</td><td class="m">—</td><td class="m">—</td></tr>
+              <tr class="ours"><td class="mono">ORACLE plan · VLM saw the final frame</td><td class="m">0.7085</td><td class="m">0.6325</td><td class="m">0.6705</td><td class="m cell-pos">+0.0454</td><td class="m cell-pos">+0.1224</td><td class="m cell-pos">+0.0839</td></tr>
+              <tr><td class="mono">BLIND plan · frame 1 only (deployable)</td><td class="m">0.6206</td><td class="m">0.5403</td><td class="m">0.5805</td><td class="m cell-neg">−0.0425</td><td class="m cell-pos">+0.0302</td><td class="m cell-neg">−0.0061</td></tr>
+              <tr><td class="mono">SHUFFLED plan · another clip's plan</td><td class="m">0.5940</td><td class="m">0.5982</td><td class="m">0.5961</td><td class="m cell-neg">−0.0691</td><td class="m cell-pos">+0.0881</td><td class="m cell-pos">+0.0095</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="cols c2">
+          <div class="panel">
+            <div class="p-head"><span class="p-title">In-Domain = the content axis</span></div>
+            <ul class="ticks">
+              <li>Monotone in plan correctness: oracle <b>+0.045</b> → blind <b>−0.043</b> → shuffled <b>−0.069</b>. Only a plan that actually carries the answer protects ID.</li>
+              <li>This is the axis that discriminates <b>plan quality</b>, and the deployable planner is on the <b>wrong side of zero</b>.</li>
+            </ul>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-title">Out-of-Domain = mostly a style axis</span></div>
+            <ul class="ticks">
+              <li>A <b>deliberately wrong</b> plan captures <b>+0.088 of the oracle's +0.122</b> — so most of the OOD gain is not content.</li>
+              <li>Bench prompts are terse (median <b>185 chars</b>); all three arms are verbose (median <b>676–697</b>, 0 truncated). Under-specified OOD prompts reward description of any kind.</li>
+            </ul>
+          </div>
+        </div>
+        <div class="callout"><b>Both halves matter.</b> ① <b>The mechanism works:</b> an answer-bearing plan is worth <b>+0.0839</b> with no training at all — past our A14B (0.6261) and most of the way to the A14B full-data SOTA (0.685) <i>on the 5B</i>. That refutes the Physics-IQ worry that a video generator cannot exploit a plan. ② <b>The planner is worth nothing:</b> blind is <b>−0.006</b>, i.e. flat. That single number is the entire VLM→WAN gap, and it is the behavioural confirmation of the NO_SIGNAL decodability probe — the substrate is ready, the plan is not.</div>
+        <div class="cite">Frozen <code>wan22-ti2v5b-vbvr-100k-lora/step-24990</code> @ alpha 1.0 · seed 1 · native-res protocol · 4 shards · <b>500/500 prompts overridden, 0 fell back</b> · re-scored post-EvalKit-fix (slide 25). Honest caveat: with the shuffled arm at +0.0095 and blind at −0.0061, everything except the oracle sits inside a ~±0.01 band — <b>only the oracle separates</b>.</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">26 / 27</span></div>
+    </div>
+  </section>
+
+  <!-- 27 · SECOND BASELINE — VBVR-REORGANIZED PROMPTS-ONLY A/B -->
+  <section class="slide dense" tabindex="-1">
+    <div class="card dense">
+      <div class="kicker">Second Baseline · May-apple/VBVR-Reorganized</div>
+      <h2 class="s-title">Strip the Solution From the Prompt: <span class="accent">A Prompts-Only A/B</span></h2>
+      <p class="lede">VBVR-Reorganized rewrites Pure-Reasoning prompts to remove <b>reasoning-leak choreography</b> — law names, transformation scripts, answer-bearing sentences. Its media are <b>hardlinks into VBVR</b> (byte-identical clips already on our PVC) and its CSV is already DiffSynth <code>video,prompt</code>, so the advertised <b>~370 GB of parquet is redundant — we fetched 1.1 GB</b>. Every hyperparameter held at the baseline recipe; only the prompt column moves.</p>
+      <div class="body-wrap">
+        <div class="cols metrics" style="grid-template-columns:repeat(4,1fr)">
+          <div class="metric"><span class="k">Clip join</span><span class="val" style="font-size:clamp(15px,2.1cqw,24px)">99,958/99,958</span><span class="sub">0 unmatched · same order &amp; balance</span></div>
+          <div class="metric hi"><span class="k">Prompts rewritten</span><span class="val">59.0%</span><span class="sub">Pure-Reasoning · <b style="color:var(--ink)">Instr-Following 0.0%</b></span></div>
+          <div class="metric hi"><span class="k">Matched-bench Overall</span><span class="val">0.5927</span><span class="sub">vs baseline <b style="color:var(--ink)">0.5866</b></span></div>
+          <div class="metric good"><span class="k">Matched-bench OOD</span><span class="val">0.5437</span><span class="sub"><span class="pos">+6.6%</span> · best 5B trained run</span></div>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead><tr><th>Training prompts → bench prompts</th><th>In-Domain</th><th>Out-Domain</th><th>Overall</th><th>Δ ID</th><th>Δ OOD</th><th>Δ Overall</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">original → stock <i>(the 0.5866 baseline)</i></td><td class="m">0.6631</td><td class="m">0.5101</td><td class="m">0.5866</td><td class="m">—</td><td class="m">—</td><td class="m">—</td></tr>
+              <tr><td class="mono">reorganized → stock <i>(mismatched)</i></td><td class="m">0.6623</td><td class="m">0.4848</td><td class="m">0.5736</td><td class="m">−0.0008</td><td class="m cell-neg">−0.0253</td><td class="m cell-neg">−0.0130</td></tr>
+              <tr class="ours"><td class="mono">reorganized → reorganized <i>(matched)</i></td><td class="m">0.6417</td><td class="m">0.5437</td><td class="m">0.5927</td><td class="m cell-neg">−0.0214</td><td class="m cell-pos">+0.0336</td><td class="m cell-pos">+0.0061</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="cols c2">
+          <div class="panel">
+            <div class="p-head"><span class="p-title">Matched up, it is nearly category-neutral</span></div>
+            <div class="tbl-wrap">
+              <table>
+                <thead><tr><th>category</th><th>baseline</th><th>reorg · matched</th><th>Δ</th></tr></thead>
+                <tbody>
+                  <tr><td class="mono">Knowledge</td><td class="m">0.5212</td><td class="m">0.5443</td><td class="m cell-pos">+0.0231</td></tr>
+                  <tr><td class="mono">Spatiality</td><td class="m">0.5957</td><td class="m">0.6178</td><td class="m cell-pos">+0.0221</td></tr>
+                  <tr><td class="mono">Transformation</td><td class="m">0.6073</td><td class="m">0.6263</td><td class="m cell-pos">+0.0190</td></tr>
+                  <tr><td class="mono">Abstraction</td><td class="m">0.7003</td><td class="m">0.6956</td><td class="m">−0.0047</td></tr>
+                  <tr><td class="mono">Perception</td><td class="m">0.5122</td><td class="m">0.5032</td><td class="m">−0.0090</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="cite">No category moves more than <b>±0.023</b> — and Knowledge, the pre-fix "collapse" (slide 25), moves <b>up</b>.</div>
+          </div>
+          <div class="panel">
+            <div class="p-head"><span class="p-title">Cleared · and still open</span></div>
+            <ul class="ticks">
+              <li><b>CLEARED — not the verbosity effect from slide 26.</b> Paired on the same 500 samples, reorg bench prompts are a median <b>1.02×</b> stock length (longer on 53.4%, a coin flip). The oracle/blind/shuffled arms were <b>~3.7×</b> (676–697 vs 185 chars). Different mechanism; the reorg <i>training</i> prompts are even <b>shorter</b> than the originals (p50 273 vs 315).</li>
+              <li><b>OPEN — leak and template move together.</b> 448/500 bench prompts differ, but only 134/540 have <code>prompt != prompt_original</code>: the rest differ in style alone. <code>--use-original</code> builds the same-template, leaks-restored set that would separate them. <b>Not run.</b></li>
+              <li><b>OPEN — the missing 2×2 cell.</b> Baseline model × reorganized prompts would separate "better prompts" from "better training". Prompt map already built; one 500-sample generation.</li>
+              <li><b>CAVEAT — training coverage.</b> Two preemption-resumes ran without <code>use_seedable_sampler</code>, so ≈<b>10.6%</b> of the epoch was likely never seen. The baseline resumed zero times.</li>
+            </ul>
+          </div>
+        </div>
+        <div class="callout"><b>Honest read:</b> Overall <b>+0.0061 is a wash</b> — ~3 samples out of 500, on a single run carrying a 10.6% coverage caveat. The signal is the <b>shape</b>: training on de-leaked prompts costs <b>nothing In-Domain</b> (−0.0008) yet loses OOD when scored against leak-bearing prompts (−0.0253), and matching the prompts recovers <b>+0.0589 OOD</b> for −0.0206 ID. That is what you would expect if removing the stated recipe forces generalization instead of pattern-matching — but it needs the two open controls before it is a claim.</div>
+        <div class="cite">Identical to <code>job-wan-ti2v-5b-lora.yaml</code> bar <code>DATASET_METADATA_PATH</code>/<code>OUTPUT_PATH</code> · TI2V-5B LoRA r32, lr 1e-4, 384²/209, ZeRO-2, 1 epoch · <b>24,990/24,990 steps</b> · 4×H100 <b>p50 1.04 s/it</b> vs A100 1.58 s/it (~1.5×) · survived 2 preemptions on clean-resume, its first organic validation · all scores post-EvalKit-fix (slide 25).</div>
+      </div>
+      <div class="s-foot"><span class="proj">ThinkGen · Video Reasoning via Generation</span><span class="pg">27 / 27</span></div>
     </div>
   </section>
 
@@ -1086,7 +1234,7 @@
 
 <div class="hud">
   <button id="prev" aria-label="Previous slide">&#8593;</button>
-  <span class="count" id="count">01 / 24</span>
+  <span class="count" id="count">01 / 27</span>
   <button id="next" aria-label="Next slide">&#8595;</button>
 </div>
 
