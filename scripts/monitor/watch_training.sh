@@ -40,7 +40,10 @@ STATUS_LOG="${STATUS_LOG:-/tmp/think-gen-train-status.log}"
 # never loop a deterministic bug. MAX_REDEPLOYS caps it as a final backstop.
 AUTO_REDEPLOY="${AUTO_REDEPLOY:-0}"
 MAX_REDEPLOYS="${MAX_REDEPLOYS:-3}"
-JOB_YAML="${JOB_YAML:-/Users/kuntalkokate/svcl-projects/think-gen/k8s/job-wan-ti2v-5b-baseline.yaml}"
+# Repo-relative so a checkout move or repo rename cannot break it (this file lives at
+# scripts/monitor/, so the repo root is two levels up).
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+JOB_YAML="${JOB_YAML:-$REPO_ROOT/k8s/job-wan-ti2v-5b-baseline.yaml}"
 
 backoff_limit="$(kubectl get job "$JOB" -n "$NS" -o jsonpath='{.spec.backoffLimit}' 2>/dev/null || echo '')"
 prev_step=-1 ; stall=0 ; smooth=0 ; cycle=0 ; prev_pod="" ; perf_done=0 ; redeploy_count=0 ; start_ts="$(date +%s 2>/dev/null || echo 0)"
